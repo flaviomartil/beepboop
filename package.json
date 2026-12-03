@@ -74,7 +74,7 @@
 		"effect": "^4.1.2",
 		"github-up": "^0.1.4",
 		"jsonc-parser": "^3.3.1",
-		"micro509": "0.19.0",
+		"micro509": "0.19.1",
 		"packageurl-js": "^2.0.1",
 		"re2js": "2.10.0",
 		"remark": "15.0.1",
