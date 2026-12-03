@@ -14,7 +14,7 @@
         "effect": "^4.1.2",
         "github-up": "^0.1.4",
         "jsonc-parser": "^3.3.1",
-        "micro509": "0.19.1",
+        "micro509": "0.19.2",
         "packageurl-js": "^2.0.1",
         "re2js": "2.10.0",
         "remark": "15.0.1",
@@ -71,7 +71,7 @@
         "@kjanat/openauth": "^0.6.0",
         "@simplewebauthn/server": "^14.0.3",
         "effect": "^4.1.2",
-        "micro509": "0.19.1",
+        "micro509": "0.19.2",
       },
     },
     "packages/cli": {
@@ -137,7 +137,7 @@
         "@beepboopbot/domain": "workspace:*",
         "@beepboopbot/kernel": "workspace:*",
         "effect": "^4.1.2",
-        "micro509": "0.19.1",
+        "micro509": "0.19.2",
         "tweetnacl-sealedbox-js": "^1.2.0",
       },
     },
@@ -1175,7 +1175,7 @@
 
     "mdn-data": ["mdn-data@2.27.1", "", {}, "sha512-9Yubnt3e8A0OKwxYSXyhLymGW4sCufcLG6VdiDdUGVkPhpqLxlvP5vl1983gQjJl3tqbrM731mjaZaP68AgosQ=="],
 
-    "micro509": ["micro509@0.19.1", "", {}, "sha512-4Qd7kwCd7y8z04TXqCzqrTbGww5Vyap0NjDDSpWF2B5lokeJDgfcccENo2VhpK35aL3PpQwuZF79S3xJS5Sm2g=="],
+    "micro509": ["micro509@0.19.2", "", {}, "sha512-otbVSGnL2epHQOrn+ezT3eZlvpg8Z7ic65VkUXn09YJfddi8hDDdv1NA5lbmkOSwvnujuXSXKOkzP9IMnLsuIg=="],
 
     "micromark": ["micromark@4.0.3", "", { "dependencies": { "@types/debug": "^4.0.0", "debug": "^4.0.0", "decode-named-character-reference": "^1.0.0", "devlop": "^1.0.0", "micromark-core-commonmark": "^2.0.0", "micromark-factory-space": "^2.0.0", "micromark-util-character": "^2.0.0", "micromark-util-chunked": "^2.0.0", "micromark-util-combine-extensions": "^2.0.0", "micromark-util-decode-numeric-character-reference": "^2.0.0", "micromark-util-edit-map": "^1.0.0", "micromark-util-encode": "^2.0.0", "micromark-util-normalize-identifier": "^2.0.0", "micromark-util-resolve-all": "^2.0.0", "micromark-util-sanitize-uri": "^2.0.0", "micromark-util-subtokenize": "^2.0.0", "micromark-util-symbol": "^2.0.0", "micromark-util-types": "^2.0.0" } }, "sha512-oGYfQzHSG5dOMovQcJ3fyTmZlWAWpi0XA0sJwJs+i6OT88o1+Jtw/8z0CmdowSLxGhhFK89rQ/oXph/wN02PNw=="],
 
