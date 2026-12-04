@@ -34,7 +34,7 @@
 		"@beepboopbot/kernel": "workspace:*",
 		"@beepboopbot/notifications": "workspace:*",
 		"@beepboopbot/setup": "workspace:*",
-		"effect": "4.1.7"
+		"effect": "4.2.0"
 	},
 	"engines": {
 		"bun": ">=1.4.4"
