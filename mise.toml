@@ -1,24 +1,16 @@
 [tools]
 bun                           = "1.4.5"
 node                          = "26"
-npm                           = "12.2.3"
-python                        = "3.15.2"
+npm                           = "12"
+python                        = "3.15"
 "github:kjanat/kprint"        = "latest"
 "github:kjanat/runner"        = "latest"
 "github:sharkdp/fd"           = "latest"
 "github:kjanat/shellcheck-rs" = "latest"
-deno                          = "2.9.8"
+deno                          = "2.9"
 
-[tools."http:actionlint"]
-version          = "master"
-url              = 'https://pkg.pr.new/kjanat/actionlint/@kjanat-actionlint/actionlint-{{ os(macos="darwin", windows="win32") }}-{{ arch() }}@{{ version }}'
-format           = "tar.gz"
-strip_components = 1
-bin_path         = "bin"
+[wrappers]
+actionlint = { command = "npx", args = ["-y", "--allow-remote=all", "https://pkg.pr.new/@kjanat/actionlint@master"] }
 
 [settings]
 prereleases = false
-
-[wrappers.actionlint]
-command = "mise"
-args    = ["exec", "http:actionlint", "--", "actionlint"]
