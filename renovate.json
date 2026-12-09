@@ -21,8 +21,13 @@
 			"rangeStrategy": "pin"
 		},
 		{
-			"matchPackageNames": ["typescript", "oxlint", "@effect/tsgo"],
-			"groupName": "TypeScript, oxlint and Effect tsgo",
+			"description": "Select versions of the patched tools from the Effect tsgo release",
+			"matchManagers": ["bun"],
+			"matchPackageNames": ["typescript", "oxlint", "oxlint-tsgolint"],
+			"enabled": false
+		},
+		{
+			"matchPackageNames": ["@effect/tsgo"],
 			"minimumReleaseAge": "7 days",
 			"rangeStrategy": "pin",
 			"internalChecksFilter": "strict",
