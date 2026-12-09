@@ -70,6 +70,41 @@
 												"type": "string",
 												"minLength": 1
 											},
+											"format": {
+												"type": "string",
+												"enum": [
+													"keep-a-changelog"
+												]
+											}
+										},
+										"required": [
+											"path",
+											"format"
+										],
+										"allOf": [
+											{
+												"type": "object",
+												"additionalProperties": {}
+											}
+										],
+										"propertyNames": {
+											"enum": [
+												"path",
+												"group",
+												"format"
+											]
+										}
+									},
+									{
+										"type": "object",
+										"properties": {
+											"path": {
+												"type": "string"
+											},
+											"group": {
+												"type": "string",
+												"minLength": 1
+											},
 											"template": {
 												"type": "string",
 												"maxLength": 1000

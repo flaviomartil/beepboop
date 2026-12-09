@@ -392,7 +392,7 @@ workflow's `triggers` is `existingTriggers`. Each stream has these fields:
 - `versionSource`, such as `{ "kind": "tags", "prefix": "v" }`, to read the
   stream's version from its tags.
 - `versionFiles`, extra files that carry the version, in `json`, `yaml`,
-  `toml` or `text` format.
+  `toml`, `text` or `keep-a-changelog` format.
 - `companionModules` (PURLs), Go modules whose version tag the release also
   pushes on the release commit. Setup proposes it in its notes when a module's
   tags follow another stream's tags, and never sets it unasked.

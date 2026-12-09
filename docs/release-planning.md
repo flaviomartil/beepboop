@@ -186,8 +186,9 @@ Declare additional version carriers under a stream's `versionFiles`:
 }
 ```
 
-For release sets with multiple groups, add `group` to each rule. `template`
-defaults to `{version}`; for example, `v{version}` adds a tag prefix. Single-version
+For release sets with multiple groups, add `group` to each rule. For text and
+structured version edits, `template` defaults to `{version}`. For example,
+`v{version}` adds a tag prefix. Single-version
 plans use the implicit group `release`. Streams that take their version from tags
 can use these files without a Cargo or npm package.
 
@@ -198,6 +199,14 @@ tags, and block scalars are rejected to avoid changing other fields indirectly.
 Text rules replace every occurrence between the literal `prefix` and its
 following `suffix`. At least one occurrence must exist, and each prefix must
 have a following suffix.
+
+Add `{ "path": "CHANGELOG.md", "format": "keep-a-changelog" }` to rotate a
+Keep a Changelog file. The file needs a top-level `## [Unreleased]` section with
+notes, a previous dated release heading, and an `[Unreleased]` reference linking from the
+previous version tag to `HEAD` on GitHub. The rule moves the notes into a new
+release section dated on the UTC planning day, leaves an empty Unreleased
+section, and adds a comparison for the new version. It derives the repository
+URL and tag prefix from the existing comparison.
 
 For formatting-tolerant matches or versions mentioned throughout a text file,
 use `pattern` instead of `prefix` and `suffix`. The regular expression must
@@ -223,8 +232,10 @@ regular files inside the repository; symbolic links are rejected during snapshot
 loading. Duplicate rules and conflicts with ecosystem version edits fail instead
 of silently overwriting a different version. For text rules, conflict checks
 cover every selected occurrence, including changes to the number of matches.
-Rules become part of the immutable preparation plan. Lockfile regeneration still
-runs in a preparation workflow.
+Rules become part of the immutable preparation plan. Beepboop can open a version
+PR directly for a single pnpm package when the rules edit only its root manifest
+version and Markdown and the repository has no `.npmrc`. Plans that change
+dependencies or require lockfile regeneration use a preparation workflow.
 
 ## Durable release coordination
 

@@ -1,12 +1,270 @@
 import { expect, spyOn, test } from 'bun:test';
 import { Cause, Effect, Exit, Result } from 'effect';
+import { TestClock } from 'effect/testing';
 import { RE2JS } from 're2js';
+import { discover } from '@/discovery/discover.ts';
 import { applyVersionFiles } from '@/discovery/editing/version-files.ts';
+import { configurationSchema } from '@/domain/configuration/schema.ts';
+import { requireReady } from '@/domain/repository.ts';
 import { versionFileSchema } from '@/domain/version-files.ts';
 import { decodeSync, safeDecode } from '@/kernel/schema/structs.ts';
+import { createReleasePreparation } from '@/release/domain/managed.ts';
+import { planVersionFiles } from '@/release/domain/planning/editors.ts';
+import { planRelease } from '@/release/domain/planning/managers.ts';
+import { planReleaseSet } from '@/release/domain/planning/plan.ts';
 
 const literal = { path: 'README.md', format: 'text', prefix: 'version="', suffix: '"' };
 const pattern = { path: 'README.md', format: 'text', pattern: 'version="(?<version>[^"\\n]+)"' };
+
+const changelogRule = decodeSync(versionFileSchema, { path: 'CHANGELOG.md', format: 'keep-a-changelog' });
+const packageVersionRule = decodeSync(versionFileSchema, { path: 'package.json', format: 'json', key: ['version'] });
+const comparison = 'https://github.com/octo/tool/compare/';
+const changelog = [
+	'# Changelog',
+	'',
+	'## [Unreleased]',
+	'',
+	'### Added',
+	'',
+	'- Add a new command.',
+	'',
+	'```markdown',
+	'## [Unreleased]',
+	'```',
+	'',
+	'## [1.0.0] - 2026-01-01',
+	'',
+	'- Initial release.',
+	'',
+	`[Unreleased]: ${comparison}tool-v1.0.0...HEAD`,
+	'[1.0.0]: https://github.com/octo/tool/releases/tag/tool-v1.0.0',
+	'',
+].join('\r\n');
+
+const rotatedChangelog = changelog
+	.replace('## [Unreleased]', '## [Unreleased]\r\n\r\n## [1.1.0] - 2026-06-14')
+	.replace(
+		`[Unreleased]: ${comparison}tool-v1.0.0...HEAD`,
+		[
+			`[Unreleased]: ${comparison}tool-v1.1.0...HEAD`,
+			`[1.1.0]: ${comparison}tool-v1.0.0...tool-v1.1.0`,
+		].join('\r\n'),
+	);
+
+function planChangelog(content: string, version: string, currentVersion = '1.0.0') {
+	const files = {
+		'CHANGELOG.md': content,
+		'package.json': `{"version":"${currentVersion}"}\n`,
+		'README.md': `Install version="${currentVersion}".\n`,
+	};
+	return Effect.runPromise(
+		Effect.gen(function*() {
+			yield* TestClock.setTime(Date.parse('2026-06-15T00:30:00+02:00'));
+			return yield* planVersionFiles(
+				{
+					repository: { id: 1, name: 'octo/tool', defaultBranch: 'main' },
+					sha: 'a'.repeat(40),
+					files,
+					paths: Object.keys(files),
+				},
+				version,
+				[
+					changelogRule,
+					packageVersionRule,
+					decodeSync(versionFileSchema, pattern),
+				],
+			).pipe(Effect.result);
+		}).pipe(Effect.provide(TestClock.layer())),
+	);
+}
+
+test('one version plan dates the changelog in UTC and updates source version files', async () => {
+	const result = await planChangelog(changelog, '1.1.0');
+	expect(Result.isSuccess(result) && result.success.edits.map(edit => [edit.path, edit.after])).toEqual([
+		['CHANGELOG.md', rotatedChangelog],
+		['package.json', '{"version":"1.1.0"}\n'],
+		['README.md', 'Install version="1.1.0".\n'],
+	]);
+});
+
+test('a later plan for the prepared version leaves the changelog and its date alone', async () => {
+	const prepared = await planChangelog(changelog, '1.1.0');
+	if (Result.isFailure(prepared)) throw prepared.failure;
+	const content = prepared.success.edits.find(edit => edit.path === 'CHANGELOG.md')?.after;
+	if (!content) throw new Error('Expected changelog edit');
+	const next = await planChangelog(content.replace('2026-06-14', '2026-06-17'), '1.1.0', '1.1.0');
+	expect(Result.isSuccess(next) && next.success.edits).toEqual([]);
+	const permalink = content.replace(
+		`${comparison}tool-v1.0.0...tool-v1.1.0`,
+		'https://github.com/octo/tool/releases/tag/tool-v1.1.0',
+	);
+	const withPermalink = await planChangelog(permalink, '1.1.0', '1.1.0');
+	expect(Result.isSuccess(withPermalink) && withPermalink.success.edits).toEqual([]);
+	const wrongRepository = await planChangelog(
+		permalink.replace('octo/tool/releases/tag/tool-v1.1.0', 'octo/other/releases/tag/tool-v1.1.0'),
+		'1.1.0',
+		'1.1.0',
+	);
+	expect(Result.isFailure(wrongRepository) && wrongRepository.failure.problem.code).toBe('precondition');
+});
+
+test('version plans refuse an invalid or ambiguous changelog and older releases', async () => {
+	for (const content of [
+		changelog.replace('## [Unreleased]', '## In progress'),
+		changelog.replace('tool-v1.0.0...HEAD', 'tool-v0.9.0...HEAD'),
+		changelog.replace('tool-v1.0.0...HEAD', 'tool-v11.0.0...HEAD'),
+		changelog.replace('tool-v1.0.0...HEAD', 'tool-v0.9.0...tool-v1.0.0...HEAD'),
+		changelog + `[unreleased]: ${comparison}tool-v1.0.0...HEAD\r\n`,
+	]) {
+		const result = await planChangelog(content, '1.1.0');
+		expect(Result.isFailure(result) && result.failure.problem.code).toBe('precondition');
+	}
+	const older = await planChangelog(changelog, '0.9.0');
+	expect(Result.isFailure(older) && older.failure.problem.code).toBe('precondition');
+});
+
+test('version plans refuse to release an empty Unreleased section', async () => {
+	const unreleasedNotes = changelog.slice(
+		changelog.indexOf('## [Unreleased]') + '## [Unreleased]'.length,
+		changelog.indexOf('## [1.0.0]'),
+	);
+	for (const notes of ['\r\n\r\n', '\r\n \t\r\n\r\n']) {
+		const result = await planChangelog(changelog.replace(unreleasedNotes, notes), '1.1.0');
+		expect(Result.isFailure(result) && result.failure.message).toBe('The Unreleased section has no notes to release');
+	}
+});
+
+test('package and release set plans rotate the changelog with the manager version edits', async () => {
+	const files = {
+		'CHANGELOG.md': changelog,
+		'package.json': '{"name":"tool","version":"1.0.0"}\n',
+	};
+	const snapshot = {
+		repository: { id: 1, name: 'octo/tool', defaultBranch: 'main' },
+		sha: 'a'.repeat(40),
+		files,
+		paths: Object.keys(files),
+	};
+	const inventory = discover(snapshot, ['npm']);
+	const plans = await Effect.runPromise(
+		Effect.gen(function*() {
+			yield* TestClock.setTime(Date.parse('2026-06-15T00:30:00+02:00'));
+			return [
+				yield* planRelease(snapshot, inventory, { version: '1.1.0' }, undefined, undefined, [changelogRule]),
+				yield* planReleaseSet(
+					snapshot,
+					inventory,
+					{ groups: [{ id: 'tool', packages: ['pkg:npm/tool'], version: '1.1.0' }] },
+					undefined,
+					[changelogRule],
+				),
+			];
+		}).pipe(Effect.provide(TestClock.layer())),
+	);
+	for (const plan of plans) {
+		expect(Object.fromEntries(plan.edits.map(edit => [edit.path, edit.after]))).toEqual({
+			'CHANGELOG.md': rotatedChangelog,
+			'package.json': '{"name":"tool","version":"1.1.0"}\n',
+		});
+	}
+});
+
+function pnpmVersionPreparation(options: {
+	files?: Record<string, string>;
+	paths?: string[];
+	dependencyEdit?: boolean;
+	workflow?: boolean;
+} = {}) {
+	const repository = { id: 1, name: 'octo/tool', defaultBranch: 'main' };
+	const sha = 'a'.repeat(40);
+	const files = {
+		'package.json': '{"version":"1.0.0","dependencies":{"tool":"1.0.0"}}\n',
+		'pnpm-lock.yaml': '',
+		'pnpm-workspace.yaml': 'allowBuilds:\n  esbuild: true\n',
+		'README.md': 'Install version="1.0.0".\n',
+		'CHANGELOG.md': changelog,
+		...(options.workflow
+			? {
+				'.github/workflows/prepare.yml': [
+					'name: Prepare release',
+					'on:',
+					'  workflow_dispatch:',
+					'    inputs:',
+					'      beepboop_execution_id:',
+					'        required: true',
+					'        type: string',
+					'jobs:',
+					'  prepare:',
+					'    runs-on: ubuntu-latest',
+					'    steps:',
+					'      - run: echo prepare',
+				].join('\n'),
+			}
+			: {}),
+		...options.files,
+	};
+	const rules = [
+		packageVersionRule,
+		decodeSync(versionFileSchema, pattern),
+		changelogRule,
+		...(options.dependencyEdit
+			? [decodeSync(versionFileSchema, { path: 'package.json', format: 'json', key: ['dependencies', 'tool'] })]
+			: []),
+	];
+	const configuration = decodeSync(configurationSchema, {
+		streams: {
+			main: options.workflow
+				? { prepare: { strategy: 'managed', workflow: { file: 'prepare.yml' } } }
+				: {},
+		},
+	});
+	const snapshot = { repository, sha, files, paths: [...Object.keys(files), ...options.paths ?? []] };
+	return Effect.gen(function*() {
+		const ready = yield* requireReady({
+			...repository,
+			access: { kind: 'active' },
+			sha,
+			configuration,
+			presetShas: {},
+			inventory: discover(snapshot, ['workflow']),
+			diagnostics: [],
+			updatedAt: 0,
+		});
+		const plan = yield* planVersionFiles(snapshot, '1.1.0', rules);
+		const execution = yield* createReleasePreparation(ready, 'main', plan);
+		return { plan, execution };
+	});
+}
+
+test('one pnpm package with only version metadata edits gets a managed version PR without a workflow', async () => {
+	const { plan, execution } = await Effect.runPromise(pnpmVersionPreparation());
+	expect(plan.requiresPreparation).toBe(false);
+	expect(plan.lockfiles).toEqual(['pnpm-lock.yaml']);
+	expect(plan.edits.map(edit => edit.path)).toEqual(['package.json', 'README.md', 'CHANGELOG.md']);
+	expect(execution.managed?.plan).toEqual(plan);
+});
+
+test('dependency changes, workspaces, pnpm hooks, npmrc files and other lockfiles still need preparation', async () => {
+	const cases: NonNullable<Parameters<typeof pnpmVersionPreparation>[0]>[] = [
+		{ dependencyEdit: true },
+		{ files: { 'pnpm-workspace.yaml': 'packages: [packages/*]\n' } },
+		{ paths: ['packages/member/package.json'] },
+		{ paths: ['.pnpmfile.cjs'] },
+		{ paths: ['.npmrc'] },
+		{ files: { 'pnpm-workspace.yaml': 'pnpmfile: ./hooks.cjs\n' } },
+		{ files: { 'package-lock.json': '' } },
+	];
+	for (const options of cases) {
+		const result = await Effect.runPromise(pnpmVersionPreparation(options).pipe(Effect.result));
+		expect(Result.isFailure(result) && result.failure.message).toMatch(/Lockfiles need regenerating/);
+	}
+	const { plan, execution } = await Effect.runPromise(
+		pnpmVersionPreparation({ dependencyEdit: true, workflow: true }),
+	);
+	expect(plan.requiresPreparation).toBe(true);
+	expect(execution.managed).toBeUndefined();
+	expect(execution.plan).toEqual(plan);
+});
 
 test('adversarial version patterns finish within an externally enforced deadline', () => {
 	const child = Bun.spawnSync([

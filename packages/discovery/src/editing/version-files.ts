@@ -1,6 +1,7 @@
-import { Effect, Result } from 'effect';
+import { DateTime, Effect, Result } from 'effect';
 import { parse as parseToml, TomlError } from 'smol-toml';
 import { isScalar } from 'yaml';
+import { rotateKeepAChangelog } from '@/discovery/editing/keep-a-changelog.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
 import type { VersionFile } from '@/domain/version-files.ts';
 import { textVersionPattern } from '@/domain/version-files.ts';
@@ -73,7 +74,7 @@ function textMatches(source: string, rule: Extract<VersionFile, { format: 'text'
 	});
 }
 
-type StructuredVersionFile = Exclude<VersionFile, { format: 'text' }>;
+type StructuredVersionFile = Exclude<VersionFile, { format: 'text' | 'keep-a-changelog' }>;
 
 function edit(source: string, rule: StructuredVersionFile, version: string): Effect.Effect<string, DomainError> {
 	return Effect.gen(function*() {
@@ -132,12 +133,15 @@ export const applyVersionFiles = Effect.fn('applyVersionFiles')(function*(
 	versions: Record<string, string>,
 ): Effect.fn.Return<void, DomainError> {
 	const selected = new Set<string>();
+	let utcDate: string | undefined;
 	for (const rule of rules) {
 		const group = rule.group ?? (Object.keys(versions).length === 1 ? Object.keys(versions)[0] : undefined);
 		const version = group && Object.hasOwn(versions, group) ? versions[group] : undefined;
 		if (!version) return yield* precondition(`Version file needs a known release group: ${rule.path}`);
 		const selector = rule.format === 'text'
 			? 'pattern' in rule ? rule.pattern : [rule.prefix, rule.suffix]
+			: rule.format === 'keep-a-changelog'
+			? rule.format
 			: rule.key;
 		const identity = JSON.stringify([rule.path, selector]);
 		if (selected.has(identity)) return yield* precondition(`Duplicate version field: ${rule.path}`);
@@ -146,6 +150,15 @@ export const applyVersionFiles = Effect.fn('applyVersionFiles')(function*(
 		const current = files[rule.path];
 		if (original === undefined || current === undefined) {
 			return yield* precondition(`Version file is missing: ${rule.path}`);
+		}
+		if (rule.format === 'keep-a-changelog') {
+			utcDate ??= DateTime.formatIsoDateUtc(yield* DateTime.now);
+			const updated = yield* Effect.fromResult(rotateKeepAChangelog(original, version, utcDate));
+			if (original !== current && current !== updated) {
+				return yield* precondition(`Conflicting version edit: ${rule.path}`);
+			}
+			files[rule.path] = updated;
+			continue;
 		}
 		const target = rule.template.replaceAll('{version}', version);
 		if (rule.format === 'text') {

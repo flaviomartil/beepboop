@@ -19,12 +19,16 @@ export function textVersionPattern(pattern: string) {
 		},
 	});
 }
-const common = {
+const location = {
 	path: refined(Schema.String, safeVersionPath, 'Expected a repository-relative path'),
 	group: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+};
+const common = {
+	...location,
 	template: Schema.String.check(Schema.isMaxLength(1000)).pipe(Schema.withDecodingDefault(Effect.succeed('{version}'))),
 };
 export const versionFileSchema = Schema.Union([
+	strictStruct({ ...location, format: Schema.Literal('keep-a-changelog') }),
 	strictStruct({
 		...common,
 		format: Schema.Literal('json'),

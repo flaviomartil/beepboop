@@ -13,6 +13,7 @@
 		"@beepboopbot/persistence": "workspace:*",
 		"effect": "^4.1.2",
 		"jsonc-parser": "^3.3.1",
+		"remark": "15.0.1",
 		"smol-toml": "^1.9.1",
 		"yaml": "^2.9.1"
 	}
