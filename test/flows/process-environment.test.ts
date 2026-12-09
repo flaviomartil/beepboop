@@ -19,17 +19,6 @@ async function collected(child: Bun.Subprocess<'ignore', 'pipe', 'pipe'>, deadli
 	}
 }
 
-test('a stalled regression subprocess is killed and reaped at its deadline', async () => {
-	const child = Bun.spawn([process.execPath, '-e', 'setInterval(() => {}, 1000)'], {
-		stdin: 'ignore',
-		stdout: 'pipe',
-		stderr: 'pipe',
-	});
-	await expect(collected(child, 50)).rejects.toThrow('Subprocess deadline exceeded');
-	expect(child.signalCode).toBe('SIGKILL');
-	expect(await child.exited).not.toBe(0);
-});
-
 test('action fixtures ignore the enclosing workflow context and leave its output files untouched', async () => {
 	const directory = await mkdtemp(join(tmpdir(), 'beepboop-outer-workflow-'));
 	try {

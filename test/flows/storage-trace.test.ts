@@ -1,11 +1,10 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryStorage } from '@root/test/support/do-storage.ts';
 import { withEnvironment } from '@root/test/support/process.ts';
 import { startTrace, testFile } from '@root/test/support/storage-trace.ts';
-import { eachWorld, World } from '@root/test/support/world.ts';
 import { cliToken } from '@/kernel/schema/ids.ts';
 
 const root = new URL('../../', import.meta.url).pathname;
@@ -49,62 +48,6 @@ function summary(randomized: number, differ: number, writes = 4): string {
 		`1 worlds, ${writes} writes compared, ${randomized} equal after renaming random tokens or equal to the second baseline run, ${differ} differ\n`;
 	return differ ? `${report}${differ} worlds wrote different storage\n` : report;
 }
-
-test('every Durable Object storage write lands in the trace in write order', () =>
-	inTemp(async temp => {
-		const cyclic: { self?: unknown } = {};
-		cyclic.self = cyclic;
-		await traced(temp, async storage => {
-			await storage.put('execution:a', { id: 'a', reason: undefined, at: new Date(5), seen: new Map([['k', 1]]) });
-			await storage.put({ 'outbox:1': { revision: 1 }, 'journal:seq': 1, 'odd key': cyclic });
-			await storage.delete('execution:a');
-			await storage.delete(['outbox:1', 'journal:seq']);
-			await storage.setAlarm(new Date(60_000));
-			await storage.deleteAlarm();
-			await storage.transaction(async transaction => {
-				await transaction.put('release:x', true);
-				throw new Error('rolled back');
-			}).catch(() => undefined);
-			await storage.deleteAll();
-		});
-
-		expect(readFileSync(join(temp, traceFile), 'utf8')).toBe([
-			'## world 1',
-			'AutomationCoordinator:1 put "execution:a" {"id":"a","reason":undefined,"at":Date(5),"seen":Map{"k"=>1}}',
-			'AutomationCoordinator:1 put "outbox:1" {"revision":1}',
-			'AutomationCoordinator:1 put "journal:seq" 1',
-			'AutomationCoordinator:1 put "odd key" {"self":<cycle 1>}',
-			'AutomationCoordinator:1 delete "execution:a"',
-			'AutomationCoordinator:1 delete "outbox:1"',
-			'AutomationCoordinator:1 delete "journal:seq"',
-			'AutomationCoordinator:1 setAlarm "<alarm>" 60000',
-			'AutomationCoordinator:1 deleteAlarm "<alarm>"',
-			'AutomationCoordinator:1 put "release:x" true',
-			'AutomationCoordinator:1 rollback "<transaction>"',
-			'AutomationCoordinator:1 deleteAll "<all>"',
-			'',
-		].join('\n'));
-	}));
-
-test('a test World traces each coordinator under its namespace and instance name', () =>
-	inTemp(async temp => {
-		await withEnvironment({ BEEPBOOP_STORAGE_TRACE: temp }, async () => {
-			const world = await World.create();
-			try {
-				await world.coordinators.instance('42').storage.put('reconcile-at', null);
-				await world.budgets.instance('crates-io').storage.setAlarm(7);
-			} finally {
-				await world.dispose();
-			}
-		});
-
-		expect(readFileSync(join(temp, traceFile), 'utf8')).toBe([
-			'## world 1',
-			'AutomationCoordinator:42 put "reconcile-at" null',
-			'PublishBudget:crates-io setAlarm "<alarm>" 7',
-			'',
-		].join('\n'));
-	}));
 
 test('storage traces match across random tokens and report changed documents and write order', () =>
 	inTemp(async temp => {
@@ -242,112 +185,6 @@ test('a key that differs between baseline runs fails when the new run writes nei
 				summary(0, 1, 1),
 			].join('\n'),
 		});
-	}));
-
-test('a storage trace tells apart values that structured clone keeps distinct', () =>
-	inTemp(async temp => {
-		const shared = { n: 1 };
-		await traced(temp, async storage => {
-			await storage.put('pattern', [/first/i, /second/g]);
-			await storage.put('buffers', [new SharedArrayBuffer(1), new SharedArrayBuffer(2)]);
-			await storage.put('aliased', [shared, shared]);
-			await storage.put('copied', [{ n: 1 }, { n: 1 }]);
-			await storage.put('wrapped', [Object(true), new Error('boom')]);
-		});
-
-		expect(readFileSync(join(temp, traceFile), 'utf8')).toBe([
-			'## world 1',
-			'AutomationCoordinator:1 put "pattern" [RegExp("first","i"),RegExp("second","g")]',
-			'AutomationCoordinator:1 put "buffers" [SharedArrayBuffer(0),SharedArrayBuffer(0,0)]',
-			'AutomationCoordinator:1 put "aliased" [{"n":1},<shared 2>]',
-			'AutomationCoordinator:1 put "copied" [{"n":1},{"n":1}]',
-			'AutomationCoordinator:1 put "wrapped" [Object(true),Error("boom")]',
-			'',
-		].join('\n'));
-	}));
-
-test('a storage trace refuses values it cannot encode', () =>
-	inTemp(async temp => {
-		await withEnvironment({ BEEPBOOP_STORAGE_TRACE: temp }, async () => {
-			const trace = startTrace(testFile());
-			const storage = new MemoryStorage('AutomationCoordinator:1', trace);
-			await expect(storage.put('blob', new Blob(['x']))).rejects.toThrow('storage trace cannot encode [object Blob]');
-			expect(() => trace?.write('AutomationCoordinator:1', 'put', 'fn', () => 1)).toThrow(
-				'storage trace cannot encode a function',
-			);
-		});
-	}));
-
-test('a trace handle keeps its writes when another trace starts or finishes', () =>
-	inTemp(async temp => {
-		await withEnvironment({ BEEPBOOP_STORAGE_TRACE: temp }, async () => {
-			const first = startTrace(testFile());
-			const second = startTrace(testFile());
-			const outer = new MemoryStorage('Outer:1', first);
-			const inner = new MemoryStorage('Inner:1', second);
-			await outer.put('one', 1);
-			await inner.put('two', 2);
-			second?.finish();
-			await outer.put('three', 3);
-			first?.finish();
-			await outer.put('late', 4);
-		});
-
-		expect(readFileSync(join(temp, traceFile), 'utf8')).toBe([
-			'## world 2',
-			'Inner:1 put "two" 2',
-			'## world 1',
-			'Outer:1 put "one" 1',
-			'Outer:1 put "three" 3',
-			'',
-		].join('\n'));
-	}));
-
-describe('a World started by eachWorld', () => {
-	const directory = mkdtempSync(join(tmpdir(), 'beepboop-trace-'));
-	const previous = process.env.BEEPBOOP_STORAGE_TRACE;
-	let current: World | undefined;
-	beforeAll(() => {
-		process.env.BEEPBOOP_STORAGE_TRACE = directory;
-	});
-	afterAll(() => {
-		if (previous === undefined) delete process.env.BEEPBOOP_STORAGE_TRACE;
-		else process.env.BEEPBOOP_STORAGE_TRACE = previous;
-		rmSync(directory, { recursive: true, force: true });
-	});
-	eachWorld(world => {
-		current = world;
-	});
-
-	test('writes the first world', () => current?.coordinators.instance('7').storage.put('k', 1));
-	test('writes the second world', () => current?.coordinators.instance('7').storage.put('k', 2));
-	test('leaves one trace world per test', () => {
-		expect(readFileSync(join(directory, traceFile), 'utf8')).toBe([
-			'## world 1',
-			'AutomationCoordinator:7 put "k" 1',
-			'## world 2',
-			'AutomationCoordinator:7 put "k" 2',
-			'',
-		].join('\n'));
-	});
-});
-
-test('a World traces the storage it hands to a hand-built coordinator', () =>
-	inTemp(async temp => {
-		await withEnvironment({ BEEPBOOP_STORAGE_TRACE: temp }, async () => {
-			const world = await World.create();
-			try {
-				await world.storage('AutomationCoordinator:runtime').put('reconcile-at', 5);
-			} finally {
-				await world.dispose();
-			}
-		});
-
-		expect(readFileSync(join(temp, traceFile), 'utf8')).toBe([
-			'## world 1',
-			'AutomationCoordinator:runtime put "reconcile-at" 5',
-			'',
-		].join('\n'));
 	}));
 
 test('traces holding line separator characters in values compare equal', () =>

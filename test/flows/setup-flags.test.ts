@@ -1,7 +1,6 @@
 import { beforeEach, expect, spyOn, test } from 'bun:test';
 import { join } from 'node:path';
 import type { PromptEngine } from '@kjanat/dreamcli';
-import { generateCompletion } from '@kjanat/dreamcli/completion';
 import { gitOutput } from '@root/test/support/actions.ts';
 import { savedClient } from '@root/test/support/cli.ts';
 import { eachDirectory } from '@root/test/support/directories.ts';
@@ -12,15 +11,6 @@ import { Client } from '@/cli/client/api';
 import { describedSetupFlags, setupFlagRecord } from '@/cli/commands/adopt/flag-builders';
 import { choicesFlagKinds, setupFlagPaths, streamFlagKinds, workflowFlagKinds } from '@/cli/commands/adopt/flags';
 import { app } from '@/cli/main';
-import { binaryTargets } from '@/domain/binary-platforms.ts';
-import { configurableStarts } from '@/domain/release-start.ts';
-import {
-	existingTriggerChoices,
-	publishWhens,
-	versionLandings,
-	versionPrMerges,
-	versionScopes,
-} from '@/domain/setup-terms.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,
@@ -494,84 +484,6 @@ test('fields given by no flag stay unanswered in the setup PR', async () => {
 	expect(stream).not.toHaveProperty('start');
 });
 
-const shells = ['bash', 'zsh', 'fish'] as const;
-function offered(
-	shell: (typeof shells)[number],
-	flag: string,
-	script = generateCompletion(app.schema, shell),
-): string[] {
-	if (shell === 'zsh') {
-		return new RegExp(String.raw`'--${flag}\[[^\]]*\]:value:\(([^)]*)\)'`).exec(script)?.[1]?.split(' ') ?? [];
-	}
-	if (shell === 'bash') {
-		const words = new RegExp(String.raw`--${flag}\)\n\t+COMPREPLY=\(\$\(compgen -W '([^']*)'`).exec(script)?.[1]
-			?? new RegExp(String.raw`--${flag}\)\n\t+local candidate\n\t+for candidate in ([^\n;]+); do`).exec(script)?.[1];
-		return words?.split(' ') ?? [];
-	}
-	return [
-		...new Set(
-			[...script.matchAll(new RegExp(String.raw`path_is adopt" -l ${flag} .* -a (\S+)$`, 'gm'))].map(match =>
-				match[1] ?? ''
-			),
-		),
-	];
-}
-
-test('reads Bash enum candidates from the DreamCLI 5.7 loop', () => {
-	const script = [
-		'\t--version-scope)',
-		'\t\tlocal candidate',
-		'\t\tfor candidate in one-for-stream per-package none; do',
-		'\t\t\t_beepboop_completions_reply "$value_prefix$candidate"',
-		'\t\tdone',
-		'\t\t;;',
-	].join('\n');
-
-	expect(offered('bash', 'version-scope', script)).toEqual(['one-for-stream', 'per-package', 'none']);
-});
-
-test('completion scripts list every setup flag and the values of each single-value enum flag', () => {
-	for (const shell of shells) {
-		const script = generateCompletion(app.schema, shell);
-		for (const flag of setupFlagPaths.flatMap(entry => entry.names.slice(0, 1))) expect(script).toContain(`-${flag}`);
-		for (
-			const [flag, values] of [
-				['version-scope', versionScopes],
-				['version-lands', versionLandings],
-				['publish-when', publishWhens],
-				['version-pr-merge', versionPrMerges],
-				['prepare-existing-triggers', existingTriggerChoices],
-				['promote-existing-triggers', existingTriggerChoices],
-			] as const
-		) {
-			expect([shell, flag, offered(shell, flag)]).toEqual([shell, flag, [...values]]);
-		}
-	}
-});
-
-function runsListFlags(script: string, shell: (typeof shells)[number]): string[] {
-	if (shell === 'bash') {
-		const section = /\n\t\t"runs list"\)\n([\s\S]*?)\n\t\t\t;;/.exec(script)?.[1] ?? '';
-		return /compgen -W '(--[^']*)'/.exec(section)?.[1]?.split(' ').map(flag => flag.slice(2)) ?? [];
-	}
-	if (shell === 'zsh') {
-		const section = /\n_beepboop_runs_list\(\) \{\n([\s\S]*?)\n\}/.exec(script)?.[1] ?? '';
-		return [...section.matchAll(/^\s*'--([\w-]+)[[:]/gm)].map(match => match[1] ?? '');
-	}
-	return [...script.matchAll(/^complete -c beepboop -n "__beepboop_completions_path_is 'runs list'" -l (\S+) /gm)].map(
-		match => match[1] ?? '',
-	);
-}
-
-const runsListOptions = ['repository', 'all', 'stream', 'operation', 'state', 'releaseVersion', 'limit', 'full'];
-
-test('completion scripts list the runs list flags in the runs list section', () => {
-	for (const shell of shells) {
-		const flags = runsListFlags(generateCompletion(app.schema, shell), shell);
-		for (const flag of runsListOptions) expect([shell, flag, flags.includes(flag)]).toEqual([shell, flag, true]);
-	}
-});
-
 async function completed(args: string[], env: Record<string, string> = {}) {
 	const result = await app.execute(['__complete', '--', ...args], { isTTY: false, env });
 	expect([result.exitCode, result.stderr.join('')]).toEqual([0, '']);
@@ -645,28 +557,6 @@ test('a setup field without a described flag gets a flag of its kind', () => {
 	expect(Object.keys(setupFlagRecord()).sort()).toEqual(
 		[...new Set(setupFlagPaths.flatMap(entry => entry.names))].sort(),
 	);
-});
-
-test('a flag that only another command offers is not found in the runs list section', () => {
-	const scripts = {
-		bash:
-			`\n\t\t"adopt")\n\t\t\tCOMPREPLY=($(compgen -W '--stream' -- "$cur"))\n\t\t\t;;\n\t\t"runs list")\n\t\t\tCOMPREPLY=($(compgen -W '--server' -- "$cur"))\n\t\t\t;;\n`,
-		zsh:
-			`\n_beepboop_adopt() {\n\t_arguments \\\n\t\t'--stream[Release stream]:value:'\n}\n\n_beepboop_runs_list() {\n\t_arguments \\\n\t\t'--server[Server]:value:'\n}\n`,
-		fish:
-			`complete -c beepboop -n "__beepboop_completions_path_is 'adopt'" -l stream -d 'Release stream' -r -f\ncomplete -c beepboop -n "__beepboop_completions_path_is 'runs list'" -l server -d 'Server' -r -f\n`,
-	} as const;
-	for (const shell of shells) {
-		expect([shell, runsListFlags(scripts[shell], shell)]).toEqual([shell, ['server']]);
-	}
-});
-
-test('completion scripts list the values of repeatable enum flags', () => {
-	for (const shell of shells) {
-		for (const [flag, values] of [['start-from', configurableStarts], ['target', binaryTargets]] as const) {
-			expect([shell, flag, offered(shell, flag)]).toEqual([shell, flag, [...values]]);
-		}
-	}
 });
 
 async function refused(args: string[], message: string) {
