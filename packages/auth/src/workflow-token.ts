@@ -4,7 +4,7 @@ import type { BotIdentity } from '@/github/app.ts';
 import type { RevisionFiles } from '@/github/contents.ts';
 import type { DomainError } from '@/kernel/errors/domain-error.ts';
 import { forbidden, invalid } from '@/kernel/errors/domain-error.ts';
-import { yaml } from '@/kernel/parse/yaml.ts';
+import { githubActionsYaml } from '@/kernel/parse/yaml.ts';
 import { array, record } from '@/kernel/schema/result.ts';
 
 export type TokenPermissions = Record<string, 'read' | 'write'>;
@@ -49,7 +49,7 @@ function within(path: string, file: string): boolean {
 }
 
 function localUses(source: string): Option.Option<string[]> {
-	const parsed = yaml(source);
+	const parsed = githubActionsYaml(source);
 	if (Result.isFailure(parsed)) return Option.none();
 	const document = parsed.success;
 	const holders = [

@@ -9,7 +9,7 @@ import {
 	matrixLimit,
 	staticGuard,
 } from '@/discovery/release-graph/bindings.ts';
-import { yaml } from '@/kernel/parse/yaml.ts';
+import { githubActionsYaml } from '@/kernel/parse/yaml.ts';
 import { escapeRegExp } from '@/kernel/text/patterns.ts';
 
 export interface WorkflowDocument {
@@ -31,7 +31,7 @@ const workflowPath = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 export function workflowDocuments(files: Iterable<readonly [string, string]>): WorkflowDocument[] {
 	return [...files].flatMap(([path, source]) => {
 		if (!workflowPath.test(path)) return [];
-		const parsed = yaml(source);
+		const parsed = githubActionsYaml(source);
 		return Result.isFailure(parsed)
 			? []
 			: [{ file: path.slice('.github/workflows/'.length), path, document: parsed.success }];
@@ -127,7 +127,7 @@ export function actionBindings(
 	source: string | undefined,
 	supplied: Readonly<Record<string, unknown>>,
 ): { definition: Record<string, unknown>; bindings: Record<string, string> } {
-	const parsed = source === undefined ? undefined : yaml(source);
+	const parsed = source === undefined ? undefined : githubActionsYaml(source);
 	const manifest = parsed && Result.isSuccess(parsed) ? parsed.success : {};
 	return {
 		definition: object(manifest.runs),

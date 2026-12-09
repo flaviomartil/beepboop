@@ -4,7 +4,7 @@ import { workflowEvents } from '@/discovery/release-graph/calls.ts';
 import { jobNeeds } from '@/discovery/workflow-analysis/job-gate.ts';
 import { ownedBinaryJob } from '@/discovery/workflow-analysis/owned-binary-job.ts';
 import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { yaml } from '@/kernel/parse/yaml.ts';
+import { githubActionsYaml } from '@/kernel/parse/yaml.ts';
 import { identifierPattern } from '@/kernel/schema/ids.ts';
 
 export interface WorkflowEvidence {
@@ -29,7 +29,7 @@ export function actionRole(value: unknown): string | undefined {
 	)?.[1];
 }
 export function workflowEvidence(file: string, source: string): Result.Result<WorkflowEvidence, DomainError> {
-	return yaml(source).pipe(Result.map(document => evidenceOf(file, document)));
+	return githubActionsYaml(source).pipe(Result.map(document => evidenceOf(file, document)));
 }
 /** Why setup cannot patch a job in place; integrate refuses the same jobs. */
 export function jobObstacles(jobs: Record<string, unknown>): Record<string, string[]> {

@@ -293,6 +293,49 @@ test('a single job counts only an unconditional planned checkout after its exist
 		.toContain(order);
 });
 
+test('setup refuses to rewrite a step that repeats the insert directive key', () => {
+	const publishRefs = (inputs: readonly string[]) =>
+		[
+			'name: Publish',
+			'run-name: ${{ inputs.beepboop_title || github.workflow }}',
+			'on:',
+			'  workflow_dispatch:',
+			'    inputs:',
+			'      beepboop_execution_id: { type: string, required: true }',
+			'      beepboop_title: { type: string, required: false }',
+			'permissions: { contents: write, id-token: write }',
+			'jobs:',
+			'  publish:',
+			'    runs-on: ubuntu-latest',
+			'    steps:',
+			'      - uses: kjanat/beepboop/actions/begin@v1',
+			'        id: beepboop',
+			'        with: { execution-id: "${{ inputs.beepboop_execution_id }}", stream: main, operation: promote }',
+			'      - uses: actions/checkout@v7',
+			'        with: { ref: "${{ fromJSON(steps.beepboop.outputs.context).sourceSha }}" }',
+			'      - uses: kjanat/beepboop/actions/publish-refs@v1',
+			'        with:',
+			...inputs,
+			'',
+		].join('\n');
+	const blocker =
+		'publish.yml: job publish repeats the ${{ insert }} key in a step that setup must change; change that step by hand';
+	const repeated = integration(
+		publishRefs([
+			'          ${{ insert }}: ${{ fromJSON(vars.first_inputs) }}',
+			'          ${{ insert }}: ${{ fromJSON(vars.second_inputs) }}',
+		]),
+		{ files: ['dist/index.js'] },
+	);
+	expect(repeated.blockers).toContain(blocker);
+	expect(repeated.content.match(/\$\{\{ insert \}\}/g)).toHaveLength(2);
+	const single = integration(publishRefs(['          ${{ insert }}: ${{ fromJSON(vars.first_inputs) }}']), {
+		files: ['dist/index.js'],
+	});
+	expect(single.blockers).not.toContain(blocker);
+	expect(single.content).toContain('dist/index.js');
+});
+
 test('a workflow wired across jobs, or one wired job that depends on another, stays unchanged', () => {
 	expect(integrated(base)).toEqual({
 		content: base,

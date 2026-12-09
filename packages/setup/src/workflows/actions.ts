@@ -1,5 +1,6 @@
 import type { Document, Scalar } from 'yaml';
 import { isScalar, parseDocument, visit } from 'yaml';
+import { githubActionsYamlDocument } from '@/kernel/parse/yaml.ts';
 
 interface Pin {
 	repository: string;
@@ -62,7 +63,7 @@ export function matchEnding(rendered: string, original: string | undefined): str
 }
 
 export function annotatePins(source: string): string {
-	const document = parseDocument(source);
+	const document = githubActionsYamlDocument(source);
 	visit(document, {
 		Pair(_, pair) {
 			if (!isScalar(pair.key) || pair.key.value !== 'uses' || !isScalar(pair.value)) return;

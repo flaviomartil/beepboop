@@ -22,7 +22,7 @@ import type { SnapshotSource } from '@/github/contents.ts';
 import type { DomainError } from '@/kernel/errors/domain-error.ts';
 import { precondition } from '@/kernel/errors/domain-error.ts';
 import { ioConcurrency } from '@/kernel/http/retry.ts';
-import { yaml } from '@/kernel/parse/yaml.ts';
+import { githubActionsYaml } from '@/kernel/parse/yaml.ts';
 import { parentDirectory } from '@/kernel/path/relative-path.ts';
 import { escapeRegExp, within } from '@/kernel/text/patterns.ts';
 
@@ -65,7 +65,7 @@ function content(path: string): boolean {
 function workflowTagPrefixes(files: ReadonlyMap<string, string>): string[] {
 	return [...files].flatMap(([path, source]) => {
 		if (!/^\.github\/workflows\/[^/]+\.ya?ml$/.test(path)) return [];
-		const parsed = yaml(source);
+		const parsed = githubActionsYaml(source);
 		if (Result.isFailure(parsed)) return [];
 		const tags = object(object(parsed.success.on).push).tags;
 		const patterns: unknown[] = Array.isArray(tags) ? tags : [tags];

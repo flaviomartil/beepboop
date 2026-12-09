@@ -25,7 +25,7 @@ import {
 } from '@/discovery/release-graph/package-managers.ts';
 import { executed, isolatedLines, posixShell, walkDirectories } from '@/discovery/release-graph/shell.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
-import { yaml } from '@/kernel/parse/yaml.ts';
+import { githubActionsYaml, yaml } from '@/kernel/parse/yaml.ts';
 import { escapeRegExp, globMatches, within } from '@/kernel/text/patterns.ts';
 
 export const destinations = [
@@ -680,7 +680,7 @@ function actionEffects(
 	for (const file of [`${path}/action.yml`, `${path}/action.yaml`]) {
 		const text = snapshot.files[file];
 		if (text !== undefined) {
-			const parsed = yaml(text);
+			const parsed = githubActionsYaml(text);
 			const definition = object(Result.isSuccess(parsed) ? parsed.success.runs : undefined);
 			const steps = Array.isArray(definition.steps)
 				? definition.steps.filter(step =>

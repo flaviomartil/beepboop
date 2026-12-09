@@ -1,6 +1,6 @@
 import { Result } from 'effect';
 import { object } from '@/discovery/managers/manifest-editing.ts';
-import { yaml } from '@/kernel/parse/yaml.ts';
+import { githubActionsYaml } from '@/kernel/parse/yaml.ts';
 
 export interface CheckJob {
 	label: string;
@@ -10,7 +10,7 @@ export interface CheckJob {
 }
 
 export function checkJobs(source: string): CheckJob[] {
-	const parsed = yaml(source);
+	const parsed = githubActionsYaml(source);
 	if (Result.isFailure(parsed)) return [];
 	return Object.entries(object(parsed.success.jobs)).map(([id, value]) => {
 		const job = object(value);

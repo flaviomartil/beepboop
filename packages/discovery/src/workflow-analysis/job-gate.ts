@@ -1,6 +1,6 @@
 import { Schema } from 'effect';
-import { parseDocument } from 'yaml';
 import type { RunJob } from '@/github/run-state.ts';
+import { githubActionsYamlDocument } from '@/kernel/parse/yaml.ts';
 import { looseStruct, mutableArray, mutableRecord, safeDecode } from '@/kernel/schema/structs.ts';
 
 const jobSchema = looseStruct({
@@ -24,7 +24,7 @@ export function jobNeeds<T>(needs: T | T[] | undefined): T[] {
 }
 
 export function workflowJobs(source: string): WorkflowJobs | undefined {
-	const document = parseDocument(source);
+	const document = githubActionsYamlDocument(source);
 	if (document.errors.length) return undefined;
 	const parsed = safeDecode(workflowSchema, document.toJS());
 	if (!parsed.success) return undefined;

@@ -1,15 +1,44 @@
 import { Result } from 'effect';
-import type { Document } from 'yaml';
-import { parseDocument } from 'yaml';
+import type { Document, Node, ParsedNode } from 'yaml';
+import { isScalar, parseDocument, visit } from 'yaml';
 import { DomainError, precondition } from '@/kernel/errors/domain-error.ts';
 import { record } from '@/kernel/schema/result.ts';
 
+const githubActionsInsertDirectiveKeyPattern = /^\$\{\{\s*insert\s*\}\}$/;
+
+export function isGithubActionsInsertDirectiveKeyText(keyText: string): boolean {
+	return githubActionsInsertDirectiveKeyPattern.test(keyText);
+}
+function isGithubActionsInsertDirectiveKey(key: unknown): boolean {
+	return isScalar(key) && typeof key.value === 'string' && isGithubActionsInsertDirectiveKeyText(key.value);
+}
+export function repeatsGithubActionsInsertDirectiveKeys(node: Node): boolean {
+	let repeated = false;
+	visit(node, {
+		Map(_, map) {
+			if (map.items.filter(pair => isGithubActionsInsertDirectiveKey(pair.key)).length < 2) return undefined;
+			repeated = true;
+			return visit.BREAK;
+		},
+	});
+	return repeated;
+}
+export function githubActionsMappingKeysAreDuplicates(existingKey: ParsedNode, candidateKey: ParsedNode): boolean {
+	if (isGithubActionsInsertDirectiveKey(existingKey) && isGithubActionsInsertDirectiveKey(candidateKey)) return false;
+	return existingKey === candidateKey
+		|| (isScalar(existingKey) && isScalar(candidateKey) && existingKey.value === candidateKey.value);
+}
 export function yamlDocument(source: string): Document.Parsed {
 	return parseDocument(source, { uniqueKeys: true });
 }
-export function validYaml(source: string, message: string): Result.Result<Document.Parsed, DomainError> {
-	const document = yamlDocument(source);
+export function githubActionsYamlDocument(source: string): Document.Parsed {
+	return parseDocument(source, { uniqueKeys: githubActionsMappingKeysAreDuplicates });
+}
+function validDocument(document: Document.Parsed, message: string): Result.Result<Document.Parsed, DomainError> {
 	return document.errors.length ? Result.fail(precondition(message)) : Result.succeed(document);
+}
+export function validYaml(source: string, message: string): Result.Result<Document.Parsed, DomainError> {
+	return validDocument(yamlDocument(source), message);
 }
 export function yamlData(document: Document): unknown {
 	if (document.errors.length) throw precondition('Invalid YAML');
@@ -25,14 +54,22 @@ export function yamlData(document: Document): unknown {
 		throw error;
 	}
 }
-export function yaml(source: string): Result.Result<Record<string, unknown>, DomainError> {
-	return validYaml(source, 'Invalid YAML').pipe(
-		Result.flatMap(document => Result.try({
-			try: () => Result.getOrElse(record(yamlData(document)), () => ({})),
+function documentRecord(
+	document: Result.Result<Document.Parsed, DomainError>,
+): Result.Result<Record<string, unknown>, DomainError> {
+	return document.pipe(
+		Result.flatMap(valid => Result.try({
+			try: () => Result.getOrElse(record(yamlData(valid)), () => ({})),
 			catch: error => {
 				if (error instanceof DomainError) return error;
 				throw error;
 			},
 		})),
 	);
+}
+export function yaml(source: string): Result.Result<Record<string, unknown>, DomainError> {
+	return documentRecord(validYaml(source, 'Invalid YAML'));
+}
+export function githubActionsYaml(source: string): Result.Result<Record<string, unknown>, DomainError> {
+	return documentRecord(validDocument(githubActionsYamlDocument(source), 'Invalid YAML'));
 }

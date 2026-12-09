@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { Result } from 'effect';
 import type { Alias, Document, Node } from 'yaml';
-import { isAlias, isMap, isNode, isSeq, parseDocument, visit } from 'yaml';
+import { isAlias, isMap, isNode, isSeq, visit } from 'yaml';
 import { object } from '@/discovery/managers/manifest-editing.ts';
 import { workflowEvents } from '@/discovery/release-graph/calls.ts';
 import { jobNeeds } from '@/discovery/workflow-analysis/job-gate.ts';
@@ -13,7 +13,13 @@ import { hostedRunners } from '@/domain/runners.ts';
 import { toDomainError } from '@/kernel/errors/classify.ts';
 import type { DomainError } from '@/kernel/errors/domain-error.ts';
 import { precondition } from '@/kernel/errors/domain-error.ts';
-import { yaml, yamlData } from '@/kernel/parse/yaml.ts';
+import {
+	githubActionsYaml,
+	githubActionsYamlDocument,
+	isGithubActionsInsertDirectiveKeyText,
+	repeatsGithubActionsInsertDirectiveKeys,
+	yamlData,
+} from '@/kernel/parse/yaml.ts';
 import { escapeRegExp } from '@/kernel/text/patterns.ts';
 import { ledgerManagers, publishWaitMinutes } from '@/publication/contract.ts';
 import { crateOutcome, plainCrateNames } from '@/publication/crate-script.ts';
@@ -43,7 +49,7 @@ function beepboopAction(value: unknown): string | undefined {
 	return /^(?:(?:\$|\.)\/actions\/|kjanat\/beepboop\/actions\/)([\w-]+)(?:@[\w./-]+)?$/.exec(value)?.[1];
 }
 function jobsOf(source: string | undefined): Record<string, unknown> {
-	return object(Result.getOrElse(yaml(source ?? ''), (): Record<string, unknown> => ({})).jobs);
+	return object(Result.getOrElse(githubActionsYaml(source ?? ''), (): Record<string, unknown> => ({})).jobs);
 }
 function stepsOf(job: unknown): Record<string, unknown>[] {
 	const steps = object(job).steps;
@@ -309,7 +315,9 @@ export function integrateWorkflow(
 	distributionFiles?: string[],
 ): Result.Result<Integration, DomainError> {
 	const path = `.github/workflows/${choice.file}`, original = snapshot.files[path];
-	const document = parseDocument(original ?? `name: ${workflowName(stream, operation)}\non: {}\njobs: {}\n`);
+	const document = githubActionsYamlDocument(
+		original ?? `name: ${workflowName(stream, operation)}\non: {}\njobs: {}\n`,
+	);
 	if (document.errors.length) return Result.fail(precondition(`${choice.file}: invalid YAML`));
 	return Result.try({
 		try: () =>
@@ -365,7 +373,7 @@ export function integrateReleaseWorkflow(
 		if (prepare.file !== promote.file || prepareJob === publishJob) {
 			return fail('preparation and publication need different jobs');
 		}
-		const document = parseDocument(snapshot.files[path] ?? 'name: Release\non: {}\njobs: {}\n');
+		const document = githubActionsYamlDocument(snapshot.files[path] ?? 'name: Release\non: {}\njobs: {}\n');
 		if (document.errors.length) return fail('invalid YAML');
 		const existing = snapshot.files[path] !== undefined;
 		const raw = yield* Result.try({ try: () => object(yamlData(document)), catch: toDomainError });
@@ -402,7 +410,7 @@ export function integrateReleaseWorkflow(
 			blockers.push(...result.blockers);
 			notes.push(...result.notes);
 		}
-		const combined = parseDocument(source);
+		const combined = githubActionsYamlDocument(source);
 		combined.setIn(['on', 'workflow_dispatch', 'inputs', 'beepboop_operation'], {
 			description: 'Release step',
 			type: 'choice',
@@ -470,18 +478,26 @@ function aliasTargets(document: Document): Map<Alias, Node> {
 	});
 	return targets;
 }
+function containsGithubActionsInsertDirectiveKey(value: unknown): boolean {
+	if (Array.isArray(value)) return value.some(containsGithubActionsInsertDirectiveKey);
+	if (typeof value !== 'object' || value === null) return false;
+	return Object.entries(value).some(([key, entry]) =>
+		isGithubActionsInsertDirectiveKeyText(key) || containsGithubActionsInsertDirectiveKey(entry)
+	);
+}
+type StepsRewrite = 'rewritten' | 'refusedToDropRepeatedInsertDirectiveKeys';
 function setSteps(
 	document: Document,
 	jobName: string,
 	steps: Record<string, unknown>[],
 	previous: unknown,
 	targets: Map<Alias, Node>,
-): void {
+): StepsRewrite {
 	const path = ['jobs', jobName, 'steps'];
 	const sequence = document.getIn(path, true);
 	if (!isSeq(sequence) || !Array.isArray(previous)) {
 		document.setIn(path, steps);
-		return;
+		return 'rewritten';
 	}
 	const nodes = sequence.items, taken = new Set<number>();
 	const matches = steps.map(step => {
@@ -519,10 +535,18 @@ function setSteps(
 		for (const at of rebound) matches[at] = undefined;
 		settled = rebound.size === 0;
 	}
+	const keptIndexes = new Set(matches.flatMap(index => index === undefined ? [] : [index]));
+	const dropsRepeatedInsertDirectiveKeys =
+		nodes.some((node, index) =>
+			!keptIndexes.has(index) && isNode(node) && repeatsGithubActionsInsertDirectiveKeys(node)
+		)
+		&& steps.some((step, position) => matches[position] === undefined && containsGithubActionsInsertDirectiveKey(step));
+	if (dropsRepeatedInsertDirectiveKeys) return 'refusedToDropRepeatedInsertDirectiveKeys';
 	sequence.items = steps.map((step, position) => {
 		const index = matches[position];
 		return index === undefined ? document.createNode(step) : nodes[index];
 	});
+	return 'rewritten';
 }
 function integrate(
 	document: Document.Parsed,
@@ -1029,7 +1053,12 @@ function integrate(
 		}
 	}
 	// Only rewrite the steps sequence when integration changes it; existing steps keep comments.
-	if (!existingBegin || !isDeepStrictEqual(steps, job.steps)) setSteps(document, jobName, steps, job.steps, targets);
+	if (
+		(!existingBegin || !isDeepStrictEqual(steps, job.steps))
+		&& setSteps(document, jobName, steps, job.steps, targets) === 'refusedToDropRepeatedInsertDirectiveKeys'
+	) {
+		fail(`job ${jobName} repeats the \${{ insert }} key in a step that setup must change; change that step by hand`);
+	}
 	if (jobsMap && (!original || binaries)) jobsMap.flow = false;
 	if (binaries && jobsMap) {
 		const begin = { uses: action('begin'), id, with: { 'execution-id': executionInput, stream, operation } };
@@ -1067,7 +1096,7 @@ function integrate(
 		);
 	}
 	const unchanged = original !== undefined
-		&& isDeepStrictEqual(yamlData(parseDocument(original)), yamlData(document));
+		&& isDeepStrictEqual(yamlData(githubActionsYamlDocument(original)), yamlData(document));
 	return {
 		content: unchanged ? original : matchEnding(annotatePins(renderWorkflow(document)), original),
 		blockers,

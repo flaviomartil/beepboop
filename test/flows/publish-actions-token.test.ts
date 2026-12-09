@@ -138,6 +138,17 @@ test('the publication token compares modes and refuses local uses it cannot reso
 	});
 	expect(await issuedFor({ [run]: at('$/actions/deps/bun'), [head]: at('$/actions/deps/bun') })).toBe(true);
 	expect(await issuedFor({ [run]: at('$/actions/deps/bun'), [head]: at('$/actions/deps/bun') }, true)).toBe(false);
+	const insertDirectives = {
+		'actions/deps/bun/action.yml': file(
+			'runs:\n  using: composite\n  steps:\n    - uses: kjanat/actions@triage\n      with:\n        ${{ insert }}: ${{ inputs }}\n        ${{ insert }}: ${{ steps.credential.outputs }}\n',
+		),
+	};
+	expect(
+		await issuedFor({
+			[run]: at('$/actions/deps/bun', insertDirectives),
+			[head]: at('$/actions/deps/bun', insertDirectives),
+		}),
+	).toBe(true);
 	expect(
 		await issuedFor({
 			[run]: at('$/actions/deps/bun'),

@@ -5,7 +5,7 @@ import { emptyInventory } from '@/discovery/managers/registry.ts';
 import { workflowEvents } from '@/discovery/release-graph/calls.ts';
 import { actionRole, workflowEvidence } from '@/discovery/workflow-analysis/workflow-evidence.ts';
 import { fileProblem } from '@/kernel/errors/diagnostics.ts';
-import { yaml } from '@/kernel/parse/yaml.ts';
+import { githubActionsYaml } from '@/kernel/parse/yaml.ts';
 export const workflowDiscoverer: DiscovererOf<'workflow'> = {
 	name: 'workflow',
 	discover(snapshot) {
@@ -15,7 +15,7 @@ export const workflowDiscoverer: DiscovererOf<'workflow'> = {
 			if (!/^\.github\/workflows\/[^/]+\.ya?ml$/.test(path)) continue;
 			const parsed = Result.all({
 				evidence: workflowEvidence(path.slice('.github/workflows/'.length), source),
-				workflow: yaml(source),
+				workflow: githubActionsYaml(source),
 			});
 			if (Result.isFailure(parsed)) {
 				inventory.diagnostics.push(fileProblem(path, 'invalid-manifest', `cannot safely discover configuration`));

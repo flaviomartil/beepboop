@@ -1,4 +1,3 @@
-import { parse } from 'yaml';
 import { readableConfiguration } from '@/domain/configuration/names.ts';
 import type { Edit, Snapshot } from '@/domain/inventory.ts';
 import { onboardingBranch, updateBranch } from '@/domain/setup-branches.ts';
@@ -11,6 +10,7 @@ import {
 	versionPrMergeSentences,
 	versionPrMerges,
 } from '@/domain/setup-terms.ts';
+import { githubActionsYamlDocument, yamlData } from '@/kernel/parse/yaml.ts';
 import { listed } from '@/kernel/text/listing.ts';
 
 const configurationPath = '.github/beepboop.json';
@@ -39,7 +39,7 @@ function same(left: unknown, right: unknown): boolean {
 }
 function document(source: string): Record<string, unknown> | undefined {
 	try {
-		return record(parse(source));
+		return record(yamlData(githubActionsYamlDocument(source)));
 	} catch {
 		return undefined;
 	}
