@@ -29,6 +29,12 @@
 			"allowedVersions": "!/-dev\\./"
 		},
 		{
+			"matchManagers": ["bun"],
+			"matchPackageNames": ["astro", "@astrojs/cloudflare", "@cloudflare/vite-plugin", "wrangler"],
+			"matchUpdateTypes": ["minor", "patch"],
+			"groupName": "Astro and Cloudflare tooling"
+		},
+		{
 			"matchPackageNames": ["python", "python/cpython"],
 			"versioning": "regex:^3\\.(?<major>\\d+)(\\.(?<patch>\\d+))?$"
 		}
