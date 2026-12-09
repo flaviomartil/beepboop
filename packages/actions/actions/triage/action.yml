@@ -6,11 +6,22 @@ inputs:
     default: https://beepboop.kjanat.dev
   target:
     description: Issue or pull request URL or owner/repo#number. Defaults to the triggering item.
+    examples:
+      - owner/repo#123
+      - https://github.com/owner/repo/pull/123
   labels:
     description: JSON array of existing labels to consider. Defaults to all labels.
+    example: >-
+      [
+        "bug",
+        "documentation"
+      ]
   apply:
     description: Write changes to GitHub. Set to false to preview.
     default: "true"
+    examples:
+      - true
+      - "false"
 runs:
   using: composite
   steps:
@@ -19,14 +30,12 @@ runs:
     - name: Get TypeSafe credential
       id: credential
       shell: bash
-      env:
-        SERVICE_ORIGIN: ${{ inputs.service }}
-      run: bun "${GITHUB_ACTION_PATH}/../runtime/client.ts" triage
+      working-directory: ${{ github.action_path }}/../runtime
+      run: bun client.ts triage
+      env: { SERVICE_ORIGIN: "${{ inputs.service }}" }
     - name: Triage issue or pull request
-      uses: kjanat/actions@51c1463840bc424a321106a0e3fd266b0af58291 # triage
+      uses: kjanat/actions@triage
       with:
-        typesafe-api-key: ${{ steps.credential.outputs.typesafe-api-key }}
+        ${{ insert }}: ${{ inputs }}
+        ${{ insert }}: ${{ steps.credential.outputs }}
         token: ${{ github.token }}
-        target: ${{ inputs.target }}
-        labels: ${{ inputs.labels }}
-        apply: ${{ inputs.apply }}
