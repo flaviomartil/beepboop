@@ -495,14 +495,18 @@ test('fields given by no flag stay unanswered in the setup PR', async () => {
 });
 
 const shells = ['bash', 'zsh', 'fish'] as const;
-function offered(shell: (typeof shells)[number], flag: string): string[] {
-	const script = generateCompletion(app.schema, shell);
+function offered(
+	shell: (typeof shells)[number],
+	flag: string,
+	script = generateCompletion(app.schema, shell),
+): string[] {
 	if (shell === 'zsh') {
 		return new RegExp(String.raw`'--${flag}\[[^\]]*\]:value:\(([^)]*)\)'`).exec(script)?.[1]?.split(' ') ?? [];
 	}
 	if (shell === 'bash') {
-		return new RegExp(String.raw`--${flag}\)\n\t+COMPREPLY=\(\$\(compgen -W '([^']*)'`).exec(script)?.[1]?.split(' ')
-			?? [];
+		const words = new RegExp(String.raw`--${flag}\)\n\t+COMPREPLY=\(\$\(compgen -W '([^']*)'`).exec(script)?.[1]
+			?? new RegExp(String.raw`--${flag}\)\n\t+local candidate\n\t+for candidate in ([^\n;]+); do`).exec(script)?.[1];
+		return words?.split(' ') ?? [];
 	}
 	return [
 		...new Set(
@@ -512,6 +516,19 @@ function offered(shell: (typeof shells)[number], flag: string): string[] {
 		),
 	];
 }
+
+test('reads Bash enum candidates from the DreamCLI 5.7 loop', () => {
+	const script = [
+		'\t--version-scope)',
+		'\t\tlocal candidate',
+		'\t\tfor candidate in one-for-stream per-package none; do',
+		'\t\t\t_beepboop_completions_reply "$value_prefix$candidate"',
+		'\t\tdone',
+		'\t\t;;',
+	].join('\n');
+
+	expect(offered('bash', 'version-scope', script)).toEqual(['one-for-stream', 'per-package', 'none']);
+});
 
 test('completion scripts list every setup flag and the values of each single-value enum flag', () => {
 	for (const shell of shells) {

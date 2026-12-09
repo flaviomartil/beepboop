@@ -148,6 +148,47 @@ test('a rerun pushes nothing for the same changes and replaces the commit for ne
 	expect(Object.keys(filesAt(repository, updated.headSha ?? ''))).toContain('NOTES.md');
 });
 
+test('a stale pull head after a push is read again without writing twice', async () => {
+	const { repository, checkout } = checkedOut();
+	writeFileSync(join(checkout.dir, 'README.md'), 'initial');
+	const created = await open(repository, checkout.dir);
+	writeFileSync(join(checkout.dir, 'README.md'), 'updated');
+
+	let reads = 0, pushes = 0;
+	world.network.serve('api.github.com', async request => {
+		const path = new URL(request.url).pathname;
+		if (request.method === 'POST' && path === '/graphql') pushes++;
+		const response = await world.github.handle(request);
+		if (request.method !== 'GET' || !path.endsWith(`/pulls/${created.number}`) || ++reads !== 1) return response;
+		const pull = await response.json() as { head: { sha: string; ref: string } };
+		return Response.json({ ...pull, head: { ...pull.head, sha: created.headSha } });
+	});
+	const updated = await open(repository, checkout.dir);
+	expect(updated).toMatchObject({ number: created.number, operation: 'updated' });
+	expect(updated.headSha).toBe(repository.refs.get('heads/autofix/format') ?? '');
+	expect({ reads, pushes }).toEqual({ reads: 2, pushes: 1 });
+});
+
+test('a branch that moved before final outputs is refused without polling it', async () => {
+	const { repository, checkout } = checkedOut();
+	writeFileSync(join(checkout.dir, 'README.md'), 'initial');
+	const created = await open(repository, checkout.dir);
+	writeFileSync(join(checkout.dir, 'README.md'), 'updated');
+
+	let reads = 0;
+	world.network.serve('api.github.com', async request => {
+		const path = new URL(request.url).pathname;
+		if (request.method === 'GET' && path.endsWith(`/pulls/${created.number}`)) {
+			reads++;
+			repository.refs.set('heads/autofix/format', checkout.sha);
+		}
+		return world.github.handle(request);
+	});
+	await expect(open(repository, checkout.dir)).rejects.toThrow('changed concurrently before outputs');
+	expect(reads).toBe(1);
+	expect(repository.refs.get('heads/autofix/format')).toBe(checkout.sha);
+});
+
 test('labels and assignees are added on creation and repaired without replacing existing metadata', async () => {
 	const { repository, checkout, requests } = checkedOut();
 	writeFileSync(join(checkout.dir, 'README.md'), '# widget\n\nFormatted.\n');

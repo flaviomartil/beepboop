@@ -304,12 +304,28 @@ export function pullRequest(environment: Environment): Effect.Effect<PullRequest
 		const assignees = yield* missingMetadata(found, 'assignees', environment.PR_ASSIGNEES);
 		if (labels.length) yield* api('POST', `${repo}/issues/${number}/labels`, { labels });
 		if (assignees.length) yield* api('POST', `${repo}/issues/${number}/assignees`, { assignees });
-		const final = yield* api('GET', `${repo}/pulls/${number}`);
+		const readPull = api('GET', `${repo}/pulls/${number}`);
+		const readHead = api('GET', `${repo}/git/ref/${ref}`).pipe(
+			Effect.flatMap(value => textAt(value, 'object', 'sha')),
+		);
+		let final = yield* readPull;
+		// GitHub can serve the previous PR head after the branch ref has updated.
+		if (pushed) {
+			for (const delay of [250, 750]) {
+				if (
+					(yield* textAt(final, 'head', 'sha')) === head
+					|| (yield* textAt(final, 'state')) !== 'open' || (yield* textAt(final, 'base', 'ref')) !== base
+					|| (yield* readHead) !== head
+				) break;
+				yield* Effect.sleep(delay);
+				final = yield* readPull;
+			}
+		}
 		if (
 			(yield* textAt(final, 'state')) !== 'open' || (yield* textAt(final, 'title')) !== title
 			|| ((yield* field(final, 'body')) ?? '') !== body
 			|| (yield* textAt(final, 'head', 'sha')) !== head || (yield* textAt(final, 'base', 'ref')) !== base
-			|| (yield* textAt(yield* api('GET', `${repo}/git/ref/${ref}`), 'object', 'sha')) !== head
+			|| (yield* readHead) !== head
 		) return yield* fail('Pull request changed concurrently before outputs; inspect it and rerun');
 		const missingLabels = yield* missingMetadata(final, 'labels', environment.PR_LABELS);
 		if (missingLabels.length) {
