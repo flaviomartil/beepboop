@@ -35,7 +35,14 @@ export const onRequest = defineMiddleware(async (context, next) => {
 		);
 		if (refused) return refused;
 	}
-	const response = await next();
+	let response = await next();
+	if (
+		response.status === 404 && context.request.method === 'GET'
+		&& context.request.headers.get('Accept')?.includes('text/html')
+		&& !response.headers.get('Content-Type')?.startsWith('text/html')
+	) {
+		response = await context.rewrite('/404');
+	}
 	response.headers.set('Cache-Control', 'no-store');
 	response.headers.set('X-Content-Type-Options', 'nosniff');
 	response.headers.set('Referrer-Policy', 'same-origin');

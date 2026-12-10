@@ -1,0 +1,28 @@
+---
+import icon from '@root/assets/beepboop-icon.png';
+import { sectionPages } from '@/server/sections.ts';
+import '@/styles/dashboard.css';
+
+Astro.response.status = 404;
+---
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1">
+		<title>Page not found | Beepboop</title>
+		<link rel="icon" href="/favicon.ico?v=beepboop">
+	</head>
+	<body>
+		<main class="not-found">
+			<img src={icon.src} alt="Beepboop" width="48" height="48">
+			<h1>Page not found</h1>
+			<p>This page may have moved or been removed.</p>
+			<nav aria-label="Dashboard shortcuts">
+				<a class="button primary" href={sectionPages.overview.path}>Overview</a>
+				<a class="button quiet" href={sectionPages.executions.path}
+				>Executions</a>
+			</nav>
+		</main>
+	</body>
+</html>

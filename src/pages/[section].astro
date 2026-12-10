@@ -4,7 +4,7 @@ import { sectionAt } from '@/server/sections.ts';
 
 const current = sectionAt(`/${Astro.params.section ?? ''}`);
 if (!current || current === 'overview') {
-	return new Response('Page not found', { status: 404 });
+	return Astro.rewrite('/404');
 }
 ---
 <Workspace section={current} />
