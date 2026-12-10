@@ -1,6 +1,6 @@
 {
 	"name": "@kjanat/beepboop",
-	"version": "0.7.2",
+	"version": "0.8.0",
 	"description": "Authenticated CLI for Beepboop release automation",
 	"homepage": "https://beepboop.kjanat.dev",
 	"bugs": {
