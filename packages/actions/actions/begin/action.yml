@@ -1,20 +1,18 @@
-name: Release automation begin
-description: Begin a repository release operation using GitHub OIDC
+name: Beepboop begin
+description: Begin a Beepboop execution with GitHub OIDC. A run that Beepboop dispatched passes its execution-id. A run that Beepboop observes, such as one on a tag push, names its stream, operation and version
 inputs:
   service:
-    description: Release automation service origin
-    default: https://beepboop.kjanat.dev
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
   execution-id:
     description: Execution ID from dispatch or the begin action
     required: false
   stream:
-    description: stream
+    description: Release stream in .github/beepboop.json that an observed run belongs to
     default: main
   operation:
-    description: operation
-    default: publish
+    description: Operation of the stream that an observed run performs, such as release. Without it the run begins the publish operation and warns
   version:
-    description: version
+    description: Version that an observed run releases, such as the pushed tag
     default: ""
 outputs:
   execution-id:
@@ -33,15 +31,15 @@ runs:
   using: composite
   steps:
     - name: Setup Bun
-      id: bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
       uses: $/packages/actions/actions/deps/bun
     - name: Begin release
       id: client
       shell: bash
       env:
-        EXECUTION_ID: ${{ inputs.execution-id || env.BEEPBOOP_EXECUTION_ID }}
+        EXECUTION_ID: ${{ inputs.execution-id }}
         OPERATION: ${{ inputs.operation }}
-        RELEASE_VERSION: ${{ inputs.version }}
+        VERSION: ${{ inputs.version }}
         SERVICE_ORIGIN: ${{ inputs.service }}
         STREAM: ${{ inputs.stream }}
       run: bun "${GITHUB_ACTION_PATH}/../runtime/client.ts" begin

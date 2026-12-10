@@ -7,7 +7,7 @@
 		"./*": "./src/*"
 	},
 	"dependencies": {
-		"@beepboopbot/discovery": "workspace:*",
+		"@beepboopbot/contract": "workspace:*",
 		"@beepboopbot/domain": "workspace:*",
 		"@beepboopbot/github": "workspace:*",
 		"@beepboopbot/host": "workspace:*",

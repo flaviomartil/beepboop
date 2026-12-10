@@ -2,14 +2,15 @@ import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Scope } from 'effect';
 import { Effect, Schema } from 'effect';
+import { executableFileMode, regularFileMode } from '@/domain/git-file-modes.ts';
 import { repositoryNamePattern } from '@/domain/repository-name.ts';
 import { git as runGit } from '@/host/git.ts';
 import { writeOutputTo } from '@/host/github-output.ts';
 import { shaPattern } from '@/kernel/schema/ids.ts';
 import { matchesPattern } from '@/kernel/schema/structs.ts';
-import { bundleRuntime } from '@/tooling/actions/runtime-bundle';
-import type { ToolFailure } from '@/tooling/runtime';
-import { attempt, main, parse, refuse, temporaryDirectory } from '@/tooling/runtime';
+import { bundleRuntime } from '@/tooling/actions/runtime-bundle.ts';
+import type { ToolFailure } from '@/tooling/runtime.ts';
+import { attempt, main, parse, refuse, temporaryDirectory } from '@/tooling/runtime.ts';
 
 const actionsSource = 'packages/actions/actions';
 const actionsBranch = 'refs/heads/actions';
@@ -71,7 +72,7 @@ export const distributionTree = Effect.fn('distributionTree')(function*(
 			'update-index',
 			'--add',
 			'--cacheinfo',
-			`${executable ? '100755' : '100644'},${blob},actions/runtime/${name}`,
+			`${executable ? executableFileMode : regularFileMode},${blob},actions/runtime/${name}`,
 		], env);
 	}
 	return yield* git(root, ['write-tree'], env);

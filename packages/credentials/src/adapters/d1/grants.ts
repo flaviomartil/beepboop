@@ -1,12 +1,12 @@
 import { Effect } from 'effect';
-import type { Grant } from '@/credentials/grant.ts';
-import { grantRow, parseGrant } from '@/credentials/grant.ts';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { encodeGrant, parseGrant } from '@/credentials/grant.ts';
+import type { Grant } from '@/domain/credential-grants.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import { mutableArray } from '@/kernel/schema/structs.ts';
-import type { Sql, SqlDatabase } from '@/persistence/d1/database';
-import { parse, sql, upsertDocument } from '@/persistence/d1/database';
-import { documentRow } from '@/persistence/d1/document-row';
+import type { Sql, SqlDatabase } from '@/persistence/d1/database.ts';
+import { parse, sql, upsertDocument } from '@/persistence/d1/database.ts';
+import { documentRow } from '@/persistence/d1/document-row.ts';
 
 export class GrantStore {
 	private readonly sql: Sql;
@@ -35,12 +35,11 @@ export class GrantStore {
 		return this.sql.first('SELECT id FROM grants WHERE id=?', id).pipe(Effect.map(row => row !== null));
 	}
 	put(grant: Grant): Effect.Effect<void, DomainError> {
-		return fromSync(() => grantRow(grant)).pipe(
+		return fromSync(() => encodeGrant(grant)).pipe(
 			Effect.flatMap(row =>
 				upsertDocument(
 					this.sql,
 					'grants',
-					'id',
 					{ id: row.id, alias: row.alias, repository_id: row.repositoryId },
 					row,
 				)

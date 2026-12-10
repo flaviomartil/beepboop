@@ -1,23 +1,25 @@
 import { Schema } from 'effect';
+import type { ExecutionId } from '@/domain/execution-id.ts';
+import { executionIdentifier } from '@/domain/execution-id.ts';
 import { inboxEvent } from '@/github/webhooks.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
 import { decodeSync, mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
 import type { JournalLayout } from '@/persistence/durable/journal.ts';
 import { journalSequence, outboxEntry } from '@/persistence/durable/journal.ts';
 import { Keyspace, Singleton } from '@/persistence/durable/keyspace.ts';
-import { ledgerSchema } from '@/publication/ledger.ts';
-import { decodeEventV1, decodeExecutionV1 } from '@/release/domain/execution/codec-v1.ts';
+import { decodeStoredLedger } from '@/publication/ledger.ts';
+import { decodeEventV1, decodeExecutionV1 } from '@/release/adapters/codecs/execution-v1.ts';
 
 export interface ReleaseSetRecord {
 	target: string;
-	ids: string[];
+	ids: ExecutionId[];
 	workflowId?: string;
 	started?: boolean;
 	completed?: boolean;
 }
 const releaseSetRecord: Schema.Codec<ReleaseSetRecord, unknown> = mutableStruct({
 	target: Schema.String,
-	ids: mutableArray(Schema.String),
+	ids: mutableArray(executionIdentifier),
 	workflowId: Schema.optional(Schema.String),
 	started: Schema.optional(Schema.Boolean),
 	completed: Schema.optional(Schema.Boolean),
@@ -57,12 +59,12 @@ function decoder<S extends Schema.ConstraintDecoder<unknown>>(schema: S): (value
 export const Keys = {
 	execution: Keyspace.make('execution:', decodeExecutionV1),
 	releaseSet: Keyspace.make('release-set:', decoder(releaseSetRecord)),
-	release: Keyspace.make('release:', decodeEventV1),
+	releaseEventJournal: Keyspace.make('release:', decodeEventV1),
 	outbox: Keyspace.make('outbox:', decoder(outboxEntry)),
 	sequence: Singleton.make('journal:seq', decoder(journalSequence)),
-	ledger: Keyspace.make('ledger:', decoder(ledgerSchema)),
+	ledger: Keyspace.make('ledger:', decodeStoredLedger),
 	releaseWake: Keyspace.make('release-wake:', decoder(releaseWake)),
-	releaseEvent: Keyspace.make('release-event:', decodeEventV1),
+	releaseEventOutbox: Keyspace.make('release-event:', decodeEventV1),
 	releaseEmitted: Keyspace.make('release-emitted:', decoder(marker)),
 	subscriptionIssue: Keyspace.make('subscription-issue:', decoder(marker)),
 	observe: Keyspace.make('observe:', decoder(observation)),
@@ -77,7 +79,7 @@ export const Keys = {
 };
 
 export const journalLayout: JournalLayout = {
-	entities: { execution: Keys.execution, 'release-set': Keys.releaseSet, release: Keys.release },
+	entities: { execution: Keys.execution, 'release-set': Keys.releaseSet, release: Keys.releaseEventJournal },
 	outbox: Keys.outbox,
 	sequence: Keys.sequence,
 };

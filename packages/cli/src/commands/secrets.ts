@@ -1,13 +1,21 @@
 import type { CLIError } from '@kjanat/dreamcli';
 import { arg, flag, group } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
-import { base, connected, enrolled, repository } from '@/cli/command';
-import type { SecurityKeyPrompts } from '@/cli/fido2/index';
-import { lookOf, step } from '@/cli/render/look';
-import { emit, failure, prompted, unprompted } from '@/cli/render/output';
-import { credentialTables } from '@/cli/render/views';
-import { routes } from '@/contract/routes';
-import { credentialAliasDescription, credentialAliasPattern, githubSecretNamePattern } from '@/kernel/schema/ids.ts';
+import { base, connected, enrolled, repository } from '@/cli/command.ts';
+import type { SecurityKeyPrompts } from '@/cli/fido2/index.ts';
+import { operationFlag } from '@/cli/operation-flag.ts';
+import { lookOf, step } from '@/cli/render/look.ts';
+import { emit, failure, prompted, unprompted } from '@/cli/render/output.ts';
+import { credentialTables } from '@/cli/render/views.ts';
+import { streamNameFlag } from '@/cli/stream-flag.ts';
+import { routes } from '@/contract/routes.ts';
+import {
+	credentialAliasDescription,
+	credentialAliasPattern,
+	githubSecretNamePattern,
+} from '@/domain/credential-names.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import { streamEntries } from '@/domain/stream-name.ts';
 
 function securityKey(
 	ask: (prompt: { kind: 'password'; message: string }) => Promise<unknown>,
@@ -25,6 +33,7 @@ function securityKey(
 	};
 }
 
+const secretNameFlag = flag.string({ pattern: githubSecretNamePattern });
 export const secrets = group('secrets').description('Store secret values and list workflow access')
 	.command(
 		base('list', 'List secret names and workflow access')
@@ -67,7 +76,7 @@ export const secrets = group('secrets').description('Store secret values and lis
 						`Reading the stored versions of ${look.pkg(args.alias)}`,
 						client.call(routes.credentialsList, {}),
 						() => `Read ${look.pkg(args.alias)}`,
-					)).credentials.find(row => row.alias === args.alias && row.active === 1)?.version;
+					)).credentials.find(row => row.alias === args.alias && row.active)?.version;
 					const value = flags.value === undefined
 						? yield* unprompted(
 							Effect.gen(function*() {
@@ -108,15 +117,19 @@ export const secrets = group('secrets').description('Store secret values and lis
 	.command(
 		repository('grant', 'Let a configured release workflow use a stored secret')
 			.arg('alias', arg.string({ pattern: credentialAliasPattern }).describe('Stored secret name'))
-			.flag('stream', flag.string().describe('Release stream; defaults to the only configured stream'))
-			.flag('operation', flag.string().default('promote').describe('prepare, promote or another configured operation'))
+			.flag('stream', streamNameFlag.describe('Release stream; defaults to the only configured stream'))
+			.flag(
+				'operation',
+				operationFlag.default(releaseOperation).describe('prepare, release or another configured operation'),
+			)
 			.flag(
 				'delivery',
 				flag.enum(['runtime', 'repository', 'environment']).default('runtime').describe(
 					'runtime: fetched by the credentials action; repository or environment: copied into a GitHub secret',
 				),
 			)
-			.flag('secretName', flag.string({ pattern: githubSecretNamePattern }).describe('GitHub secret name'))
+			.flag('secret-name', secretNameFlag.describe('GitHub secret name'))
+			.flag('secretName', secretNameFlag.deprecated('Use --secret-name'))
 			.flag('environment', flag.string().describe('GitHub environment for environment delivery'))
 			.action(connected((client, { flags, args, ask, out }) =>
 				Effect.gen(function*() {
@@ -127,7 +140,7 @@ export const secrets = group('secrets').description('Store secret values and lis
 						enrolled(client, args.repository),
 						found => `${look.pkg(found.name)} has ${Object.keys(found.configuration?.streams ?? {}).length} streams`,
 					);
-					const streams = Object.keys(target.configuration?.streams ?? {});
+					const streams = streamEntries(target.configuration?.streams ?? {}).map(([name]) => name);
 					const [only, ...more] = streams;
 					const stream = flags.stream ?? (only && !more.length ? only : undefined);
 					if (!stream) {
@@ -137,6 +150,7 @@ export const secrets = group('secrets').description('Store secret values and lis
 							'Pass --stream',
 						));
 					}
+					const secretName = flags['secret-name'] ?? flags.secretName;
 					out.log(`Granting ${look.pkg(target.name)} ${stream}/${flags.operation} access to ${look.pkg(args.alias)}.`);
 					yield* client.elevatedCall(routes.credentialsGrant, proof => ({
 						proof,
@@ -147,7 +161,7 @@ export const secrets = group('secrets').description('Store secret values and lis
 							operation: flags.operation,
 							delivery: flags.delivery,
 							...(flags.environment ? { environment: flags.environment } : {}),
-							...(flags.secretName ? { secretName: flags.secretName } : {}),
+							...(secretName ? { secretName } : {}),
 						},
 					}), securityKey(ask));
 					if (out.jsonMode) {
@@ -173,7 +187,7 @@ export const secrets = group('secrets').description('Store secret values and lis
 				Effect.gen(function*() {
 					const look = lookOf(out);
 					const result = yield* client.elevatedCall(
-						routes.credentialsRevoke,
+						routes.grantsRevoke,
 						proof => ({ grantId: args.grantId, proof }),
 						securityKey(ask),
 					);

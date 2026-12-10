@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { Effect } from 'effect';
-import { attempt, main, refuse } from '@/tooling/runtime';
+import { attempt, main, refuse } from '@/tooling/runtime.ts';
 
 await main(Effect.gen(function*() {
 	const origin = yield* attempt(() => new URL(process.argv[2] ?? 'https://beepboop.kjanat.dev'));

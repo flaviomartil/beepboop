@@ -2,7 +2,7 @@ name: Publish release refs
 description: Publish the execution's authorized version tag or major/minor aliases
 inputs:
   token:
-    description: Destination repository token with contents write permission
+    description: Repository token with contents write permission
     required: true
   files:
     description: JSON array of configured generated distribution paths; omit for source-only releases
@@ -12,13 +12,12 @@ inputs:
   artifact-digest:
     description: SHA-256 digest returned by actions/upload-artifact
   service:
-    description: Beepboop service origin
-    default: https://beepboop.kjanat.dev
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
 runs:
   using: composite
   steps:
     - name: Setup Bun
-      id: bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
       uses: $/packages/actions/actions/deps/bun
     - name: Plan refs
       id: plan

@@ -1,8 +1,8 @@
 import type { Pointer } from 'bun:ffi';
 import { dlopen, FFIType, JSCallback, ptr, toArrayBuffer } from 'bun:ffi';
 import { Effect, Result } from 'effect';
-import type { HidDevice, HidTransport } from '@/cli/fido2/types';
-import { attemptSecurityKey, rejectSecurityKey, SecurityKeyError } from '@/cli/fido2/types';
+import type { HidDevice, HidTransport } from '@/cli/fido2/types.ts';
+import { attemptSecurityKey, rejectSecurityKey, SecurityKeyError } from '@/cli/fido2/types.ts';
 
 const IOKIT_PATH = '/System/Library/Frameworks/IOKit.framework/IOKit';
 const CORE_FOUNDATION_PATH = '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation';

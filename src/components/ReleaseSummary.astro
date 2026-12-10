@@ -3,18 +3,15 @@ import Arrow from '@/components/Arrow.astro';
 import Badge from '@/components/Badge.astro';
 import Commit from '@/components/Commit.astro';
 import Field from '@/components/Field.astro';
-import { packageLabel } from '@/domain/package-label';
-import type { releaseSummaries } from '@/release/domain/summaries.ts';
-import { runStateLabel } from '@/release/domain/summaries.ts';
-import {
-	executionTone,
-	publicationTone,
-	releaseStatus,
-	runLabel,
-} from '@/server/views/tone.ts';
+import { executionTone, publicationTone } from '@/contract/views.ts';
+import { packageLabel } from '@/domain/package-label.ts';
+import type { ReleaseSummary } from '@/release/domain/summaries.ts';
+import { executionStateLabel } from '@/release/domain/summaries.ts';
+import { sectionPages } from '@/server/sections.ts';
+import { executionLabel, releaseStatus } from '@/server/views/tone.ts';
 
 interface Props {
-	releases: ReturnType<typeof releaseSummaries>;
+	releases: ReleaseSummary[];
 }
 const { releases } = Astro.props;
 ---
@@ -48,17 +45,17 @@ const { releases } = Astro.props;
 				))}
 			</ul>
 		)}
-		<ul class="run-links">
-			{release.runs.map(run => (
-				<li class="run-link">
-					{runLabel(run.operation)}
+		<ul class="execution-links">
+			{release.executions.map(execution => (
+				<li class="execution-link">
+					{executionLabel(execution.operation)}
 					<Badge
-						tone={executionTone[run.state]}
-						label={runStateLabel(run)}
+						tone={executionTone[execution.state]}
+						label={executionStateLabel(execution)}
 					/>
 					<Arrow
-						href={`/runs#${run.id}`}
-						label={`Show the ${runLabel(run.operation).toLowerCase()}`}
+						href={`${sectionPages.executions.path}#${execution.id}`}
+						label={`Show the ${executionLabel(execution.operation).toLowerCase()}`}
 					/>
 				</li>
 			))}

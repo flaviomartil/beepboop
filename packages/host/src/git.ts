@@ -22,7 +22,7 @@ export function git(args: readonly string[], options: GitOptions = {}): GitResul
 		: { ok: false, stdout, stderr: result.stderr ?? '' };
 }
 
-export function checkoutAt(cwd: string, sha: unknown): boolean {
+export function checkoutAt(cwd: string, sha: string): boolean {
 	const head = git(['rev-parse', 'HEAD'], { cwd });
 	return head.ok && head.stdout === sha;
 }

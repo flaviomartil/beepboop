@@ -1,15 +1,20 @@
 import { Result } from 'effect';
-import { backfillRefusal } from '@/domain/configuration/backfill.ts';
+import { backfillRefusal, backfillRefusalMessage } from '@/domain/configuration/backfill.ts';
 import type { Configuration, Stream } from '@/domain/configuration/schema.ts';
-import { operations as operationsOf } from '@/domain/configuration/schema.ts';
+import { operationNamed, operations as operationsOf } from '@/domain/configuration/schema.ts';
 import type { Inventory, Snapshot } from '@/domain/inventory.ts';
-import { matchesPackage, parseReleaseIdentity, publishablePackages } from '@/domain/package-identity.ts';
+import { matchesPackage, parseIdentityUpgradingLegacyTypes, publishablePackages } from '@/domain/package-identity.ts';
 import { publishable } from '@/domain/package-publication.ts';
-import type { Diagnostic, DiagnosticSubject } from '@/kernel/errors/diagnostics.ts';
+import type { Diagnostic, DiagnosticSubject } from '@/domain/problems/diagnostics.ts';
+import { parseOperation, prepareOperation, releaseOperation } from '@/domain/release-operation.ts';
+import { streamEntries } from '@/domain/stream-name.ts';
+import { tagPrefix } from '@/domain/version-tags.ts';
+import { executionIdInput } from '@/domain/workflow-inputs.ts';
+import { workflowPath } from '@/domain/workflow-path.ts';
 
 function versioned(reference: string): boolean {
 	if (!reference.startsWith('pkg:')) return false;
-	const identity = parseReleaseIdentity(reference);
+	const identity = parseIdentityUpgradingLegacyTypes(reference);
 	return Result.isSuccess(identity) && identity.success.version !== undefined;
 }
 
@@ -18,13 +23,13 @@ function releaseDispatches(stream: Stream): Set<string> {
 	const dispatched = new Set<string>();
 	const visit = (name: string): void => {
 		if (dispatched.has(name)) return;
-		const binding = operations.get(name);
+		const binding = operationNamed(operations, name);
 		if (!binding) return;
 		dispatched.add(name);
 		for (const dependency of binding.needs ?? []) visit(dependency);
 	};
-	visit('prepare');
-	visit('promote');
+	visit(prepareOperation);
+	visit(releaseOperation);
 	for (const [name, binding] of operations) if (binding.each === 'package') visit(name);
 	return dispatched;
 }
@@ -44,7 +49,7 @@ export function validateAgainst(
 		diagnostics.push({ code, severity, subject, message });
 	};
 	const paths = new Set(snapshot.paths);
-	for (const [name, stream] of Object.entries(configuration.streams)) {
+	for (const [name, stream] of streamEntries(configuration.streams)) {
 		const subject: DiagnosticSubject = { kind: 'stream', name };
 		if (stream.prepare.strategy === 'workflow' && !stream.prepare.workflow) {
 			report(
@@ -58,7 +63,7 @@ export function validateAgainst(
 		const dispatched = releaseDispatches(stream);
 		const references: [string, string][] = [
 			...(stream.packages ?? []).map((reference): [string, string] => ['packages', reference]),
-			...stream.required.map((reference): [string, string] => ['required', reference]),
+			...stream.mustPublish.map((reference): [string, string] => ['mustPublish', reference]),
 			...operations.flatMap(([operation, binding]) =>
 				(binding.publications ?? []).map((reference): [string, string] => [`${operation} publications`, reference])
 			),
@@ -92,7 +97,7 @@ export function validateAgainst(
 					subject,
 					`Stream ${name} companionModules names ${reference}, which discovery did not find`,
 				);
-			} else if (!matches.some(pkg => pkg.manager === 'go' && pkg.versionSource.startsWith('tags:'))) {
+			} else if (!matches.some(pkg => pkg.manager === 'go' && tagPrefix(pkg.versionSource) !== undefined)) {
 				report(
 					'warning',
 					'companion-module',
@@ -136,7 +141,7 @@ export function validateAgainst(
 				);
 			}
 		}
-		if (stream.packageTags?.length && stream.promote.workflow?.refs?.phase !== 'version') {
+		if (stream.packageTags?.length && stream.release.workflow?.refs?.phase !== 'version') {
 			report(
 				'warning',
 				'package-tag',
@@ -147,29 +152,38 @@ export function validateAgainst(
 		for (const [operation, binding] of operations) {
 			const at: DiagnosticSubject = { kind: 'binding', stream: name, operation };
 			const severity = binding.backfill || dispatched.has(operation) ? 'blocking' : 'warning';
-			if (!paths.has(`.github/workflows/${binding.file}`)) {
+			if (!paths.has(workflowPath(binding.file))) {
 				report(
 					severity,
 					'binding-missing',
 					at,
-					`Stream ${name} ${operation} uses .github/workflows/${binding.file}, which does not exist`,
+					`Stream ${name} ${operation} uses ${workflowPath(binding.file)}, which does not exist`,
 				);
 				continue;
 			}
-			const refusal = binding.backfill && backfillRefusal(operation, binding, snapshot.repository?.defaultBranch);
-			if (refusal) report('blocking', 'binding-not-dispatchable', at, `Stream ${name} ${operation}: ${refusal}`);
+			const typed = parseOperation(operation);
+			const refusal = binding.backfill && typed !== undefined
+				&& backfillRefusal(typed, binding, snapshot.repository?.defaultBranch);
+			if (refusal) {
+				report(
+					'blocking',
+					'binding-not-dispatchable',
+					at,
+					`Stream ${name} ${operation}: ${backfillRefusalMessage(refusal)}`,
+				);
+			}
 			if (binding.mode === 'observe') continue;
 			const workflow = inventory.workflows.find(candidate => candidate.file === binding.file);
 			if (
 				workflow
 				&& (!workflow.events.includes('workflow_dispatch')
-					|| !workflow.dispatchInputs.includes('beepboop_execution_id'))
+					|| !workflow.dispatchInputs.includes(executionIdInput))
 			) {
 				report(
 					severity,
 					'binding-not-dispatchable',
 					at,
-					`Stream ${name} ${operation}: ${binding.file} needs a workflow_dispatch trigger with a beepboop_execution_id input`,
+					`Stream ${name} ${operation}: ${binding.file} needs a workflow_dispatch trigger with a ${executionIdInput} input`,
 				);
 			}
 			if (binding.ref?.includes('*')) {
@@ -204,12 +218,12 @@ export function validateAgainst(
 			...(binding.publications ?? []),
 			...(binding.refs ? [`refs:${operation}`] : []),
 		]);
-		const implicit = operations.some(([operation, binding]) => operation === 'publish' && !binding.publications);
+		const implicit = operations.some(([operation, binding]) => operation === releaseOperation && !binding.publications);
 		const same = (left: string, right: string): boolean =>
 			left === right
 			|| inventory.packages.some(pkg => matchesPackage(left, pkg) && matchesPackage(right, pkg));
-		for (const reference of stream.required) {
-			const grouped = stream.versioning === 'independent' && selected.some(pkg => matchesPackage(reference, pkg));
+		for (const reference of stream.mustPublish) {
+			const grouped = stream.versionScope === 'per-package' && selected.some(pkg => matchesPackage(reference, pkg));
 			if (!implicit && !grouped && !declared.some(entry => same(entry, reference))) {
 				report(
 					'warning',

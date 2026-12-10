@@ -1,11 +1,11 @@
-import { discoverers } from '@/discovery/managers/builtins.ts';
+import { discoverers } from '@/discovery/domain/managers/builtins.ts';
 import type { ManagerName } from '@/domain/catalog.ts';
 import { cargoManager } from '@/publication/registries/cargo.ts';
 import { goManager } from '@/publication/registries/go.ts';
 import { goreleaserManager } from '@/publication/registries/goreleaser.ts';
 import { jsrManager } from '@/publication/registries/jsr.ts';
 import { npmManager } from '@/publication/registries/npm.ts';
-import { verifyImage } from '@/publication/registries/oci.ts';
+import { ociManager } from '@/publication/registries/oci.ts';
 import { pypiManager } from '@/publication/registries/pypi.ts';
 import type { Adapter } from '@/publication/registries/registry.ts';
 import { ManagerRegistry } from '@/publication/registries/registry.ts';
@@ -19,7 +19,7 @@ const adapters = {
 	pypi: pypiManager,
 	workflow: discoverers.workflow,
 	'github-release': discoverers['github-release'],
-	oci: { ...discoverers.oci, verifyPublication: verifyImage },
+	oci: ociManager,
 	goreleaser: goreleaserManager,
 	go: goManager,
 	manifest: discoverers.manifest,

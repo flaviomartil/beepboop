@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test';
-import { jsonBatches } from '@/persistence/d1/json-batches';
+import { defined } from '@root/test/support/defined.ts';
+import { jsonBatches } from '@/persistence/d1/json-batches.ts';
 
 test('JSON parameters count exact UTF-8 bytes including enclosing arrays and commas', () => {
 	for (const length of [999_995, 999_996, 999_997, 999_998]) {
 		const input = 'x'.repeat(length), batches = jsonBatches([input]);
 		expect(batches).toHaveLength(1);
-		const batch = batches[0]!;
+		const batch = defined(batches[0]);
 		if (length <= 999_996) {
 			expect('json' in batch).toBe(true);
 			if ('json' in batch) {

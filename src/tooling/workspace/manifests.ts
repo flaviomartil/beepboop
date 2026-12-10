@@ -1,9 +1,9 @@
 import { join } from 'node:path';
 import { Effect, Schema } from 'effect';
-import type { ToolFailure } from '@/tooling/runtime';
-import { parse, readJson } from '@/tooling/runtime';
-import type { ReferenceKind } from '@/tooling/workspace/modules';
-import { candidatePaths, packageOf, repositoryPath, splitQuery } from '@/tooling/workspace/modules';
+import type { ToolFailure } from '@/tooling/runtime.ts';
+import { parse, readJson } from '@/tooling/runtime.ts';
+import type { ReferenceKind } from '@/tooling/workspace/modules.ts';
+import { candidatePaths, packageOf, repositoryPath, splitQuery } from '@/tooling/workspace/modules.ts';
 
 type ExportTarget = string | null | { readonly [key: string]: ExportTarget };
 const exportTarget: Schema.Codec<ExportTarget> = Schema.Union([

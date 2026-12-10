@@ -1,13 +1,14 @@
 import { CLIError } from '@kjanat/dreamcli';
 import { Context, Effect } from 'effect';
-import { failure, signIn } from '@/cli/render/output';
-import type { ApiFailure, Unreachable } from '@/contract/client';
-import { failureOf } from '@/contract/client';
-import type { ErrorCode } from '@/kernel/errors/domain-error.ts';
+import { failure, signIn } from '@/cli/render/output.ts';
+import type { ApiFailure, InvalidRequest, Unreachable } from '@/contract/client.ts';
+import { failureOf } from '@/contract/client.ts';
+import type { ErrorCode } from '@/domain/problems/domain-error.ts';
 
 const codes = {
 	unauthenticated: 'SESSION_REVOKED',
 	forbidden: 'FORBIDDEN',
+	'security-key-required': 'SECURITY_KEY_REQUIRED',
 	'not-found': 'NOT_FOUND',
 	'method-not-allowed': 'UNSUPPORTED',
 	invalid: 'INVALID_REQUEST',
@@ -50,6 +51,9 @@ export function refusal(error: ApiFailure): CLIError {
 			code: error.problem ? codes[error.problem.code] : `HTTP_${error.status}`,
 			details: { status: error.status, ...(error.problem ? { problem: error.problem } : {}) },
 		});
+}
+export function invalidRequest(error: InvalidRequest): Effect.Effect<never, CLIError> {
+	return Effect.fail(failure(`Invalid ${error.path} request: ${error.message}`, 'INVALID_REQUEST'));
 }
 export function unreachable(error: Unreachable): Effect.Effect<never, CLIError> {
 	return Effect.fail(failure(error.message, 'UNREACHABLE'));

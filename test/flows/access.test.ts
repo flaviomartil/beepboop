@@ -11,10 +11,12 @@ import type { World } from '@root/test/support/world.ts';
 import { adminSubject, eachWorld, origin } from '@root/test/support/world.ts';
 import { experimental_AstroContainer } from 'astro/container';
 import { Effect, Schema, Struct } from 'effect';
-import { Automation, withAutomation } from '@/automation/service';
-import { Store } from '@/automation/store';
-import { readiness } from '@/domain/repository';
-import { errorEnvelope } from '@/kernel/errors/domain-error.ts';
+import { Automation, withAutomation } from '@/automation/service.ts';
+import { Store } from '@/automation/store.ts';
+import { errorEnvelope } from '@/domain/problems/domain-error.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import type { InstallationState } from '@/domain/repository.ts';
+import { installationAccess, readiness } from '@/domain/repository.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,
@@ -29,7 +31,7 @@ import {
 	strictStruct,
 	withValidation,
 } from '@/kernel/schema/structs.ts';
-import { loaders } from '@/server/loaders';
+import { loaders } from '@/server/loaders.ts';
 
 type Component = Parameters<experimental_AstroContainer['renderToString']>[0];
 const componentModule = mutableStruct({
@@ -59,7 +61,7 @@ function refusal(response: Reply): { status: number; error: string } {
 }
 
 async function badge(): Promise<string> {
-	const data = await world.run(loaders.repositories({ env: world.env, actor: adminSubject }));
+	const data = await world.run(loaders.repositories({ env: world.env, actor: adminSubject, query: {} }));
 	const loaded: unknown = await import(repositoriesComponent);
 	const container = await experimental_AstroContainer.create();
 	const html = await container.renderToString(decodeSync(componentModule, loaded).default, {
@@ -89,13 +91,14 @@ test('a suspended repository refuses releases and returns only where GitHub rest
 	const suspendedAt = Date.now();
 	const refused = { status: 422, error: 'GitHub App access to octo/widget is suspended or removed' };
 	expect(refusal(await api('/api/releases/plan', request))).toEqual(refused);
-	expect(refusal(await api('/api/releases/plan-set', { ...request, plan: { groups: [] } }))).toEqual(refused);
+	const plan = { groups: [{ id: 'widget', packages: ['pkg:npm/widget'], version: '1.1.0' }] };
+	expect(refusal(await api('/api/releases/plan-set', { ...request, plan }))).toEqual(refused);
 	expect(refusal(await api('/api/releases/prepare', { ...request, sourceSha: 'a'.repeat(40), planId: 'x' })))
 		.toEqual(refused);
 	const begin = await bearer(
 		world,
 		await world.runToken({ repository, runId: 9, sha: world.github.head(repository), file: 'publish.yml' }),
-	)('/api/workflow/begin', { stream: 'main', operation: 'promote' });
+	)('/api/workflow/begin', { stream: 'main', operation: releaseOperation });
 	expect(refusal(begin)).toEqual({ status: 403, error: 'Repository is not enrolled or has been suspended' });
 	expect(readiness(await stored(repository))).toEqual({ kind: 'suspended', since: suspendedAt });
 	expect(await badge()).toBe('warn App access unavailable');
@@ -273,4 +276,15 @@ test('repository access storage rejects contradictory access and suspension colu
 	) {
 		expect(() => world.db.execute(`UPDATE repositories SET ${assignment} WHERE id=?`, [repository.id])).toThrow();
 	}
+});
+
+test.each<InstallationState>(['suspended', 'uninstalled'])(
+	'a %s installation gives suspended access from now',
+	installation => {
+		expect(installationAccess(installation, 1234)).toEqual({ kind: 'suspended', since: 1234 });
+	},
+);
+
+test('an active installation gives active access', () => {
+	expect(installationAccess('active', 1234)).toEqual({ kind: 'active' });
 });

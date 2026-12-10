@@ -29,7 +29,7 @@ test('a reconcile is due when none was ever planned or its time has come, and no
 
 test('holding a reconcile overrides any planned time, releasing it plans none, and a request only moves it earlier', async () => {
 	expect((await planned(now - 5, planner => planner.holdReconcile(now + 60_000))).stored).toBe(now + 60_000);
-	expect((await planned(now + 5, planner => planner.releaseReconcile)).stored).toBeNull();
+	expect((await planned(now + 5, planner => planner.clearReconcileHold)).stored).toBeNull();
 	expect((await planned(now + 60_000, planner => planner.requestReconcile(now))).stored).toBe(now);
 	expect((await planned(now, planner => planner.requestReconcile(now + 60_000))).stored).toBe(now);
 	expect((await planned(null, planner => planner.requestReconcile(now))).stored).toBe(now);

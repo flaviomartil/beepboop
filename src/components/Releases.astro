@@ -3,10 +3,14 @@ import { Effect } from 'effect';
 import Arrow from '@/components/Arrow.astro';
 import Badge from '@/components/Badge.astro';
 import Commit from '@/components/Commit.astro';
-import type { Status } from '@/contract/views';
+import { routes } from '@/contract/routes.ts';
+import type { Status } from '@/contract/views.ts';
 import type { Package } from '@/domain/inventory.ts';
 import { packageId, publishablePackages } from '@/domain/package-identity.ts';
-import { readiness } from '@/domain/repository';
+import { readiness } from '@/domain/repository.ts';
+import { streamEntries } from '@/domain/stream-name.ts';
+import type { SemanticVersionIncrement } from '@/domain/version-request.ts';
+import { versionSourceText } from '@/domain/version-tags.ts';
 import { formatTime } from '@/kernel/time.ts';
 import {
 	capabilitySentence,
@@ -15,9 +19,10 @@ import {
 } from '@/release/domain/capability.ts';
 import { bumpedVersion, recommendedVersion } from '@/release/domain/version.ts';
 import type { ViewOf } from '@/server/loaders.ts';
-import { packageDisplayName } from '@/server/package-name';
+import { packageDisplayName } from '@/server/package-name.ts';
+import { sectionPages } from '@/server/sections.ts';
 import { workflowChoices } from '@/server/views/workflows.ts';
-import { primaryStatus } from '@/ui/destinations';
+import { primaryStatus } from '@/ui/destinations.ts';
 
 interface Props {
 	data: ViewOf<'releases'>;
@@ -27,10 +32,9 @@ const available = data.repositories.flatMap(r => {
 	const state = readiness(r);
 	return state.kind === 'ready' ? [state.repository] : [];
 });
-const repository =
-	available.find(r => String(r.id) === Astro.url.searchParams.get('repository'))
-		?? available[0];
-const streams = Object.entries(repository?.configuration?.streams ?? {});
+const repository = available.find(r => r.id === data.selectedRepositoryId)
+	?? available[0];
+const streams = streamEntries(repository?.configuration?.streams ?? {});
 const capabilities = new Map(
 	repository
 		? streams.map((
@@ -38,13 +42,12 @@ const capabilities = new Map(
 		) => [name, releaseCapability(configured, repository.inventory)])
 		: [],
 );
-const streamName =
-	streams.some(([name]) => name === Astro.url.searchParams.get('stream'))
-		? (Astro.url.searchParams.get('stream') ?? undefined)
-		: (streams.find(([name]) => {
-			const found = capabilities.get(name);
-			return found !== undefined && releasable(found);
-		}) ?? streams[0])?.[0];
+const streamName = streams.some(([name]) => name === data.selectedStreamName)
+	? data.selectedStreamName
+	: (streams.find(([name]) => {
+		const found = capabilities.get(name);
+		return found !== undefined && releasable(found);
+	}) ?? streams[0])?.[0];
 const stream = streamName
 	? repository?.configuration?.streams[streamName]
 	: undefined;
@@ -67,9 +70,11 @@ const packages = repository
 const [groups, recommended, bumps] = await Effect.runPromise(
 	Effect.all([
 		Effect.forEach(
-			[...new Set(packages.map(p => p.versionSource))],
+			[...new Set(packages.map(p => versionSourceText(p.versionSource)))],
 			(source, index) => {
-				const members = packages.filter(p => p.versionSource === source);
+				const members = packages.filter(p =>
+					versionSourceText(p.versionSource) === source
+				);
 				return recommendedVersion(members).pipe(Effect.map(version => ({
 					id: `group-${index + 1}`,
 					packages: members,
@@ -86,7 +91,7 @@ const [groups, recommended, bumps] = await Effect.runPromise(
 	]),
 	{ signal: Astro.request.signal },
 );
-const bump = (kind: 'patch' | 'minor' | 'major') => {
+const bump = (kind: SemanticVersionIncrement) => {
 	const version = bumps[kind];
 	return version ? ` (${version})` : '';
 };
@@ -98,8 +103,7 @@ function packageStatuses(pkg: Package): Status[] {
 }
 const preparations = data.executions.filter(e =>
 	e.state === 'succeeded' && e.repositoryId === repository?.id
-	&& ((e.managed?.plan && 'groups' in e.managed.plan)
-		|| (e.plan && 'groups' in e.plan))
+	&& e.preparation?.plan._tag === 'ReleaseSet'
 );
 ---
 {!repository ? (
@@ -109,11 +113,12 @@ const preparations = data.executions.filter(e =>
 			A release needs a repository configuration that describes its packages and
 			workflows.
 		</p>
-		<a class="button primary" href="/repositories">Set up a repository</a>
+		<a class="button primary" href={sectionPages.repositories.path}
+		>Set up a repository</a>
 	</article>
 ) : (
 	 <>
-		 <form class="selection" method="get" action="/releases">
+		 <form class="selection" method="get" action={sectionPages.releases.path}>
 			 <label>
 				 Repository
 				 <select name="repository">
@@ -143,22 +148,24 @@ const preparations = data.executions.filter(e =>
 				 <h2>
 					 {capability.kind === 'observes'
 					 	? 'Releases start on GitHub'
-					 	: 'No publishing workflow'}
+					 	: 'No release workflow'}
 				 </h2>
 				 <p>{summary}</p>
 				 {recorded && (
 					 <p>
 						 Last recorded release: {recorded.version}
 						 <Arrow
-							 href={`/runs#${encodeURIComponent(recorded.id)}`}
-							 label={`Open the run of ${recorded.version}`}
+							 href={`${sectionPages.executions.path}#${encodeURIComponent(recorded.id)}`}
+							 label={`Open the execution of ${recorded.version}`}
 						 />
 					 </p>
 				 )}
 				 {capability.kind === 'unpublishable' && (
 					 <a
 						 class="button"
-						 href={`/repositories?repository=${encodeURIComponent(repository.name)}`}
+						 href={`${sectionPages.repositories.path}?repository=${
+						 	encodeURIComponent(repository.name)
+						 }`}
 					 >Open release setup</a>
 				 )}
 			 </article>
@@ -175,15 +182,15 @@ const preparations = data.executions.filter(e =>
 					 />. {summary}
 				 </p>
 				 <form
-					 data-action={stream?.versioning === 'independent' ? 'release-set' : 'release-prepare'}
+					 data-action={stream?.versionScope === 'per-package' ? 'release-set' : 'release-prepare'}
 					 method="post"
-					 action={stream?.versioning === 'independent'
-					 ? '/api/releases/plan-set'
-					 : '/api/releases/plan'}
+					 action={stream?.versionScope === 'per-package'
+					 ? routes.releasesPlanSet.path
+					 : routes.releasesPlan.path}
 				 >
 					 <input type="hidden" name="repositoryId" value={repository.id}>
 					 <input type="hidden" name="stream" value={streamName}>
-					 {stream?.versioning === 'independent' ? (
+					 {stream?.versionScope === 'per-package' ? (
 						 <>
 							 <p>
 								 Packages sharing a version source are selected together. Choose
@@ -298,7 +305,7 @@ const preparations = data.executions.filter(e =>
 							</>
 						)}
 					 <div class="actions">
-						 <button class="primary" name="action" value="prepare">
+						 <button class="primary" name="step" value="prepare">
 							 Release
 						 </button>
 					 </div>
@@ -309,14 +316,14 @@ const preparations = data.executions.filter(e =>
 			 <article>
 				 <h2>Start a prepared release set</h2>
 				 <p>
-					 After merging its preparation PR, select the preparation and the full
+					 After merging its version PR, select the preparation and the full
 					 merged commit SHA. Beepboop verifies that the prepared contents match
 					 that commit.
 				 </p>
 				 <form
 					 data-action="start-set"
 					 method="post"
-					 action="/api/releases/start-set"
+					 action={routes.releasesStartSet.path}
 				 >
 					 <label>
 						 Preparation

@@ -1,28 +1,36 @@
 import type { Ask, CLIError, Out } from '@kjanat/dreamcli';
 import { arg, flag, wasExplicit } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
-import type { Client } from '@/cli/client/api';
-import { base, connected } from '@/cli/command';
-import type { ReleaseOptions } from '@/cli/commands/release/review';
+import type { Client } from '@/cli/client/api.ts';
+import { base, connected } from '@/cli/command.ts';
+import type { ReleaseOptions } from '@/cli/commands/release/review.ts';
 import {
 	decodeRelease,
 	printPreview,
 	streamSchema,
 	summarySchema,
 	versionPrMergeOf,
-} from '@/cli/commands/release/review';
-import { checkoutRepository } from '@/cli/git-checkout';
-import { followRelease } from '@/cli/render/follow';
-import { lookOf, step } from '@/cli/render/look';
-import { emit, failure, prompted, unprompted } from '@/cli/render/output';
-import { routes } from '@/contract/routes';
-import { packageLabel } from '@/domain/package-label';
+} from '@/cli/commands/release/review.ts';
+import { checkoutRepository } from '@/cli/git-checkout.ts';
+import { followRelease } from '@/cli/render/follow.ts';
+import { lookOf, step } from '@/cli/render/look.ts';
+import { emit, failure, prompted, unprompted } from '@/cli/render/output.ts';
+import { streamNameFlag } from '@/cli/stream-flag.ts';
+import type { InputOf } from '@/contract/routes.ts';
+import { routes } from '@/contract/routes.ts';
+import { packageLabel } from '@/domain/package-label.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import { startsReleases } from '@/domain/repository-release-view.ts';
 import { semverPattern } from '@/domain/semver.ts';
 import { autoMergeMethods, startFromEffect } from '@/domain/setup-terms.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
+import { streamEntries } from '@/domain/stream-name.ts';
+import { semanticVersionIncrements } from '@/domain/version-request.ts';
 
-const bumps = ['patch', 'minor', 'major'] as const;
-export function releaseVersion(value: string): Effect.Effect<string | { bump: typeof bumps[number] }, CLIError> {
-	const bump = bumps.find(bump => bump === value);
+export type ReleaseVersionInput = InputOf<typeof routes.releasesPlan>['version'];
+
+export function releaseVersion(value: string): Effect.Effect<ReleaseVersionInput, CLIError> {
+	const bump = semanticVersionIncrements.find(increment => increment === value);
 	return bump ? Effect.succeed({ bump }) : semverPattern.test(value)
 		? Effect.succeed(value)
 		: Effect.fail(failure('Choose patch, minor, major or an explicit semantic version', 'INVALID_VERSION'));
@@ -44,7 +52,7 @@ function releaseRepository(
 			client.call(routes.repositoriesResolve, { repository: reference }),
 			found => `${look.pkg(found.name)} releases from ${found.defaultBranch}`,
 		);
-		const configured = Object.entries(repository.configuration?.streams ?? {});
+		const configured = streamEntries(repository.configuration?.streams ?? {});
 		if (!configured.length) {
 			return yield* Effect.fail(
 				failure(
@@ -58,11 +66,8 @@ function releaseRepository(
 			configured,
 			([name, raw]) => decodeRelease(streamSchema, raw).pipe(Effect.map(stream => ({ name, stream }))),
 		);
-		const starts = (name: string) => {
-			const kind = repository.releases[name]?.kind;
-			return kind === 'promotes' || kind === 'prepares';
-		};
-		const eligible = streams.filter(({ name, stream }) => starts(name) && stream.versioning !== 'independent');
+		const starts = (name: StreamName) => startsReleases(repository.releases[name]);
+		const eligible = streams.filter(({ name, stream }) => starts(name) && stream.versionScope !== 'per-package');
 		let selected = options.stream;
 		if (!selected && eligible.length === 1) selected = eligible[0]?.name;
 		if (!selected) {
@@ -71,7 +76,7 @@ function releaseRepository(
 					failure(
 						'No publishing stream supports a shared version release',
 						'NO_ELIGIBLE_STREAMS',
-						streams.some(({ stream }) => stream.versioning === 'independent')
+						streams.some(({ stream }) => stream.versionScope === 'per-package')
 							? 'Use beepboop releases plan-set and prepare-set for independent packages'
 							: streams.map(({ name }) => repository.releases[name]?.summary ?? '').join(' ').trim()
 								|| `Run beepboop repositories adopt ${repository.name}`,
@@ -107,7 +112,7 @@ function releaseRepository(
 			);
 		}
 		const { stream } = found;
-		if (stream.versioning === 'independent') {
+		if (stream.versionScope === 'per-package') {
 			return yield* Effect.fail(failure(
 				`Stream ${selected} versions packages independently`,
 				'INDEPENDENT_STREAM',
@@ -120,7 +125,7 @@ function releaseRepository(
 				failure(release?.summary ?? `Stream ${selected} cannot release`, 'STREAM_CANNOT_RELEASE'),
 			);
 		}
-		const direct = release.kind === 'promotes';
+		const direct = release.kind === 'releases';
 		let version = options.version;
 		if (!version) {
 			const required = failure(
@@ -169,11 +174,12 @@ function releaseRepository(
 		const summary = yield* decodeRelease(summarySchema, plan);
 		if (summary.blockers?.length) return yield* Effect.fail(failure(summary.blockers.join('\n'), 'BLOCKED_PLAN'));
 		const started = plan.starts;
-		const committing = stream.prepare.bump === 'commit';
+		const preparing = release.kind === 'prepares' ? release : undefined;
+		const committing = preparing?.lands === 'via-direct-commit';
 		const pending = plan.edits.length > 0 || plan.requiresPreparation === true;
 		const publishes = direct || !pending;
 		const merging = yield* versionPrMergeOf(options, stream.prepare.versionPrMerge);
-		const opensPr = pending && !committing && !(stream.prepare.workflow && stream.prepare.strategy === 'workflow');
+		const opensPr = pending && preparing?.lands === 'via-version-pr' && preparing.through !== 'workflow';
 		if (merging && !opensPr) {
 			return yield* Effect.fail(failure(
 				`${summary.version} of ${selected} opens no version PR to merge`,
@@ -189,7 +195,7 @@ function releaseRepository(
 			...(merging ? { versionPrMerge: merging } : {}),
 		};
 		if (out.jsonMode && (options.dryRun || (!options.yes && !options.force))) return yield* emit(out, preview);
-		const policy = stream.promote.approval;
+		const { publishWhen } = stream.release;
 		if (!out.jsonMode) {
 			printPreview(out, look, {
 				repository,
@@ -215,9 +221,9 @@ function releaseRepository(
 						message: started
 							? `Start this release? ${startFromEffect}`
 							: publishes
-							? stream.promote.approval === 'push'
+							? stream.release.publishWhen === 'version-commit-pushed'
 								? `Publish ${summary.version} once its commit is verified and its checks pass?`
-								: `Create the publication run of ${summary.version}?`
+								: `Create the release execution of ${summary.version}?`
 							: committing
 							? `Prepare this release and commit its version bump to ${repository.defaultBranch}?`
 							: 'Prepare this release and open its version PR?',
@@ -227,9 +233,9 @@ function releaseRepository(
 				() => Effect.succeed(true),
 			))
 		) return out.log(started ? 'Release start cancelled.' : 'Release preparation cancelled.');
-		const preparation = yield* step(
+		const execution = yield* step(
 			out,
-			started ? 'Starting the release' : publishes ? 'Creating the publication run' : 'Preparing the release',
+			started ? 'Starting the release' : publishes ? 'Creating the release execution' : 'Preparing the release',
 			client.call(routes.releasesPrepare, {
 				...request,
 				sourceSha: summary.sourceSha,
@@ -238,15 +244,17 @@ function releaseRepository(
 				start: started,
 			}),
 			created =>
-				`${created.operation === 'promote' ? 'Release' : 'Preparation'} ${look.id(created.id)} is ${created.state}`,
+				`${created.operation === releaseOperation ? 'Release' : 'Preparation'} ${
+					look.id(created.id)
+				} is ${created.state}`,
 		);
-		if (out.jsonMode) return yield* emit(out, { ...preview, preparation });
-		out.log(`${started || publishes ? 'Release' : 'Preparation'} ${look.id(preparation.id)}: ${preparation.state}`);
+		if (out.jsonMode) return yield* emit(out, { ...preview, preparation: execution });
+		out.log(`${started || publishes ? 'Release' : 'Preparation'} ${look.id(execution.id)}: ${execution.state}`);
 		if (publishes && !started) {
 			return out.log(
-				policy === 'push'
+				publishWhen === 'version-commit-pushed'
 					? 'Beepboop publishes once the commit is verified and its checks pass.'
-					: `Publish it with beepboop runs publish ${preparation.id} --sourceSha ${summary.sourceSha}.`,
+					: `Publish it with beepboop executions publish ${execution.id} --sourceSha ${summary.sourceSha}.`,
 			);
 		}
 		if (started) {
@@ -268,7 +276,7 @@ function releaseRepository(
 					defaultBranch: repository.defaultBranch,
 					stream: selected,
 					version: summary.version,
-					execution: preparation,
+					execution,
 					bumped: pending,
 				},
 				{ ask, yes: options.yes },
@@ -276,13 +284,13 @@ function releaseRepository(
 		}
 		out.log(
 			stream.prepare.workflow
-				? `Preparation runs in ${stream.prepare.workflow.file}. Follow it with beepboop runs list.`
-				: 'Beepboop will open the version PR. Follow it with beepboop runs list.',
+				? `Preparation runs in ${stream.prepare.workflow.file}. Follow it with beepboop executions list.`
+				: 'Beepboop will open the version PR. Follow it with beepboop executions list.',
 		);
 		out.log(
 			committing
 				? `Beepboop commits the version bump to ${repository.defaultBranch}.`
-				: 'Review and merge the preparation PR.',
+				: 'Review and merge the version PR.',
 		);
 		if (stream.versionSource?.kind === 'tags') {
 			out.log(
@@ -291,11 +299,13 @@ function releaseRepository(
 			return;
 		}
 		out.log(
-			'After merge, Beepboop creates a publication run when package manifests and configured version files match an unreleased version. Follow it with beepboop runs list.',
+			'After merge, Beepboop creates a release execution when package manifests and configured version files match an unreleased version. Follow it with beepboop executions list.',
 		);
 		if (stream.versionFiles?.length) out.log('Version files alone do not start publication.');
-		if (policy === 'required') {
-			out.log('Publish the run with beepboop runs publish EXECUTION_ID --sourceSha MERGED_COMMIT_SHA.');
+		if (publishWhen === 'approved-in-beepboop') {
+			out.log(
+				'Publish the release execution with beepboop executions publish EXECUTION_ID --source-sha MERGED_COMMIT_SHA.',
+			);
 		}
 	});
 }
@@ -308,7 +318,7 @@ export const releaseCommand = base(
 		[
 			'The server plans the version from the repository default branch and prints a preview with the packages, their registries and the version file diffs. You confirm, and the stream setup decides what follows.',
 			'The release bumps the version and publishes it, and nothing asks again. A version that is already on the default branch publishes as it is.',
-			'Managed version files can start a release when the promotion workflow publishes the version tag. Independent versions and tag-based streams without a matching tag publisher support preparation only. A new version also stops after preparation when `prepare.strategy: workflow` delegates the bump. If no publishable package manifest carries the version, starting publication requires a workflow that publishes the version tag.',
+			'Managed version files can start a release when the release workflow publishes the version tag. Independent versions and tag-based streams without a matching tag publisher support preparation only. A new version also stops after preparation when `prepare.strategy: workflow` delegates the bump. If no publishable package manifest carries the version, starting publication requires a workflow that publishes the version tag.',
 			'`versionLands: via-direct-commit` commits the bump to the default branch. `versionLands: via-version-pr` opens the version PR. `publishWhen` decides when a prepared release publishes.',
 		].join('\n\n'),
 	)
@@ -323,7 +333,7 @@ export const releaseCommand = base(
 	.example('beepboop release minor --no-auto', 'You merge this version PR yourself')
 	.arg('version', arg.string().optional().describe('patch, minor, major or an explicit semantic version'))
 	.flag('repository', flag.string().describe('Repository override; otherwise resolve the current Git remote'))
-	.flag('stream', flag.string().describe('Release stream; inferred when only one is configured'))
+	.flag('stream', streamNameFlag.describe('Release stream; inferred when only one is configured'))
 	.flag('yes', flag.boolean().default(false).describe('Skip the confirmation; the preview still prints'))
 	.flag(
 		'dry-run',

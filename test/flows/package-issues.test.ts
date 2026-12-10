@@ -3,7 +3,7 @@ import { jsonFile, widget, widgetConfiguration } from '@root/test/support/reposi
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
-import { Automation } from '@/automation/service';
+import { Automation } from '@/automation/service.ts';
 
 let world: World;
 eachWorld(created => {

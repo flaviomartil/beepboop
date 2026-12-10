@@ -1,7 +1,8 @@
 import { Context, Effect, Layer } from 'effect';
-import { recover, retryable } from '@/kernel/errors/classify.ts';
-import { decodeError } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import type { AuditAction } from '@/domain/audit.ts';
+import { recover, retryable } from '@/domain/problems/classify.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import type { Keyspace } from '@/persistence/durable/keyspace.ts';
 import { DurableStorage } from '@/persistence/durable/storage.ts';
 import type { InboxEntry, Observation } from '@/release/adapters/do/keys.ts';
@@ -15,11 +16,11 @@ export const observeInterval = 60_000;
 export const trackInterval = 30_000;
 
 export class AuditTrail extends Context.Service<AuditTrail, {
-	readonly record: (action: string, target: string, failure: string) => Effect.Effect<void>;
+	readonly record: (action: AuditAction, target: string, failure: string) => Effect.Effect<void>;
 }>()('beepboopbot/release/AuditTrail') {}
 
 export interface RetryPolicy<A> {
-	readonly name: string;
+	readonly name: 'inbox' | 'observe' | 'track';
 	readonly space: Keyspace<A>;
 	readonly deadLetters?: { readonly space: Keyspace<A>; readonly id: (entry: A) => string };
 	readonly attempts: number;
@@ -31,6 +32,8 @@ export interface RetryPolicy<A> {
 }
 
 export interface RetryQueue<A> {
+	readonly add: (id: string, entry: A) => Effect.Effect<void, DomainError>;
+	readonly has: (id: string) => Effect.Effect<boolean, DomainError>;
 	readonly drain: <R>(
 		now: number,
 		handle: (entry: A) => Effect.Effect<A | undefined, DomainError, R>,
@@ -56,6 +59,8 @@ export const RetryQueue = {
 			);
 		});
 		const queue: RetryQueue<A> = {
+			add: (id, entry) => storage.put(policy.space, id, entry),
+			has: id => storage.has(policy.space, id),
 			drain: Effect.fnUntraced(function*<R>(
 				now: number,
 				handle: (entry: A) => Effect.Effect<A | undefined, DomainError, R>,

@@ -1,14 +1,24 @@
 import { expect, spyOn, test } from 'bun:test';
-import { TestD1 } from '@root/test/support/d1';
+import { TestD1 } from '@root/test/support/d1.ts';
+import { defined } from '@root/test/support/defined.ts';
+import { operationOf } from '@root/test/support/execution-ids.ts';
+import { streamName } from '@root/test/support/streams.ts';
 import { Effect } from 'effect';
 import { ProjectionBackfill } from '@/automation/projection-backfill.ts';
-import { Store } from '@/automation/store';
-import { compare, precedenceKey } from '@/domain/semver.ts';
-import type { Projection } from '@/persistence/d1/projection';
-import { ProjectionStore } from '@/persistence/d1/projection';
+import { Store } from '@/automation/store.ts';
+import { compareVersions, precedenceKey } from '@/domain/semver.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import type { Projection } from '@/persistence/d1/projection.ts';
+import { ProjectionStore } from '@/persistence/d1/projection.ts';
 import { projectionRules } from '@/release/adapters/d1/completions.ts';
 
-const candidate = { repositoryId: 1, stream: 'main', state: 'failed' as const, version: '1.0.0', updatedAt: 1 };
+const candidate = {
+	repositoryId: 1,
+	stream: defaultStreamName,
+	state: 'failed' as const,
+	version: '1.0.0',
+	updatedAt: 1,
+};
 function projection(id: string, version: string, at: number, group?: string): Projection {
 	return {
 		entity: 'release',
@@ -24,7 +34,7 @@ function projection(id: string, version: string, at: number, group?: string): Pr
 			release: {
 				id,
 				repository: { id: 1, name: 'octo/widget' },
-				stream: 'main',
+				stream: defaultStreamName,
 				commit: 'source',
 				version,
 				group,
@@ -68,8 +78,8 @@ test('binary completion keys preserve arbitrary precision SemVer precedence and 
 	];
 	for (const a of versions) {
 		for (const b of versions) {
-			const x = precedenceKey(a)!, y = precedenceKey(b)!;
-			expect(x === y ? 0 : x < y ? -1 : 1).toBe(compare(a, b));
+			const x = defined(precedenceKey(a)), y = defined(precedenceKey(b));
+			expect(x === y ? 0 : x < y ? -1 : 1).toBe(compareVersions(a, b));
 		}
 	}
 	expect(precedenceKey('v1.0.0')).toBe(precedenceKey('1.0.0'));
@@ -93,14 +103,14 @@ for (const legacy of [false, true]) {
 			if (legacy) await Effect.runPromise(new ProjectionBackfill(db).drain());
 			db.reset();
 			const proof = await Effect.runPromise(store.completionEvidence([candidate]));
-			expect(proof).toEqual([{ repositoryId: 1, stream: 'main', version: '2.999.0', completedAt: 1009 }]);
+			expect(proof).toEqual([{ repositoryId: 1, stream: defaultStreamName, version: '2.999.0', completedAt: 1009 }]);
 			expect(db.queries.length).toBeLessThan(30);
 			db.reset();
 			expect(await Effect.runPromise(store.completionEvidence(Array.from({ length: 200 }, () => candidate)))).toEqual(
 				proof,
 			);
 			expect(db.queries).toHaveLength(3);
-			const query = db.queries.at(-1)!;
+			const query = defined(db.queries.at(-1));
 			const returned = db.sqlite.query(query.sql).all(...query.values);
 			expect(returned).toHaveLength(1);
 			expect(JSON.stringify(returned).length).toBeLessThan(256);
@@ -121,13 +131,13 @@ test('a release of the same version is proof for a preparation and for no other 
 	try {
 		const store = new Store(db);
 		await Effect.runPromise(new ProjectionStore(db, projectionRules).apply([projection('same', '1.0.0', 50)]));
-		const proof = [{ repositoryId: 1, stream: 'main', version: '1.0.0', completedAt: 50 }];
-		const preparation = { ...candidate, operation: 'prepare' };
+		const proof = [{ repositoryId: 1, stream: defaultStreamName, version: '1.0.0', completedAt: 50 }];
+		const preparation = { ...candidate, operation: operationOf('prepare') };
 		expect(await Effect.runPromise(store.completionEvidence([preparation]))).toEqual(proof);
 		expect(await Effect.runPromise(store.completionEvidence([{ ...preparation, updatedAt: 50 }]))).toEqual([]);
 		expect(await Effect.runPromise(store.completionEvidence([{ ...preparation, version: '1.0.1' }]))).toEqual([]);
 		expect(await Effect.runPromise(store.completionEvidence([{ ...preparation, version: '0.9.0' }]))).toEqual(proof);
-		expect(await Effect.runPromise(store.completionEvidence([{ ...candidate, operation: 'promote' }]))).toEqual([]);
+		expect(await Effect.runPromise(store.completionEvidence([{ ...candidate, operation: 'release' }]))).toEqual([]);
 		expect(await Effect.runPromise(store.completionEvidence([candidate]))).toEqual([]);
 		await Effect.runPromise(new ProjectionStore(db, projectionRules).apply([
 			projection('build', '1.0.0+build', 100),
@@ -135,8 +145,8 @@ test('a release of the same version is proof for a preparation and for no other 
 		]));
 		const [built] = await Effect.runPromise(store.completionEvidence([preparation]));
 		expect(built?.completedAt).toBe(100);
-		expect(compare(built?.version ?? '', preparation.version)).toBe(0);
-		const query = db.queries.at(-1)!;
+		expect(compareVersions(built?.version ?? '', preparation.version)).toBe(0);
+		const query = defined(db.queries.at(-1));
 		const plan = JSON.stringify(db.sqlite.query(`EXPLAIN QUERY PLAN ${query.sql}`).all(...query.values));
 		expect(plan).toContain('release_completion_frontier_lookup');
 	} finally {
@@ -156,9 +166,11 @@ test('completion proof respects version, group, time, repository and corrupt his
 			{ ...projection('bad', '50.0.0', 200), document: '{invalid' },
 		]));
 		expect(await Effect.runPromise(store.completionEvidence([candidate]))).toEqual([
-			{ repositoryId: 1, stream: 'main', version: '2.0.0-rc.1', completedAt: 60 },
+			{ repositoryId: 1, stream: defaultStreamName, version: '2.0.0-rc.1', completedAt: 60 },
 		]);
-		for (const changed of [{ version: '2.0.0' }, { updatedAt: 60 }, { repositoryId: 2 }, { stream: 'other' }]) {
+		for (
+			const changed of [{ version: '2.0.0' }, { updatedAt: 60 }, { repositoryId: 2 }, { stream: streamName('other') }]
+		) {
 			expect(await Effect.runPromise(store.completionEvidence([{ ...candidate, ...changed }]))).toEqual([]);
 		}
 		expect(await Effect.runPromise(store.completionEvidence([{ ...candidate, version: 'invalid' }]))).toHaveLength(1);
@@ -204,7 +216,7 @@ test('frontier proofs remain equivalent for out-of-order and downgrade releases,
 			for (const version of ['1.0.0', '2.0.0', '3.0.0', '5.0.0', '9.0.0', '99.0.0']) {
 				for (const updatedAt of [0, 10, 20, 50, 90, 200]) {
 					const expected = reference.some(row =>
-						typeof row.version === 'string' && typeof row.at === 'number' && compare(row.version, version) > 0
+						typeof row.version === 'string' && typeof row.at === 'number' && compareVersions(row.version, version) > 0
 						&& row.at > updatedAt
 					);
 					const actual = await Effect.runPromise(store.completionEvidence([{ ...candidate, version, updatedAt }]));
@@ -355,7 +367,7 @@ test('legacy metadata normalization retries replaced rows and quarantines malfor
 		await Effect.runPromise(new ProjectionBackfill(db).drain());
 		expect(await Effect.runPromise(new Store(db).completionEvidence([candidate]))).toEqual([{
 			repositoryId: 1,
-			stream: 'main',
+			stream: defaultStreamName,
 			version: '3.0.0',
 			completedAt: 30,
 		}]);

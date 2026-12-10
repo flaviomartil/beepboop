@@ -1,13 +1,15 @@
 import { expect, test } from 'bun:test';
+import { ownerId, ownerLogin } from '@root/test/support/github.ts';
 import { widget } from '@root/test/support/repositories.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
-import { pullRequest } from '@/automation/preparation-pull-requests';
-import { withAutomation } from '@/automation/service';
-import { repositorySnapshot } from '@/automation/snapshot';
+import { pullRequest } from '@/automation/preparation-pull-requests.ts';
+import { withAutomation } from '@/automation/service.ts';
+import { repositorySnapshot } from '@/discovery/snapshot/repository-snapshot.ts';
+import { coAuthorTrailer } from '@/github/co-author.ts';
 
-const trailer = 'Co-authored-by: kjanat <6353477+kjanat@users.noreply.github.com>';
+const trailer = `Co-authored-by: ${ownerLogin} <${ownerId}+${ownerLogin}@users.noreply.github.com>`;
 
 let world: World;
 eachWorld(created => {
@@ -27,4 +29,10 @@ test('a pull request commit carries the administrator trailer only for work that
 	};
 	expect(await commit('automation/by-hand', true)).toBe(`chore: notes\n\n${trailer}`);
 	expect(await commit('automation/by-schedule', false)).toBe('chore: notes');
+});
+
+test('a co-author trailer names the account with its GitHub noreply address', () => {
+	expect(coAuthorTrailer({ login: 'octo-bot', id: 42 })).toBe(
+		'Co-authored-by: octo-bot <42+octo-bot@users.noreply.github.com>',
+	);
 });

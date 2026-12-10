@@ -1,10 +1,17 @@
-import { createCipheriv, createDecipheriv, createECDH, createHmac, hkdfSync, randomBytes } from 'node:crypto';
+import {
+	createCipheriv,
+	createDecipheriv,
+	createECDH,
+	createHash,
+	createHmac,
+	hkdfSync,
+	randomBytes,
+} from 'node:crypto';
 import { Result } from 'effect';
-import type { CborMap } from '@/cli/fido2/cbor';
-import { bytes } from '@/cli/fido2/cbor';
-import type { SecurityKeyError } from '@/cli/fido2/types';
-import { attemptSecurityKey } from '@/cli/fido2/types';
-import { sha256 } from '@/kernel/crypto/sha256.ts';
+import type { CborMap } from '@/cli/fido2/cbor.ts';
+import { bytes } from '@/cli/fido2/cbor.ts';
+import type { SecurityKeyError } from '@/cli/fido2/types.ts';
+import { attemptSecurityKey } from '@/cli/fido2/types.ts';
 
 export interface PinProtocol {
 	readonly version: 1 | 2;
@@ -25,6 +32,10 @@ function aes(
 		cipher.setAutoPadding(false);
 		return new Uint8Array(Buffer.concat([cipher.update(data), cipher.final()]));
 	});
+}
+
+export function sha256(data: Uint8Array): Uint8Array {
+	return new Uint8Array(createHash('sha256').update(data).digest());
 }
 
 function hmac(key: Uint8Array, message: Uint8Array): Uint8Array {

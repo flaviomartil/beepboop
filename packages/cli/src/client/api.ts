@@ -1,19 +1,31 @@
 import type { CLIError } from '@kjanat/dreamcli';
-import { Effect } from 'effect';
-import { elevate } from '@/cli/client/elevation';
-import { localFailure, reached, refusal, rejected, unreachable, warnOutage } from '@/cli/client/errors';
-import { login } from '@/cli/client/login';
-import type { Session, SessionStore } from '@/cli/client/session-store';
-import { readSession, removeSession, saveSession } from '@/cli/client/session-store';
-import { stateDirectory } from '@/cli/config';
-import type { SecurityKeyPrompts } from '@/cli/fido2/index';
-import { failure, signIn } from '@/cli/render/output';
-import type { Transport } from '@/contract/client';
-import { call, elevatedCall, send } from '@/contract/client';
-import { bearerHeaders } from '@/contract/http';
-import type { Route } from '@/contract/routes';
+import { Effect, Schema } from 'effect';
+import { elevate } from '@/cli/client/elevation.ts';
+import {
+	invalidRequest,
+	localFailure,
+	reached,
+	refusal,
+	rejected,
+	unreachable,
+	warnOutage,
+} from '@/cli/client/errors.ts';
+import { login } from '@/cli/client/login.ts';
+import type { Session, SessionStore } from '@/cli/client/session-store.ts';
+import { readSession, removeSession, saveSession } from '@/cli/client/session-store.ts';
+import { stateDirectory } from '@/cli/config.ts';
+import type { SecurityKeyPrompts } from '@/cli/fido2/index.ts';
+import { failure, signIn } from '@/cli/render/output.ts';
+import type { Transport } from '@/contract/client.ts';
+import { call, elevatedCall, send } from '@/contract/client.ts';
+import type { Route } from '@/contract/routes.ts';
 import { responseJson } from '@/kernel/http/body.ts';
+import { bearerHeaders } from '@/kernel/http/json-requests.ts';
 import type { Contract, Decoded, Encoded } from '@/kernel/schema/structs.ts';
+import { looseStruct, safeDecode } from '@/kernel/schema/structs.ts';
+
+export const sessionStatus = looseStruct({ subject: Schema.String });
+export type SessionStatus = Decoded<typeof sessionStatus>;
 
 function serverOrigin(value: string): Effect.Effect<string, CLIError> {
 	return Effect.gen(function*() {
@@ -85,7 +97,11 @@ export class Client {
 		return Effect.gen({ self: this }, function*() {
 			const transport = this.transport(yield* this.session());
 			return yield* call(route, input, transport).pipe(
-				Effect.catchTags({ Unreachable: unreachable, ApiFailure: error => Effect.fail(refusal(error)) }),
+				Effect.catchTags({
+					Unreachable: unreachable,
+					InvalidRequest: invalidRequest,
+					ApiFailure: error => Effect.fail(refusal(error)),
+				}),
 			);
 		});
 	}
@@ -97,11 +113,15 @@ export class Client {
 		return Effect.gen({ self: this }, function*() {
 			const transport = this.transport(yield* this.session());
 			return yield* elevatedCall(route, input, transport, Effect.suspend(() => this.elevated(prompts))).pipe(
-				Effect.catchTags({ Unreachable: unreachable, ApiFailure: error => Effect.fail(refusal(error)) }),
+				Effect.catchTags({
+					Unreachable: unreachable,
+					InvalidRequest: invalidRequest,
+					ApiFailure: error => Effect.fail(refusal(error)),
+				}),
 			);
 		});
 	}
-	status(): Effect.Effect<unknown, CLIError> {
+	status(): Effect.Effect<SessionStatus, CLIError> {
 		return Effect.gen({ self: this }, function*() {
 			const session = yield* this.session();
 			const response = yield* reached(
@@ -109,7 +129,10 @@ export class Client {
 			);
 			if (response.status === 401) return yield* Effect.fail(failure('Session revoked', 'SESSION_REVOKED', signIn));
 			if (!response.ok) return yield* rejected(response);
-			return yield* responseJson(response).pipe(Effect.mapError(({ cause }) => localFailure(cause)));
+			const body = yield* responseJson(response).pipe(Effect.mapError(({ cause }) => localFailure(cause)));
+			const parsed = safeDecode(sessionStatus, body);
+			if (!parsed.success) return yield* Effect.fail(failure('Invalid session status response', 'INVALID_RESPONSE'));
+			return parsed.data;
 		});
 	}
 	elevated(prompts: SecurityKeyPrompts<CLIError>): Effect.Effect<string, CLIError> {

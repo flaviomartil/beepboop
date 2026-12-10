@@ -1,18 +1,24 @@
 import { expect, test } from 'bun:test';
-import { TestD1 } from '@root/test/support/d1.ts';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { migrationFiles, migrationsDirectory, TestD1 } from '@root/test/support/d1.ts';
 import { Cause, Effect, Exit } from 'effect';
 import { GrantStore } from '@/credentials/adapters/d1/grants.ts';
-import type { Grant } from '@/credentials/grant.ts';
-import { grantRow, parseGrant, requestGrant } from '@/credentials/grant.ts';
-import { DomainError } from '@/kernel/errors/domain-error.ts';
-import { credentialAliasPattern } from '@/kernel/schema/ids.ts';
+import { allowsRun, coversBinding, encodeGrant, parseGrant, requestGrant } from '@/credentials/grant.ts';
+import type { Grant } from '@/domain/credential-grants.ts';
+import { unresolvedLegacyReleaseGrantOperation } from '@/domain/credential-grants.ts';
+import { credentialAliasPattern } from '@/domain/credential-names.ts';
+import { DomainError } from '@/domain/problems/domain-error.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import { workflowRef } from '@/domain/workflow-path.ts';
+import { identifierPattern } from '@/kernel/schema/ids.ts';
 
 const fields = {
 	id: 'grant-1',
 	alias: 'npm-token',
 	repositoryId: 42,
 	repository: 'octo/widget',
-	operation: 'promote',
+	operation: releaseOperation,
 	workflow: 'release.yml',
 	ref: 'refs/heads/main',
 };
@@ -37,19 +43,19 @@ function failure(exit: Exit.Exit<unknown, DomainError>): DomainError {
 	return error;
 }
 
-const shapes: [string, Grant['_tag'], Record<string, unknown>][] = [
-	['Runtime', 'Runtime', rows.Runtime],
-	['Runtime with environment', 'Runtime', rows['Runtime with environment']],
-	['RepositorySecret', 'RepositorySecret', rows.RepositorySecret],
-	['RepositorySecret with environment', 'RepositorySecret', rows['RepositorySecret with environment']],
-	['EnvironmentSecret', 'EnvironmentSecret', rows.EnvironmentSecret],
+const shapes: [string, Grant['delivery'], Record<string, unknown>][] = [
+	['Runtime', 'runtime', rows.Runtime],
+	['Runtime with environment', 'runtime', rows['Runtime with environment']],
+	['RepositorySecret', 'repository', rows.RepositorySecret],
+	['RepositorySecret with environment', 'repository', rows['RepositorySecret with environment']],
+	['EnvironmentSecret', 'environment', rows.EnvironmentSecret],
 ];
 
 for (const [name, tag, row] of shapes) {
 	test(`a ${name} row decodes and encodes to the same JSON`, async () => {
 		const grant = await Effect.runPromise(parseGrant(JSON.parse(JSON.stringify(row))));
-		expect(grant._tag).toBe(tag);
-		expect(JSON.stringify(grantRow(grant))).toBe(JSON.stringify(row));
+		expect(grant.delivery).toBe(tag);
+		expect(JSON.stringify(encodeGrant(grant))).toBe(JSON.stringify(row));
 	});
 }
 
@@ -67,9 +73,103 @@ test('the grant store reads every row shape and writes the same documents back',
 	const before = stored();
 	const store = new GrantStore(db);
 	const grants = await Effect.runPromise(store.list({ alias: 'npm-token', repositoryId: 42 }));
-	expect(grants.map(grant => grant._tag)).toEqual(shapes.map(([, tag]) => tag));
+	expect(grants.map(grant => grant.delivery)).toEqual(shapes.map(([, tag]) => tag));
 	await Effect.runPromise(Effect.forEach(grants, grant => store.put(grant)));
 	expect(stored()).toEqual(before);
+});
+
+test('release-stage migration preserves credential restrictions and retires ambiguous old release grants', async () => {
+	const migration = '0022_release_stage_name.sql';
+	const before = migrationFiles().filter(file => file < migration);
+	const db = new TestD1(before);
+	const observed = { file: 'observe.yml', ref: 'refs/tags/v*' };
+	const streams = {
+		main: {
+			promote: { workflow: { file: 'release.yml', ref: 'main' } },
+			workflows: { release: observed, 'observe-release': { file: 'other.yml' } },
+		},
+		other: {
+			promote: { workflow: { file: 'shared.yml', ref: 'main' } },
+			workflows: {
+				release: { file: 'shared.yml', ref: 'main' },
+				'observe-release-2': { file: 'observe.yml', ref: 'refs/tags/test-*' },
+			},
+		},
+		also: { workflows: { 'observe-release': { file: 'shared.yml' } } },
+		tagged: { workflows: { release: { file: 'tagged.yml', ref: 'refs/tags/v*' } } },
+		preexisting: { workflows: { 'observe-release': { file: 'tagged.yml', ref: 'v*' } } },
+	};
+	await db.prepare('INSERT INTO repositories(id,name,document,updated_at) VALUES(?,?,?,1)').bind(
+		fields.repositoryId,
+		fields.repository,
+		JSON.stringify({ defaultBranch: 'main', configuration: { streams } }),
+	).run();
+	const cases = [
+		...shapes.map(([name, , row]) => ({
+			row: { ...row, id: name, operation: 'promote' },
+			expected: releaseOperation,
+		})),
+		{
+			row: { ...rows.Runtime, id: 'existing', operation: 'prepare' },
+			expected: 'prepare',
+		},
+		{
+			row: { ...rows['Runtime with environment'], id: 'configured', workflow: observed.file, ref: observed.ref },
+			expected: 'observe-release-2',
+		},
+		{
+			row: { ...rows['Runtime with environment'], id: 'ambiguous', workflow: 'shared.yml' },
+			expected: unresolvedLegacyReleaseGrantOperation,
+		},
+		{
+			row: { ...rows.Runtime, id: 'orphan', workflow: 'removed.yml' },
+			expected: unresolvedLegacyReleaseGrantOperation,
+		},
+		{
+			row: { ...rows.Runtime, id: 'tag-conflict', workflow: 'tagged.yml', ref: 'refs/tags/v1' },
+			expected: unresolvedLegacyReleaseGrantOperation,
+		},
+	];
+	for (const { row } of cases) {
+		await db.prepare('INSERT INTO grants(id,alias,repository_id,document) VALUES(?,?,?,?)').bind(
+			row.id,
+			fields.alias,
+			fields.repositoryId,
+			JSON.stringify(row),
+		).run();
+	}
+	for (const file of migrationFiles().slice(before.length)) {
+		db.sqlite.run(readFileSync(join(migrationsDirectory, file), 'utf8'));
+	}
+	const store = new GrantStore(db);
+	const grants = await Effect.runPromise(store.list({ repositoryId: fields.repositoryId }));
+	expect(grants).toHaveLength(cases.length);
+	for (const { row, expected } of cases) {
+		expect(grants.find(grant => grant.id === row.id)).toEqual<unknown>({ ...row, operation: expected });
+	}
+
+	const run = {
+		repository: fields.repository,
+		ref: fields.ref,
+		workflowRef: workflowRef(fields.repository, fields.workflow, fields.ref),
+		deploymentEnvironment: 'release',
+	};
+	const migrated = grants.find(grant => grant.id === 'Runtime with environment');
+	const ambiguous = grants.find(grant => grant.id === 'ambiguous');
+	if (!migrated || !ambiguous) throw new Error('Expected both migrated grants');
+	expect(allowsRun(migrated, releaseOperation, run)).toBe(true);
+	expect(allowsRun(migrated, releaseOperation, { ...run, deploymentEnvironment: 'other' })).toBe(false);
+	for (const [file, ref] of [[fields.workflow, 'refs/heads/other'], ['other.yml', fields.ref]] as const) {
+		expect(allowsRun(migrated, releaseOperation, { ...run, ref, workflowRef: workflowRef(run.repository, file, ref) }))
+			.toBe(false);
+	}
+	const sharedRun = { ...run, workflowRef: workflowRef(run.repository, ambiguous.workflow, run.ref) };
+	for (const operation of [releaseOperation, 'observe-release', unresolvedLegacyReleaseGrantOperation]) {
+		expect(allowsRun(ambiguous, operation, sharedRun)).toBe(false);
+		expect(coversBinding([ambiguous], [{ operation, file: ambiguous.workflow, ref: run.ref }], run.repository))
+			.toBe(false);
+	}
+	expect(await Effect.runPromise(store.has(ambiguous.id))).toBe(true);
 });
 
 test('an encoded grant lists its keys in the stored order whatever order the request used', async () => {
@@ -79,13 +179,13 @@ test('an encoded grant lists its keys in the stored order whatever order the req
 		delivery: 'environment',
 		ref: 'refs/heads/main',
 		workflow: 'release.yml',
-		operation: 'promote',
+		operation: releaseOperation,
 		repository: 'octo/widget',
 		repositoryId: 42,
 		alias: 'npm-token',
 		id: 'grant-1',
 	}));
-	expect(Object.keys(grantRow(grant))).toEqual([
+	expect(Object.keys(encodeGrant(grant))).toEqual([
 		'id',
 		'alias',
 		'repositoryId',
@@ -101,9 +201,9 @@ test('an encoded grant lists its keys in the stored order whatever order the req
 
 test('a grant row drops keys outside its delivery', async () => {
 	const retired = await Effect.runPromise(parseGrant({ ...rows.Runtime, retired: true }));
-	expect(JSON.stringify(grantRow(retired))).toBe(JSON.stringify(rows.Runtime));
+	expect(JSON.stringify(encodeGrant(retired))).toBe(JSON.stringify(rows.Runtime));
 	const named = await Effect.runPromise(parseGrant({ ...rows.Runtime, secretName: 'NPM_TOKEN' }));
-	expect(JSON.stringify(grantRow(named))).toBe(JSON.stringify(rows.Runtime));
+	expect(JSON.stringify(encodeGrant(named))).toBe(JSON.stringify(rows.Runtime));
 });
 
 const union =
@@ -157,12 +257,6 @@ const malformed: [string, unknown, string, { path: string[]; message: string }][
 		{ path: ['repository'], message: 'Expected a valid value' },
 	],
 	[
-		'an empty operation',
-		{ ...rows.Runtime, operation: '' },
-		'Expected a value with a length of at least 1\n  at ["operation"]',
-		{ path: ['operation'], message: 'Expected a valid value' },
-	],
-	[
 		'a workflow outside YAML',
 		{ ...rows.Runtime, workflow: 'release.txt' },
 		'Expected a string matching the RegExp ^[\\w-][\\w.-]*\\.ya?ml$\n  at ["workflow"]',
@@ -179,12 +273,6 @@ const malformed: [string, unknown, string, { path: string[]; message: string }][
 		{ ...rows.Runtime, environment: '' },
 		'Expected a value with a length of at least 1\n  at ["environment"]',
 		{ path: ['environment'], message: 'Expected a valid value' },
-	],
-	[
-		'a runtime row with an empty secret name',
-		{ ...rows.Runtime, secretName: '' },
-		'Expected a value with a length of at least 1\n  at ["secretName"]',
-		{ path: ['secretName'], message: 'Expected a valid value' },
 	],
 	[
 		'a repository row without a secret name',
@@ -229,4 +317,20 @@ test('malformed grant rows fail to decode with the stored-row and request errors
 			issue.path.length ? `${issue.path.join('.')}: ${issue.message}` : issue.message,
 		]);
 	}
+});
+
+test('an empty operation is neither a reserved nor a configured operation name', async () => {
+	const row = { ...rows.Runtime, operation: '' };
+	const stored = failure(await Effect.runPromiseExit(parseGrant(row)));
+	expect(stored.detail).toBe(
+		`Expected "prepare" | "release"\n  at ["operation"]\nExpected a string matching the RegExp ${identifierPattern.source}\n  at ["operation"]`,
+	);
+	const requested = failure(await Effect.runPromiseExit(requestGrant(row)));
+	expect(requested.problem).toEqual({
+		code: 'invalid',
+		issues: [
+			{ path: ['operation'], message: 'Expected "prepare" | "release"' },
+			{ path: ['operation'], message: 'Expected a valid value' },
+		],
+	});
 });

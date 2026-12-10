@@ -1,5 +1,5 @@
 import { Effect } from 'effect';
-import { attemptPromise, refuse, ToolFailure } from '@/tooling/runtime';
+import { attemptPromise, refuse, ToolFailure } from '@/tooling/runtime.ts';
 
 export function registry(url: string): Effect.Effect<Response, ToolFailure> {
 	return attemptPromise(signal =>

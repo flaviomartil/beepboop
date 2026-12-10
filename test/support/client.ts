@@ -3,10 +3,10 @@ import { bearerRequest } from '@root/test/support/http.ts';
 import { widget } from '@root/test/support/repositories.ts';
 import type { World } from '@root/test/support/world.ts';
 import { Effect, Schema, Struct } from 'effect';
-import type { Transport } from '@/contract/client';
-import { call as request, send } from '@/contract/client';
-import type { Route } from '@/contract/routes';
-import { routes } from '@/contract/routes';
+import type { Transport } from '@/contract/client.ts';
+import { call as request, send } from '@/contract/client.ts';
+import type { Route } from '@/contract/routes.ts';
+import { routes } from '@/contract/routes.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,

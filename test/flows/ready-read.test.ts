@@ -1,19 +1,23 @@
 import { expect, spyOn, test } from 'bun:test';
-import { TestD1, TestStatement } from '@root/test/support/d1';
-import { Effect, Result } from 'effect';
-import { sql } from '@/persistence/d1/database';
-import { readyRead } from '@/persistence/d1/ready-read';
+import { TestD1, TestStatement } from '@root/test/support/d1.ts';
+import { Effect, Result, Schema } from 'effect';
+import { mutableStruct } from '@/kernel/schema/structs.ts';
+import { sql } from '@/persistence/d1/database.ts';
+import { readyRead } from '@/persistence/d1/ready-read.ts';
 
 const pending = { query: 'SELECT 1 WHERE ?=1', values: [0] };
 const selected = { query: 'SELECT ? AS id', values: ['selected-row'] };
+const selectedRow = mutableStruct({ id: Schema.String });
 
 test('ready reads bind guard and result queries into one database transaction', async () => {
 	const db = new TestD1();
 	try {
 		const batch = spyOn(db, 'batch');
-		expect(await Effect.runPromise(readyRead(sql(db), pending, selected, 'maintenance pending'))).toEqual([{
-			id: 'selected-row',
-		}]);
+		expect(await Effect.runPromise(readyRead(sql(db), pending, selected, selectedRow, 'maintenance pending'))).toEqual([
+			{
+				id: 'selected-row',
+			},
+		]);
 		expect(batch).toHaveBeenCalledTimes(1);
 		const statements = batch.mock.calls[0]?.[0];
 		expect(statements).toHaveLength(2);
@@ -33,7 +37,7 @@ test('a pending marker rejects selected evidence instead of returning an incompl
 	const db = new TestD1();
 	try {
 		const result = await Effect.runPromise(
-			Effect.result(readyRead(sql(db), { ...pending, values: [1] }, selected, 'maintenance pending')),
+			Effect.result(readyRead(sql(db), { ...pending, values: [1] }, selected, selectedRow, 'maintenance pending')),
 		);
 		expect(Result.isFailure(result) && result.failure.message).toBe('maintenance pending');
 		expect(JSON.stringify(result)).not.toContain('selected-row');
@@ -48,7 +52,13 @@ for (const malformed of [[], [{ results: [] }], [{ results: [] }, { results: 'wr
 		try {
 			const result = await Effect.runPromise(
 				Effect.result(
-					readyRead({ ...sql(db), batch: () => Effect.succeed(malformed) }, pending, selected, 'maintenance pending'),
+					readyRead(
+						{ ...sql(db), batch: () => Effect.succeed(malformed) },
+						pending,
+						selected,
+						selectedRow,
+						'maintenance pending',
+					),
 				),
 			);
 			expect(Result.isFailure(result)).toBe(true);
@@ -57,3 +67,17 @@ for (const malformed of [[], [{ results: [] }], [{ results: [] }, { results: 'wr
 		}
 	});
 }
+
+test('ready reads reject selected rows that miss the row schema', async () => {
+	const db = new TestD1();
+	try {
+		const result = await Effect.runPromise(
+			Effect.result(
+				readyRead(sql(db), pending, { query: 'SELECT ? AS other', values: [1] }, selectedRow, 'maintenance pending'),
+			),
+		);
+		expect(Result.isFailure(result) && result.failure.problem.code).toBe('internal');
+	} finally {
+		db.sqlite.close();
+	}
+});

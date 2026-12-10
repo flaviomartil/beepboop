@@ -1,26 +1,50 @@
-import { Effect } from 'effect';
-import type { CLISessionRow } from '@/auth/adapters/d1/cli-sessions.ts';
+import { Effect, Schema } from 'effect';
+import type { CliSession as StoredCliSession } from '@/auth/adapters/d1/cli-sessions.ts';
 import type { Automation, AutomationBindings, AutomationService } from '@/automation/service.ts';
 import { withAutomation } from '@/automation/service.ts';
-import type { UnreadableExecution } from '@/automation/store.ts';
 import type { ActiveCredential } from '@/credentials/adapters/d1/credentials.ts';
-import type { CredentialDeliveryRow } from '@/credentials/adapters/d1/secret-deliveries.ts';
-import { grantRow } from '@/credentials/grant.ts';
+import type { SecretDelivery } from '@/credentials/adapters/d1/secret-deliveries.ts';
 import type { UnreadableRepository } from '@/discovery/adapters/d1/repositories.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
-import { recover } from '@/kernel/errors/classify.ts';
-import type { Readable } from '@/kernel/errors/decoding.ts';
-import { readableValues } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { textSchema } from '@/domain/parsing/schema-result.ts';
+import { recover } from '@/domain/problems/classify.ts';
+import type { Readable } from '@/domain/problems/decoding.ts';
+import { readableValues } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { streamNameSchema } from '@/domain/stream-name.ts';
 import { ioConcurrency } from '@/kernel/http/retry.ts';
-import { packageWatches } from '@/notifications/package-watch.ts';
+import type { Decoded } from '@/kernel/schema/structs.ts';
+import { mutableStruct, numberFromInput, safeDecode } from '@/kernel/schema/structs.ts';
+import { watchedPackages } from '@/notifications/package-watch.ts';
+import type { UnreadableExecution } from '@/release/adapters/d1/execution-store.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 import type { Section } from '@/server/sections.ts';
 
 export interface LoaderContext {
 	env: AutomationBindings;
 	actor: string;
-	repository?: string;
+	query: Readonly<Record<string, string>>;
+}
+
+const repositoryNameQuery = mutableStruct({ repository: Schema.optional(textSchema) });
+const prepareQuery = mutableStruct({
+	repository: Schema.optional(
+		numberFromInput.check(Schema.isInt()).check(Schema.isGreaterThan(0)).check(
+			Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+		),
+	),
+	stream: Schema.optional(streamNameSchema),
+});
+type RepositoryNameQuery = Decoded<typeof repositoryNameQuery>;
+type PrepareQuery = Decoded<typeof prepareQuery>;
+
+function parsedRepositoryNameQuery(query: LoaderContext['query']): RepositoryNameQuery {
+	const parsed = safeDecode(repositoryNameQuery, query);
+	return parsed.success ? parsed.data : {};
+}
+function parsedPrepareQuery(query: LoaderContext['query']): PrepareQuery {
+	const parsed = safeDecode(prepareQuery, query);
+	return parsed.success ? parsed.data : {};
 }
 
 export type Panel<T> = { kind: 'loaded'; value: T } | { kind: 'failed' };
@@ -38,8 +62,8 @@ export function panel<T, R>(name: string, work: Effect.Effect<T, DomainError, R>
 }
 
 export type SecretSummary = ActiveCredential;
-export type DeliverySummary = CredentialDeliveryRow;
-export type CLISession = CLISessionRow;
+export type DeliverySummary = SecretDelivery;
+export type CliSession = StoredCliSession;
 
 interface Rows<T, U> {
 	readable: T[];
@@ -73,7 +97,7 @@ function runsWithCompletions(service: AutomationService, repositoryId?: number) 
 	);
 }
 function grants(service: AutomationService) {
-	return service.grants.list().pipe(Effect.map(grants => grants.map(grantRow)));
+	return service.grants.list();
 }
 const concurrent = { concurrency: ioConcurrency } as const;
 
@@ -88,17 +112,18 @@ export const loaders = {
 			})),
 		);
 	}),
-	repositories: (_context) => withAutomation(service => {
+	repositories: ({ query }) => withAutomation(service => {
 		return Effect.all([
 			repositories(service),
-			service.store.onboardingPulls(),
+			service.store.setupPullRequestUrls(),
 			panel('winget-latest', service.winget().latestByRepository()),
 		], concurrent).pipe(
-			Effect.map(([repositoryRows, onboarding, latestWinget]) => ({
+			Effect.map(([repositoryRows, setupPullRequestUrls, latestWinGet]) => ({
 				section: 'repositories' as const,
 				repositories: repositoryRows,
-				onboarding,
-				latestWinget,
+				selectedRepositoryName: parsedRepositoryNameQuery(query).repository,
+				setupPullRequestUrls,
+				latestWinGet,
 			})),
 		);
 	}),
@@ -112,7 +137,7 @@ export const loaders = {
 			], concurrent);
 			return {
 				section: 'packages' as const,
-				packages: yield* packageWatches(service.store.db, repositoryRows.readable),
+				packages: yield* watchedPackages(service.watchedPackages(), repositoryRows.readable),
 				destinations,
 				subscriptions,
 			};
@@ -136,22 +161,25 @@ export const loaders = {
 			})),
 		);
 	}),
-	releases: (_context) => withAutomation(service => {
+	releases: ({ query }) => withAutomation(service => {
 		return Effect.all([repositories(service), service.store.succeededExecutions()], concurrent).pipe(
 			Effect.map(([repositoryRows, succeeded]) => ({
 				section: 'releases' as const,
 				repositories: repositoryRows.readable,
 				executions: succeeded,
+				selectedRepositoryId: parsedPrepareQuery(query).repository,
+				selectedStreamName: parsedPrepareQuery(query).stream,
 			})),
 		);
 	}),
-	runs: ({ repository }) => withAutomation(service => Effect.clockWith(clock => {
+	executions: ({ query }) => withAutomation(service => Effect.clockWith(clock => {
+		const { repository } = parsedRepositoryNameQuery(query);
 		return repositories(service).pipe(
 			Effect.flatMap(repositoryRows => {
 				const selected = repositoryRows.readable.find(entry => entry.name === repository);
 				return runsWithCompletions(service, selected?.id).pipe(
 					Effect.map(([executionRows, completed]) => ({
-						section: 'runs' as const,
+						section: 'executions' as const,
 						completed,
 						now: clock.currentTimeMillisUnsafe(),
 						executions: executionRows,
@@ -197,7 +225,10 @@ export const loaders = {
 			)
 		),
 	security: ({ actor }) => withAutomation(service => {
-		return Effect.all([service.authentication.authenticators.list(actor), service.cliSessions.list()], concurrent).pipe(
+		return Effect.all(
+			[service.authentication.authenticators.list(actor), service.authentication.cliSessions.list()],
+			concurrent,
+		).pipe(
 			Effect.map(([keys, sessions]) => ({ section: 'security' as const, keys, cliSessions: sessions })),
 		);
 	}),

@@ -11,10 +11,10 @@ import { widget } from '@root/test/support/repositories.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld, origin } from '@root/test/support/world.ts';
 import { Effect, Schema, Struct } from 'effect';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { pullRequest, refreshPullRequest } from '@/automation/preparation-pull-requests';
-import { repositorySnapshot } from '@/automation/snapshot';
+import { pullRequest, refreshPullRequest } from '@/automation/preparation-pull-requests.ts';
+import { repositorySnapshot } from '@/discovery/snapshot/repository-snapshot.ts';
 import { configurationSchema } from '@/domain/configuration/schema.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
 import { pullSchema } from '@/github/resources.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
@@ -73,6 +73,24 @@ test('PR creation succeeds with a stale response head while all later GitHub rea
 	expect(after).toEqual([`GET /repos/${repository.name}/labels`]);
 });
 
+function begunExecution(repository: { id: number; name: string }, fields: Record<string, unknown>) {
+	return {
+		repositoryId: repository.id,
+		repository: repository.name,
+		stream: 'main',
+		operation: 'release',
+		state: 'running',
+		sourceSha: 'a'.repeat(40),
+		updatedAt: 1,
+		publications: [],
+		requiredPublications: 0,
+		configurationWarnings: [],
+		publicationUrls: {},
+		force: false,
+		...fields,
+	};
+}
+
 test('the packed begin action exposes publication URLs by ID and the optional single destination', async () => {
 	const repository = widget(world.github);
 	const npm = 'https://www.npmjs.com/package/widget/v/1.1.0';
@@ -81,7 +99,10 @@ test('the packed begin action exposes publication URLs by ID and the optional si
 		{ publicationUrl: npm, publicationUrls: { 'pkg:npm/widget': npm } },
 		{ publicationUrls: { 'pkg:npm/widget': npm, 'github-release:octo/widget': release } },
 	]) {
-		world.network.serve(new URL(origin).host, () => Response.json({ id: 'publish', ...publications }));
+		world.network.serve(
+			new URL(origin).host,
+			() => Response.json(begunExecution(repository, { id: 'publish', ...publications })),
+		);
 		const begun = await runAction(
 			world,
 			'begin',
@@ -93,6 +114,47 @@ test('the packed begin action exposes publication URLs by ID and the optional si
 	}
 });
 
+const deprecatedKeyWarning = '.github/beepboop.json: streams.main.promote is deprecated. Use streams.main.release.';
+const deprecatedBeginOperationWarning =
+	'.github/workflows/mirror.yml: actions/begin begins the deprecated operation promote. Beepboop renames it to release once the GitHub App installation has Workflows: write permission.';
+async function beginWarnings(fields: Record<string, unknown>): Promise<string[]> {
+	const repository = widget(world.github);
+	world.network.serve(
+		new URL(origin).host,
+		() => Response.json(begunExecution(repository, { id: 'publish', publicationUrls: {}, ...fields })),
+	);
+	const begun = await runAction(
+		world,
+		'begin',
+		{ repository, runId: 1, sha: world.github.head(repository), file: 'publish.yml' },
+		{ EXECUTION_ID: 'publish' },
+	);
+	return begun.logs.filter(line => line.startsWith('::warning'));
+}
+
+test('the begin action annotates each configuration warning with the file that the server names', async () => {
+	expect(
+		await beginWarnings({
+			configurationWarnings: [deprecatedKeyWarning, deprecatedBeginOperationWarning],
+			configurationWarningAnnotations: [
+				{ file: '.github/beepboop.json', message: deprecatedKeyWarning },
+				{ file: '.github/workflows/mirror.yml', message: deprecatedBeginOperationWarning },
+			],
+		}),
+	).toEqual([
+		`::warning file=.github/beepboop.json::${deprecatedKeyWarning}`,
+		`::warning file=.github/workflows/mirror.yml::${deprecatedBeginOperationWarning}`,
+	]);
+});
+
+test('the begin action annotates configuration warnings without file names on the configuration file', async () => {
+	expect(await beginWarnings({ configurationWarnings: [deprecatedKeyWarning, deprecatedBeginOperationWarning] }))
+		.toEqual([
+			`::warning file=.github/beepboop.json::${deprecatedKeyWarning}`,
+			`::warning file=.github/beepboop.json::${deprecatedBeginOperationWarning}`,
+		]);
+});
+
 test('large begin contexts travel through a file and the packed prepare process can start', async () => {
 	const before = `${JSON.stringify({ name: 'widget', version: '1.0.0', description: 'x'.repeat(300_000) })}\n`;
 	const after = before.replace('1.0.0', '1.1.0');
@@ -100,18 +162,26 @@ test('large begin contexts travel through a file and the packed prepare process 
 	const scratch = mkdtempSync(join(tmpdir(), 'beepboop-large-context-'));
 	try {
 		const repository = widget(world.github);
-		world.network.serve(new URL(origin).host, () => Response.json({
+		world.network.serve(new URL(origin).host, () => Response.json(begunExecution(repository, {
 			id: 'large',
-			repositoryId: repository.id,
-			repository: repository.name,
 			operation: 'prepare',
-			stream: 'main',
-			state: 'running',
 			sourceSha: checkout.sha,
 			version: '1.1.0',
-			plan: { edits: [{ path: 'package.json', before, after }], lockfiles: [] },
-			prepared: { edits: [{ path: 'Cargo.lock', before: 'x'.repeat(300_000), after: 'y'.repeat(300_000) }] },
-		}));
+			plan: {
+				_tag: 'Release',
+				version: '1.1.0',
+				sourceSha: checkout.sha,
+				edits: [{ path: 'package.json', before, after }],
+				lockfiles: [],
+				packages: [],
+				diagnostics: [],
+				requiresPreparation: true,
+			},
+			preparation: {
+				_tag: 'Delegated',
+				edits: [{ path: 'Cargo.lock', before: 'x'.repeat(300_000), after: 'y'.repeat(300_000) }],
+			},
+		})));
 		const begun = await runAction(
 			world,
 			'begin',
@@ -123,12 +193,12 @@ test('large begin contexts travel through a file and the packed prepare process 
 		const context = JSON.parse(begun.outputs.context ?? '{}');
 		expect(begun.outputs.context?.length).toBeLessThan(2_000);
 		expect(context.plan).toBeUndefined();
-		expect(context.prepared).toBeUndefined();
+		expect(context.preparation).toBeUndefined();
 		expect(begun.context?.length).toBeGreaterThan(1_000_000);
 		const contextFile = join(scratch, 'context.json');
 		writeFileSync(contextFile, begun.context ?? '{}');
 		await runRuntime('prepare', {
-			RELEASE_CONTEXT: JSON.stringify({ ...context, contextFile }),
+			EXECUTION_CONTEXT: JSON.stringify({ ...context, contextFile }),
 			PREPARATION_MODE: 'apply',
 			GITHUB_WORKSPACE: checkout.dir,
 		});
@@ -142,7 +212,7 @@ test('large begin contexts travel through a file and the packed prepare process 
 test('publishing a GitHub release succeeds when later release and tag reads are unavailable', async () => {
 	let published = false;
 	const confirmations: string[] = [];
-	const { promotionId, refsCompletion } = await packedRelease(
+	const { releaseExecutionId, refsCompletion } = await packedRelease(
 		world,
 		async () => {
 			world.network.serve('api.github.com', async request => {
@@ -159,8 +229,8 @@ test('publishing a GitHub release succeeds when later release and tag reads are 
 		undefined,
 		true,
 	);
-	const result = await only(bearer(world, await world.cliSession()), 'promote');
-	expect(result.id).toBe(promotionId);
+	const result = await only(bearer(world, await world.cliSession()), 'release');
+	expect(result.id).toBe(releaseExecutionId);
 	expect(result.state).toBe('succeeded');
 	expect(published).toBe(true);
 	expect(confirmations).toEqual([]);
@@ -170,14 +240,14 @@ test('publishing a GitHub release succeeds when later release and tag reads are 
 for (const outcome of [429, 422, 'reset', 204] as const) {
 	test(`dispatch recovery distinguishes ${outcome} from an accepted write`, async () => {
 		const { discoveredWidget } = await import('@root/test/support/client.ts');
-		const { prepareRelease, approvePromotion } = await import('@root/test/support/releases.ts');
+		const { prepareRelease, approveRelease } = await import('@root/test/support/releases.ts');
 		const { passChecks } = await import('@root/test/support/repositories.ts');
 		const session = await world.cliSession();
 		const repository = await discoveredWidget(world, session);
 		const api = bearer(world, session);
 		await prepareRelease(api, { repositoryId: repository.id, stream: 'main', version: '1.1.0' });
 		await world.wait(20_000);
-		const merged = world.github.merge(repository, one(repository.pulls, 'preparation PR').number);
+		const merged = world.github.merge(repository, one(repository.pulls, 'version PR').number);
 		passChecks(repository, merged.sha);
 		await world.push(repository);
 		await world.wait(1_000);
@@ -196,16 +266,16 @@ for (const outcome of [429, 422, 'reset', 204] as const) {
 			}
 			return world.github.handle(request);
 		});
-		await approvePromotion(api, merged.sha);
+		await approveRelease(api, merged.sha);
 		await world.wait(16_000);
 		expect(requests).toBe(1);
-		const first = await only(api, 'promote');
+		const first = await only(api, 'release');
 		expect(first.state).toBe(outcome === 429 ? 'ready' : outcome === 422 ? 'failed' : 'dispatching');
 		await world.wait(61_000);
 		expect(requests).toBe(1);
 		await world.wait(121_000);
 		expect(requests).toBe(outcome === 429 ? 2 : 1);
-		expect((await only(api, 'promote')).state).toBe(
+		expect((await only(api, 'release')).state).toBe(
 			outcome === 429 ? 'running' : outcome === 422 ? 'failed' : 'uncertain',
 		);
 	});
@@ -288,7 +358,7 @@ test('an automatic WinGet submission that fails to plan leaves an audit entry', 
 		defaultBranch: repository.defaultBranch,
 		sha: world.github.head(repository),
 		configuration: decodeSync(configurationSchema, {
-			streams: { main: { promote: { workflow: { file: 'publish.yml' } } } },
+			streams: { main: { release: { workflow: { file: 'publish.yml' } } } },
 			winget: { config: 'winget.json', automatic: true },
 		}),
 		presetShas: {},
@@ -305,7 +375,7 @@ test('an automatic WinGet submission that fails to plan leaves an audit entry', 
 });
 
 for (const when of ['before update', 'during update'] as const) {
-	test(`a preparation PR retargeted ${when} is rejected without metadata updates`, async () => {
+	test(`a version PR retargeted ${when} is rejected without metadata updates`, async () => {
 		const repository = widget(world.github);
 		const gateway = new RepositoryGateway(world.env, Number(world.env.OWNER_ID));
 		const snapshot = await Effect.runPromise(repositorySnapshot(gateway, repository.name, repository.id));
@@ -336,7 +406,7 @@ for (const when of ['before update', 'during update'] as const) {
 			Effect.result(refreshPullRequest(gateway, snapshot, 'release/base', 'Updated', '', created.head)),
 		);
 		expect(result._tag === 'Failure' && result.failure.message).toBe(
-			`The preparation PR #${stored.number} targets maintenance; retarget it to ${repository.defaultBranch} to continue this release.`,
+			`The version PR #${stored.number} targets maintenance; retarget it to ${repository.defaultBranch} to continue this release.`,
 		);
 		expect(world.network.since(mark).filter(call => /\/labels|\/assignees|\/requested_reviewers/.test(call.url)))
 			.toEqual([]);

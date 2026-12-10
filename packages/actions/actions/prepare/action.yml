@@ -8,8 +8,7 @@ inputs:
     description: apply before generators, submit after generators and checks
     required: true
   service:
-    description: Release automation service origin
-    default: https://beepboop.kjanat.dev
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
 outputs:
   result:
     description: Prepared pull request result
@@ -18,11 +17,11 @@ runs:
   using: composite
   steps:
     - name: Setup Bun
-      id: bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
       uses: $/packages/actions/actions/deps/bun
     - name: Prepare changes
       shell: bash
-      env: { RELEASE_CONTEXT: "${{ inputs.context }}", PREPARATION_MODE: "${{ inputs.mode }}" }
+      env: { EXECUTION_CONTEXT: "${{ inputs.context }}", PREPARATION_MODE: "${{ inputs.mode }}" }
       run: bun "${GITHUB_ACTION_PATH}/../runtime/prepare.ts"
     - name: Submit changes
       id: submit

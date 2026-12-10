@@ -1,14 +1,14 @@
-import { isDeepStrictEqual } from 'node:util';
 import { Effect, Result } from 'effect';
-import { applyVersionFiles } from '@/discovery/editing/version-files.ts';
+import { applyVersionFiles } from '@/discovery/domain/editing/version-files.ts';
 import { isLockfile } from '@/domain/catalog.ts';
 import type { Edit, Snapshot } from '@/domain/inventory.ts';
-import { semver } from '@/domain/semver.ts';
+import { record } from '@/domain/parsing/schema-result.ts';
+import { validYaml, yamlData } from '@/domain/parsing/yaml.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { parseSemVer } from '@/domain/version.ts';
 import type { VersionFile } from '@/domain/version-files.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import { validYaml, yamlData } from '@/kernel/parse/yaml.ts';
-import { record } from '@/kernel/schema/result.ts';
+import { structurallyEqual } from '@/kernel/collections/structural-equality.ts';
 import type { ReleasePlan } from '@/release/domain/execution/types.ts';
 
 export function fileEdits(
@@ -33,7 +33,7 @@ function changesOnlyPackageVersion({ before, after }: Edit): boolean {
 	});
 	return Result.isSuccess(manifests) && typeof manifests.success.before.version === 'string'
 		&& typeof manifests.success.after.version === 'string'
-		&& isDeepStrictEqual(manifests.success.before, {
+		&& structurallyEqual(manifests.success.before, {
 			...manifests.success.after,
 			version: manifests.success.before.version,
 		});
@@ -70,7 +70,7 @@ export const planVersionFiles = Effect.fn('planVersionFiles')(function*(
 	target: unknown,
 	rules: VersionFile[],
 ): Effect.fn.Return<ReleasePlan, DomainError> {
-	const version = (yield* Effect.fromResult(semver(target))).replace(/^v/, '');
+	const version = yield* Effect.fromResult(parseSemVer(target));
 	const files = { ...snapshot.files };
 	yield* applyVersionFiles(snapshot, files, rules, { release: version });
 	const edits = yield* fileEdits(snapshot.files, Object.entries(files));
@@ -86,13 +86,14 @@ function planned(
 	requiresPreparation: boolean,
 ): ReleasePlan {
 	return {
+		_tag: 'Release',
 		lockfiles: Object.keys(snapshot.files).filter(isLockfile),
 		version,
 		sourceSha: snapshot.sha,
 		packages: [],
 		requiresPreparation,
 		diagnostics: requiresPreparation
-			? ['Preparation workflow must regenerate lockfiles before promotion']
+			? ['Preparation workflow must regenerate lockfiles before the release']
 			: edits.length
 			? []
 			: [alreadyPrepared(version, snapshot.sha)],
@@ -102,5 +103,5 @@ function planned(
 export function alreadyPrepared(version: string, commit: string): string {
 	return `Commit ${
 		commit.slice(0, 12)
-	} already carries ${version}. Preparing creates its promotion without a pull request.`;
+	} already carries ${version}. Preparing creates its release without a pull request.`;
 }

@@ -1,13 +1,29 @@
 import { Effect } from 'effect';
 import type { Configuration } from '@/domain/configuration/schema.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
-import type { Diagnostic } from '@/kernel/errors/diagnostics.ts';
-import { blocking } from '@/kernel/errors/diagnostics.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { domainError, precondition } from '@/kernel/errors/domain-error.ts';
+import type { Diagnostic } from '@/domain/problems/diagnostics.ts';
+import { blocking } from '@/domain/problems/diagnostics.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { domainError, precondition } from '@/domain/problems/domain-error.ts';
 
 export type Access = { kind: 'active' } | { kind: 'suspended'; since: number };
+export type InstallationState = 'active' | 'suspended' | 'uninstalled';
 export type RepositoryDiscovery = Omit<RepositoryRecord, 'access'>;
+export interface Enrollment {
+	id: number;
+	name: string;
+	access: Access;
+}
+
+export function installationAccess(installation: InstallationState, now: number): Access {
+	switch (installation) {
+		case 'active':
+			return { kind: 'active' };
+		case 'suspended':
+		case 'uninstalled':
+			return { kind: 'suspended', since: now };
+	}
+}
 
 declare const ready: unique symbol;
 export type ReadyRepository = RepositoryRecord & {

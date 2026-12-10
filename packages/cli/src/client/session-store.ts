@@ -1,11 +1,14 @@
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CLIError } from '@kjanat/dreamcli';
-import { Effect } from 'effect';
-import { local } from '@/cli/client/errors';
-import { failure, signIn } from '@/cli/render/output';
-import { cliTokenPattern, sha256Hex } from '@/kernel/schema/ids.ts';
+import { Effect, Schema } from 'effect';
+import { cliTokenPattern } from '@/auth/session-secrets.ts';
+import { local } from '@/cli/client/errors.ts';
+import { failure, signIn } from '@/cli/render/output.ts';
+import { sha256Hex } from '@/kernel/crypto/sha256.ts';
+import { mutableStruct, safeDecode } from '@/kernel/schema/structs.ts';
 
+const sessionSchema = mutableStruct({ token: Schema.String.check(Schema.isPattern(cliTokenPattern)) });
 export interface Session {
 	token: string;
 }
@@ -16,10 +19,8 @@ export interface SessionStore {
 }
 
 export function parseSession(value: unknown): Session | undefined {
-	if (typeof value !== 'object' || value === null || !('token' in value)) return undefined;
-	const { token } = value;
-	if (typeof token !== 'string' || !cliTokenPattern.test(token)) return undefined;
-	return { token };
+	const parsed = safeDecode(sessionSchema, value);
+	return parsed.success ? { token: parsed.data.token } : undefined;
 }
 
 function sessionFile(store: SessionStore): Effect.Effect<string, CLIError> {

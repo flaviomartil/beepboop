@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import type { RunBinding, RunExpectation, RunIdentity } from '@/auth/actions-oidc.ts';
-import { WorkflowRunGuard } from '@/auth/actions-oidc.ts';
-import { decodeError } from '@/kernel/errors/decoding.ts';
+import type { RunExpectation, RunIdentity } from '@/auth/actions-oidc.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import type { RunBinding } from '@/release/services/coordinator/workflow-run-guard.ts';
+import { WorkflowRunGuard } from '@/release/services/coordinator/workflow-run-guard.ts';
 
 const identity: RunIdentity = {
 	repositoryId: 41,
@@ -10,12 +11,14 @@ const identity: RunIdentity = {
 	ownerId: 7,
 	actorId: 7,
 	runId: 900,
-	attempt: 2,
+	runAttempt: 2,
 	sha: 'a'.repeat(40),
 	workflowSha: 'b'.repeat(40),
 	workflowRef: 'octo/widget/.github/workflows/release.yml@refs/heads/main',
 	ref: 'refs/heads/main',
 	event: 'workflow_dispatch',
+	reusableWorkflowSha: null,
+	deploymentEnvironment: null,
 };
 const bound: RunBinding = {
 	state: 'running',
@@ -27,7 +30,7 @@ const bound: RunBinding = {
 };
 
 const changes: Record<string, Partial<RunBinding>> = {
-	state: { state: 'queued' },
+	state: { state: 'dispatching' },
 	repositoryId: { repositoryId: 42 },
 	runId: { runId: 901 },
 	unboundRun: { runId: undefined },

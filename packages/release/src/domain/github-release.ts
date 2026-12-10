@@ -1,5 +1,6 @@
 import { selectorKey } from '@/domain/package-identity.ts';
-import { aliasSeries, defaultTagPolicy, isPrerelease, semVer, tagFor } from '@/domain/version.ts';
+import { aliasSeries, isPrerelease } from '@/domain/semver.ts';
+import { defaultTagPolicy, semVer, tagFor } from '@/domain/version.ts';
 import { decodeSync, safeDecode } from '@/kernel/schema/structs.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 

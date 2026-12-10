@@ -34,7 +34,9 @@ test('Durable Object RPC preserves domain refusals and hides unexpected server f
 				error: 'The crate needs a license',
 				problem: {
 					code: 'precondition',
-					diagnostics: [{ code: 'legacy', severity: 'blocking', message: 'The crate needs a license' }],
+					diagnostics: [
+						{ code: 'unclassified-precondition', severity: 'blocking', message: 'The crate needs a license' },
+					],
 				},
 			},
 		},

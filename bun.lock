@@ -51,7 +51,7 @@
       "name": "@beepboopbot/actions",
       "version": "0.0.0",
       "dependencies": {
-        "@beepboopbot/discovery": "workspace:*",
+        "@beepboopbot/contract": "workspace:*",
         "@beepboopbot/domain": "workspace:*",
         "@beepboopbot/github": "workspace:*",
         "@beepboopbot/host": "workspace:*",
@@ -65,6 +65,7 @@
       "name": "@beepboopbot/auth",
       "version": "0.0.0",
       "dependencies": {
+        "@beepboopbot/domain": "workspace:*",
         "@beepboopbot/github": "workspace:*",
         "@beepboopbot/kernel": "workspace:*",
         "@beepboopbot/persistence": "workspace:*",
@@ -84,8 +85,11 @@
         "@kjanat/dreamcli": "^5.1.0",
       },
       "devDependencies": {
+        "@beepboopbot/auth": "workspace:*",
+        "@beepboopbot/contract": "workspace:*",
         "@beepboopbot/discovery": "workspace:*",
         "@beepboopbot/domain": "workspace:*",
+        "@beepboopbot/github": "workspace:*",
         "@beepboopbot/host": "workspace:*",
         "@beepboopbot/kernel": "workspace:*",
         "@beepboopbot/notifications": "workspace:*",
@@ -93,10 +97,20 @@
         "effect": "4.2.1",
       },
     },
+    "packages/contract": {
+      "name": "@beepboopbot/contract",
+      "version": "0.0.0",
+      "dependencies": {
+        "@beepboopbot/domain": "workspace:*",
+        "@beepboopbot/kernel": "workspace:*",
+        "effect": "^4.1.2",
+      },
+    },
     "packages/credentials": {
       "name": "@beepboopbot/credentials",
       "version": "0.0.0",
       "dependencies": {
+        "@beepboopbot/auth": "workspace:*",
         "@beepboopbot/domain": "workspace:*",
         "@beepboopbot/github": "workspace:*",
         "@beepboopbot/kernel": "workspace:*",
@@ -129,6 +143,7 @@
         "effect": "^4.1.2",
         "packageurl-js": "^2.0.1",
         "re2js": "2.10.0",
+        "yaml": "^2.9.1",
       },
     },
     "packages/github": {
@@ -146,6 +161,7 @@
       "name": "@beepboopbot/host",
       "version": "0.0.0",
       "dependencies": {
+        "@beepboopbot/domain": "workspace:*",
         "@beepboopbot/kernel": "workspace:*",
         "effect": "^4.1.2",
       },
@@ -155,7 +171,6 @@
       "version": "0.0.0",
       "dependencies": {
         "effect": "^4.1.2",
-        "yaml": "^2.9.1",
       },
     },
     "packages/notifications": {
@@ -173,6 +188,7 @@
     },
     "packages/persistence": {
       "name": "@beepboopbot/persistence",
+      "version": "0.0.0",
       "dependencies": {
         "@beepboopbot/domain": "workspace:*",
         "@beepboopbot/kernel": "workspace:*",
@@ -240,9 +256,7 @@
       "dependencies": {
         "@beepboopbot/discovery": "workspace:*",
         "@beepboopbot/domain": "workspace:*",
-        "@beepboopbot/github": "workspace:*",
         "@beepboopbot/kernel": "workspace:*",
-        "@beepboopbot/persistence": "workspace:*",
         "@beepboopbot/publication": "workspace:*",
         "effect": "^4.1.2",
         "yaml": "^2.9.1",
@@ -315,6 +329,8 @@
     "@beepboopbot/actions": ["@beepboopbot/actions@workspace:packages/actions"],
 
     "@beepboopbot/auth": ["@beepboopbot/auth@workspace:packages/auth"],
+
+    "@beepboopbot/contract": ["@beepboopbot/contract@workspace:packages/contract"],
 
     "@beepboopbot/credentials": ["@beepboopbot/credentials@workspace:packages/credentials"],
 

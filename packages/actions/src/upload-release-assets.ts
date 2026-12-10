@@ -5,33 +5,21 @@ import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Effect, Schema } from 'effect';
-import { parseAssetManifest } from '@/actions/asset-manifest.ts';
+import { assetManifestFormat, parseAssetManifest } from '@/actions/asset-manifest.ts';
 import type { Environment } from '@/actions/protocol.ts';
 import { ActionFailure, attemptAsync, fail, required } from '@/actions/protocol.ts';
 import { validRepository } from '@/domain/repository-name.ts';
-import { gitHubRequest, githubApiVersion } from '@/github/transport.ts';
+import { githubUploadsOrigin, githubUserAgent } from '@/github/origins.ts';
+import type { UploadedReleaseAsset } from '@/github/resources.ts';
+import { draftReleaseUploadSchema, uploadedReleaseAssetSchema } from '@/github/resources.ts';
+import { githubApiVersion, githubRequest } from '@/github/transport.ts';
 import { runMain } from '@/host/main.ts';
 import { responseJson, scopedResponse } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
 import { platformFetch } from '@/kernel/http/fetcher.ts';
 import { retryTransient } from '@/kernel/http/retry.ts';
 
-const releaseSchema = Schema.Struct({
-	id: Schema.Int,
-	draft: Schema.Boolean,
-	tag_name: Schema.String,
-	upload_url: Schema.String,
-});
-const assetSchema = Schema.Struct({
-	id: Schema.Int,
-	name: Schema.String,
-	label: Schema.NullOr(Schema.String),
-	digest: Schema.NullOr(Schema.String),
-	size: Schema.Int,
-	state: Schema.String,
-});
-
-function emptyStarter(asset: typeof assetSchema.Type) {
+function emptyStarter(asset: UploadedReleaseAsset) {
 	return asset.state === 'starter' && asset.size === 0 && asset.digest === null;
 }
 
@@ -51,7 +39,7 @@ async function stageAssets(env: Environment, workspace: string, directory: strin
 	const source = env.MANIFEST_FILE
 		? await readFile(await workspaceFile(root, env.MANIFEST_FILE), 'utf8')
 		: env.ASSETS ?? '';
-	const entries = parseAssetManifest(source, env.MANIFEST_FORMAT || undefined, env.MANIFEST_FILE);
+	const entries = parseAssetManifest(source, assetManifestFormat(env.MANIFEST_FORMAT), env.MANIFEST_FILE);
 	const files = [];
 	for (const [index, entry] of entries.entries()) {
 		const sourceFile = await workspaceFile(root, entry.asset);
@@ -64,14 +52,14 @@ async function stageAssets(env: Environment, workspace: string, directory: strin
 		const sha256 = hash.digest('hex');
 		if (entry.sha256 && sha256 !== entry.sha256) throw new Error(`SHA-256 mismatch for ${entry.asset}`);
 		const body = Bun.file(snapshot, { type: Bun.file(name).type || 'application/octet-stream' });
-		files.push({ name, body, label: entry.displayname, digest: `sha256:${sha256}` });
+		files.push({ name, body, label: entry.label, digest: `sha256:${sha256}` });
 	}
 	return files;
 }
 type FileAsset = Awaited<ReturnType<typeof stageAssets>>[number];
 
 const verifyReceipt = Effect.fnUntraced(function*(value: unknown, file: FileAsset, expectedId?: number) {
-	const receipt = yield* Schema.decodeUnknownEffect(assetSchema)(value);
+	const receipt = yield* Schema.decodeUnknownEffect(uploadedReleaseAssetSchema)(value);
 	if (expectedId !== undefined && receipt.id !== expectedId) return yield* fail('GitHub returned a different asset ID');
 	if (receipt.name !== file.name) {
 		return yield* fail(`GitHub renamed ${file.name} to ${receipt.name}; use that uploaded name in the manifest`);
@@ -105,7 +93,7 @@ const upload = Effect.fn('uploadDraftAsset')(function*(
 				'Content-Type': file.body.type,
 				'Content-Length': String(file.body.size),
 				'X-GitHub-Api-Version': githubApiVersion,
-				'User-Agent': 'beepboop',
+				'User-Agent': githubUserAgent,
 			},
 			body: file.body,
 		}),
@@ -131,13 +119,15 @@ export const uploadReleaseAssets = Effect.fn('uploadReleaseAssets')(
 		const workspace = yield* Effect.fromResult(required(env, 'GITHUB_WORKSPACE'));
 		const repository = yield* Effect.fromResult(required(env, 'GITHUB_REPOSITORY'));
 		const token = yield* Effect.fromResult(required(env, 'GH_TOKEN'));
-		const id = yield* Effect.fromResult(required(env, 'RELEASE_ID'));
+		const id = yield* Effect.fromResult(required(env, 'REQUESTED_RELEASE_ID'));
 		if (!validRepository(repository)) {
 			return yield* fail('Invalid GITHUB_REPOSITORY');
 		}
 		if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return yield* fail('Invalid release-id');
-		if (id !== env.DRAFT_ID) return yield* fail('release-id differs from the execution draft ID');
-		const tag = yield* Effect.fromResult(required(env, 'DRAFT_TAG'));
+		if (id !== env.DRAFT_RELEASE_ID) {
+			return yield* fail("release-id differs from the ID of this execution's draft release");
+		}
+		const tag = yield* Effect.fromResult(required(env, 'DRAFT_RELEASE_TAG'));
 		const directory = yield* Effect.acquireRelease(
 			attemptAsync(() => mkdtemp(join(tmpdir(), 'beepboop-assets-'))),
 			path => Effect.promise(() => rm(path, { recursive: true, force: true })),
@@ -146,20 +136,20 @@ export const uploadReleaseAssets = Effect.fn('uploadReleaseAssets')(
 		const releasePath = `/repos/${repository}/releases/${id}`;
 		const interrupted = new Set<string>();
 		const reconcile = Effect.gen(function*() {
-			const release = yield* Schema.decodeUnknownEffect(releaseSchema)(
-				yield* gitHubRequest(transport, releasePath, token),
+			const release = yield* Schema.decodeUnknownEffect(draftReleaseUploadSchema)(
+				yield* githubRequest(transport, releasePath, token),
 			);
 			if (!release.draft || release.id !== Number(id) || release.tag_name !== tag) {
 				return yield* fail(`Release ${id} is not the requested draft`);
 			}
 			const endpoint = release.upload_url.replace(/\{\?name,label\}$/, '');
-			if (endpoint.toLowerCase() !== `https://uploads.github.com${releasePath}/assets`.toLowerCase()) {
+			if (endpoint.toLowerCase() !== `${githubUploadsOrigin}${releasePath}/assets`.toLowerCase()) {
 				return yield* fail('Unexpected GitHub upload URL for this release');
 			}
-			const existing = new Map<string, typeof assetSchema.Type>();
+			const existing = new Map<string, UploadedReleaseAsset>();
 			for (let page = 1;; page++) {
-				const values = yield* Schema.decodeUnknownEffect(Schema.Array(assetSchema))(
-					yield* gitHubRequest(transport, `${releasePath}/assets?per_page=100&page=${page}`, token),
+				const values = yield* Schema.decodeUnknownEffect(Schema.Array(uploadedReleaseAssetSchema))(
+					yield* githubRequest(transport, `${releasePath}/assets?per_page=100&page=${page}`, token),
 				);
 				for (const asset of values) existing.set(asset.name, asset);
 				if (values.length < 100) break;
@@ -187,8 +177,8 @@ export const uploadReleaseAssets = Effect.fn('uploadReleaseAssets')(
 				if (!remote || remote.state === 'starter') {
 					if (remote) {
 						const path = `/repos/${repository}/releases/assets/${remote.id}`;
-						const current = yield* Schema.decodeUnknownEffect(Schema.NullOr(assetSchema))(
-							yield* gitHubRequest(transport, path, token),
+						const current = yield* Schema.decodeUnknownEffect(Schema.NullOr(uploadedReleaseAssetSchema))(
+							yield* githubRequest(transport, path, token),
 						);
 						if (!current || current.id !== remote.id || current.name !== file.name || !emptyStarter(current)) {
 							return yield* new ActionFailure({
@@ -196,12 +186,12 @@ export const uploadReleaseAssets = Effect.fn('uploadReleaseAssets')(
 								retryable: true,
 							});
 						}
-						yield* gitHubRequest(transport, path, token, 'DELETE');
+						yield* githubRequest(transport, path, token, 'DELETE');
 					}
 					interrupted.delete(file.name);
 					yield* upload(transport, endpoint, token, file, interrupted);
 				} else if (file.label !== undefined && remote.label !== file.label) {
-					const receipt = yield* gitHubRequest(
+					const receipt = yield* githubRequest(
 						transport,
 						`/repos/${repository}/releases/assets/${remote.id}`,
 						token,

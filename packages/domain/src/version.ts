@@ -1,9 +1,10 @@
-import { Schema } from 'effect';
-import { bareSemverPattern } from '@/domain/semver.ts';
+import { Result, Schema } from 'effect';
+import type { Parsed } from '@/domain/parsing/schema-result.ts';
+import { decode, matches } from '@/domain/parsing/schema-result.ts';
+import type { RefPolicy } from '@/domain/refs.ts';
+import { bareSemverPattern, semverPattern } from '@/domain/semver.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
-import { mapped, matchesPattern, refined, safeDecode, strictStruct } from '@/kernel/schema/structs.ts';
-
-export { aliasSeries, compare, isPrerelease, semverPattern } from '@/domain/semver.ts';
+import { mapped, matchesPattern, safeDecode } from '@/kernel/schema/structs.ts';
 
 export const semVer = mapped(
 	Schema.String,
@@ -15,8 +16,11 @@ export const semVer = mapped(
 );
 export type SemVer = Decoded<typeof semVer>;
 
-export const tagPolicy = strictStruct({ prefix: refined(Schema.String, prefix => !prefix.includes('..')) });
-export type TagPolicy = Decoded<typeof tagPolicy>;
+export function parseSemVer(value: unknown): Parsed<SemVer> {
+	return matches(value, semverPattern).pipe(Result.flatMap(version => decode(semVer, version)));
+}
+
+export type TagPolicy = Pick<RefPolicy, 'prefix'>;
 export const defaultTagPolicy: TagPolicy = { prefix: 'v' };
 
 export function tagFor(policy: TagPolicy, version: SemVer): string {

@@ -1,15 +1,25 @@
 import { spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Data, Effect, Result } from 'effect';
-import { isJson } from '@/contract/http.ts';
+import { Data, Effect, Result, Schema } from 'effect';
+import type { AnyRoute } from '@/contract/routes.ts';
+import { routes } from '@/contract/routes.ts';
 import { validDistributionArtifact, validDistributionPath } from '@/domain/distribution-validation.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { gitFileModeOf } from '@/domain/git-file-modes.ts';
+import { array, decode, record, text } from '@/domain/parsing/schema-result.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { refStateSchema } from '@/domain/refs.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import type { TokenPurpose } from '@/domain/workflow-token-purposes.ts';
+import { tokenPurposes } from '@/domain/workflow-token-purposes.ts';
+import { runWarning } from '@/host/workflow-commands.ts';
 import { attemptWith, awaitWith, errorMessage, failWith, rejectWith } from '@/kernel/errors/refusal.ts';
 import { responseJson } from '@/kernel/http/body.ts';
 import { parseRetryAfter } from '@/kernel/http/http-date.ts';
+import { isJson } from '@/kernel/http/json-requests.ts';
 import { retryTransient } from '@/kernel/http/retry.ts';
-import { array, record, text } from '@/kernel/schema/result.ts';
+import type { Decoded } from '@/kernel/schema/structs.ts';
+import { looseStruct, safeDecode } from '@/kernel/schema/structs.ts';
 
 export const modes = [
 	'start',
@@ -20,23 +30,23 @@ export const modes = [
 	'triage',
 	'refs-plan',
 	'refs-complete',
-	'release',
+	'publish-release',
 	'token',
 ] as const;
 export type Mode = (typeof modes)[number];
 
-export const endpoints = {
-	start: { path: '/api/workflow/start', idempotent: true },
-	begin: { path: '/api/workflow/begin', idempotent: true },
-	prepared: { path: '/api/workflow/prepared', idempotent: true },
-	report: { path: '/api/workflow/report', idempotent: true },
-	credentials: { path: '/api/workflow/credentials', idempotent: true },
-	triage: { path: '/api/workflow/triage', idempotent: true },
-	'refs-plan': { path: '/api/workflow/refs-plan', idempotent: true },
-	'refs-complete': { path: '/api/workflow/refs-complete', idempotent: true },
-	release: { path: '/api/workflow/release', idempotent: true },
-	token: { path: '/api/workflow/token', idempotent: false },
-} as const satisfies Record<Mode, { path: `/api/workflow/${string}`; idempotent: boolean }>;
+export const modeRoutes = {
+	start: routes.workflowStart,
+	begin: routes.workflowBegin,
+	prepared: routes.workflowPrepared,
+	report: routes.workflowReport,
+	credentials: routes.workflowCredentials,
+	triage: routes.workflowTriage,
+	'refs-plan': routes.workflowRefsPlan,
+	'refs-complete': routes.workflowRefsComplete,
+	'publish-release': routes.workflowPublishRelease,
+	token: routes.workflowToken,
+} as const satisfies Record<Mode, AnyRoute>;
 
 export class ActionFailure extends Data.TaggedError('ActionFailure')<{
 	readonly message: string;
@@ -55,10 +65,14 @@ export const attemptAsync = awaitWith(actionFailure);
 
 export function parseMode(value: string | undefined): Result.Result<Mode, ActionFailure> {
 	const mode = modes.find(candidate => candidate === value);
-	return mode ? Result.succeed(mode) : refuse('Unknown integration action');
+	return mode ? Result.succeed(mode) : refuse('Unknown Beepboop action mode');
 }
 
 export type Environment = Readonly<Record<string, string | undefined>>;
+
+export function executionIdFrom(environment: Environment): string | undefined {
+	return environment.EXECUTION_ID || environment.BEEPBOOP_EXECUTION_ID || undefined;
+}
 
 export function required(environment: Environment, name: string): Result.Result<string, ActionFailure> {
 	const value = environment[name];
@@ -70,8 +84,17 @@ function json(source: string): Result.Result<unknown, ActionFailure> {
 }
 
 const permissionInput = /^permission-([a-z]+(?:-[a-z]+)*)$/;
+export const defaultTokenPermissions: Readonly<Record<string, 'read' | 'write'>> = {
+	contents: 'write',
+	pull_requests: 'write',
+};
 
-function tokenPermissions(environment: Environment): Result.Result<Record<string, unknown>, Invalid> {
+function tokenPurpose(value: string): Result.Result<TokenPurpose, ActionFailure> {
+	const purpose = tokenPurposes.find(candidate => candidate === value);
+	return purpose ? Result.succeed(purpose) : refuse(`Unknown token purpose ${value}`);
+}
+
+function permissionInputs(environment: Environment): Result.Result<Record<string, unknown>, Invalid> {
 	return Result.gen(function*() {
 		const inputs = yield* record(yield* json(environment.INPUTS || '{}'));
 		const separate = Object.entries(inputs).flatMap(([input, level]) => {
@@ -82,7 +105,11 @@ function tokenPermissions(environment: Environment): Result.Result<Record<string
 			return yield* refuse('Set either permissions or the permission-* inputs');
 		}
 		if (separate.length) return Object.fromEntries(separate);
-		return yield* record(yield* json(environment.PERMISSIONS || '{"contents":"write","pull_requests":"write"}'));
+		if (environment.PERMISSIONS) return yield* record(yield* json(environment.PERMISSIONS));
+		const { TOKEN_REPOSITORY, GITHUB_REPOSITORY } = environment;
+		return TOKEN_REPOSITORY && TOKEN_REPOSITORY.toLowerCase() !== GITHUB_REPOSITORY?.toLowerCase()
+			? { contents: 'read' }
+			: defaultTokenPermissions;
 	});
 }
 
@@ -97,22 +124,33 @@ function publication(value: unknown, now: number): Result.Result<unknown, Invali
 	});
 }
 
+export const deprecatedBeginOperation = 'publish';
+
+function beginOperation(environment: Environment): string {
+	if (environment.OPERATION) return environment.OPERATION;
+	Effect.runSync(runWarning(
+		`Set the operation input of actions/begin; it falls back to ${deprecatedBeginOperation}, a default that a later version drops. The ${releaseOperation} operation runs the release stage.`,
+	));
+	return deprecatedBeginOperation;
+}
+
 export function requestBody(mode: Mode, environment: Environment, now: number): Result.Result<unknown, Invalid> {
-	const executionId = environment.EXECUTION_ID || environment.BEEPBOOP_EXECUTION_ID;
+	const executionId = executionIdFrom(environment);
 	return Result.gen(function*() {
 		switch (mode) {
 			case 'start':
 				return {
 					stream: yield* required(environment, 'STREAM'),
-					version: yield* required(environment, 'RELEASE_VERSION'),
+					version: yield* required(environment, 'VERSION'),
 				};
 			case 'begin':
-				return {
-					executionId,
-					stream: environment.STREAM,
-					operation: environment.OPERATION,
-					version: environment.RELEASE_VERSION || undefined,
-				};
+				return executionId
+					? { executionId }
+					: {
+						stream: environment.STREAM,
+						operation: beginOperation(environment),
+						...(environment.VERSION ? { version: environment.VERSION } : {}),
+					};
 			case 'prepared': {
 				const path = yield* required(environment, 'PREPARED_FILE');
 				return yield* json(yield* attempt(() => readFileSync(path, 'utf8')));
@@ -126,7 +164,10 @@ export function requestBody(mode: Mode, environment: Environment, now: number): 
 				};
 			}
 			case 'credentials':
-				return { executionId, aliases: yield* array(yield* json(environment.ALIASES || '[]')) };
+				return {
+					executionId,
+					aliases: yield* Result.all((yield* array(yield* json(environment.ALIASES || '[]'))).map(text)),
+				};
 			case 'triage':
 				return {};
 			case 'refs-plan': {
@@ -165,7 +206,7 @@ export function requestBody(mode: Mode, environment: Environment, now: number): 
 						path,
 						before,
 						encoding: 'base64',
-						mode: status.mode & 0o111 ? '100755' : '100644',
+						mode: gitFileModeOf(status.mode),
 						after: yield* attempt(() => readFileSync(join(root, path)).toString('base64')),
 					};
 				})));
@@ -174,15 +215,18 @@ export function requestBody(mode: Mode, environment: Environment, now: number): 
 			case 'refs-complete':
 				return {
 					executionId,
-					...(environment.VERSION_TAG ? { versionTag: yield* json(environment.VERSION_TAG) } : {}),
+					...(environment.VERSION_TAG
+						? { versionTag: yield* decode(refStateSchema, yield* json(environment.VERSION_TAG)) }
+						: {}),
 				};
-			case 'release':
+			case 'publish-release':
 				return { executionId };
 			case 'token':
 				return {
-					permissions: yield* tokenPermissions(environment),
-					...(environment.TOKEN_PURPOSE ? { purpose: environment.TOKEN_PURPOSE } : {}),
-					...(environment.TOKEN_IDENTITY === 'true' ? { identity: true } : {}),
+					permissions: yield* permissionInputs(environment),
+					...(environment.TOKEN_REPOSITORY ? { repository: environment.TOKEN_REPOSITORY } : {}),
+					...(environment.TOKEN_PURPOSE ? { purpose: yield* tokenPurpose(environment.TOKEN_PURPOSE) } : {}),
+					includeBotIdentity: true,
 					...(executionId ? { executionId } : {}),
 				};
 		}
@@ -194,18 +238,21 @@ export interface Failure {
 	retryable: boolean;
 }
 
+const failureEnvelope = looseStruct({
+	error: Schema.optional(Schema.String),
+	problem: Schema.optional(looseStruct({ code: Schema.optional(Schema.String) })),
+});
+
 export function failureOf(response: Response): Effect.Effect<Failure> {
 	const prefix = `Beepboop request failed: HTTP ${response.status}`;
 	if (!isJson(response)) return Effect.succeed({ message: prefix, retryable: false });
 	return responseJson(response).pipe(
 		Effect.orElseSucceed(() => undefined),
 		Effect.map((body): Failure => {
-			if (typeof body !== 'object' || body === null) return { message: prefix, retryable: false };
-			const error = 'error' in body && typeof body.error === 'string' ? body.error : undefined;
-			const problem = 'problem' in body && typeof body.problem === 'object' && body.problem !== null
-				? body.problem
-				: undefined;
-			const code = problem && 'code' in problem && typeof problem.code === 'string' ? problem.code : undefined;
+			const envelope = safeDecode(failureEnvelope, body);
+			if (!envelope.success) return { message: prefix, retryable: false };
+			const { error } = envelope.data;
+			const code = envelope.data.problem?.code;
 			return {
 				message: `${prefix}${code ? ` ${code}` : ''}${error ? `: ${error}` : ''}`,
 				retryable: code === 'upstream',
@@ -241,12 +288,19 @@ export function retried<E>(
 	);
 }
 
-export function exchange<E>(
-	mode: Mode,
+export interface Exchanged<R extends AnyRoute> {
+	readonly response: Decoded<R['response']>;
+	readonly body: unknown;
+}
+
+export function exchange<R extends AnyRoute, E>(
+	route: R,
 	send: Effect.Effect<Response, E>,
 	attempts = 3,
-): Effect.Effect<Record<string, unknown>, E | Invalid> {
-	return retried(send, endpoints[mode].idempotent, attempts).pipe(
-		Effect.flatMap(body => Effect.fromResult(record(body))),
+): Effect.Effect<Exchanged<R>, E | Invalid> {
+	return retried(send, route.idempotent, attempts).pipe(
+		Effect.flatMap(body =>
+			Effect.fromResult(decode(route.response, body)).pipe(Effect.map(response => ({ response, body })))
+		),
 	);
 }

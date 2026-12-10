@@ -1,20 +1,20 @@
 import { Effect } from 'effect';
 import { seal } from 'tweetnacl-sealedbox-js';
+import { textSchema } from '@/domain/parsing/schema-result.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import type { GitHubRequests } from '@/github/transport.ts';
 import { base64, bytes } from '@/kernel/crypto/base64.ts';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { textSchema } from '@/kernel/schema/result.ts';
 import { mutableStruct } from '@/kernel/schema/structs.ts';
 
 const secretPublicKey = mutableStruct({ key: textSchema, key_id: textSchema });
 
 export type SecretTarget =
-	| { readonly delivery: 'environment'; readonly repositoryId: number; readonly environment: string }
-	| { readonly delivery: 'repository'; readonly repository: string };
+	| { readonly scope: 'environment'; readonly repositoryId: number; readonly environment: string }
+	| { readonly scope: 'repository'; readonly repository: string };
 
 function secretsPath(target: SecretTarget): string {
-	return target.delivery === 'environment'
+	return target.scope === 'environment'
 		? `/repositories/${target.repositoryId}/environments/${encodeURIComponent(target.environment)}/secrets`
 		: `/repos/${target.repository}/actions/secrets`;
 }

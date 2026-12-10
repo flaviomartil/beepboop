@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Effect } from 'effect';
-import { attempt, main, refuse } from '@/tooling/runtime';
+import { attempt, main, refuse } from '@/tooling/runtime.ts';
 
 const random = new RegExp(
 	[

@@ -1,12 +1,16 @@
 import { expect, spyOn, test } from 'bun:test';
+import { defined } from '@root/test/support/defined.ts';
 import type { Repository } from '@root/test/support/github.ts';
 import { editableConfiguration, publishWorkflow } from '@root/test/support/repositories.ts';
+import { streamName } from '@root/test/support/streams.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
-import { Automation } from '@/automation/service';
-import { requireReady } from '@/domain/repository';
-import { decodeExecutionV1 } from '@/release/domain/execution/codec-v1.ts';
+import { Automation } from '@/automation/service.ts';
+import { requireReady } from '@/domain/repository.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { decodeExecutionV1 } from '@/release/adapters/codecs/execution-v1.ts';
 import { createExecution } from '@/release/domain/execution/execution.ts';
+import { executionTriggerKey, parseExecutionTrigger } from '@/release/domain/execution/trigger.ts';
 import { ReleaseHistory } from '@/release/domain/history.ts';
 
 let world: World;
@@ -36,9 +40,9 @@ async function observed(count = 1) {
 	const ready = await world.run(requireReady(stored));
 	const execution = await world.run(
 		createExecution(ready, {
-			stream: 'main',
+			stream: defaultStreamName,
 			operation: 'check',
-			eventId: 'observed:9001',
+			trigger: parseExecutionTrigger('observed:9001'),
 			sourceSha: stored.sha,
 			observed: true,
 		}),
@@ -105,7 +109,7 @@ for (const children of [1, 70]) {
 		const recovered = await executions(repository);
 		expect(recovered.find(item => item.id === execution.id)?.state).toBe('succeeded');
 		expect(recovered.filter(item => item.operation.startsWith('follow'))).toHaveLength(children);
-		await coordinator.recover(execution.id, 'reconcile', 'admin');
+		await coordinator.recover(execution.id, 'reconcile', { kind: 'admin', subject: 'admin' });
 		await world.wait(2_000);
 		expect(await executions(repository)).toHaveLength(children + 1);
 	});
@@ -114,10 +118,10 @@ for (const children of [1, 70]) {
 test('reconciliation repairs a legacy success with missing continuations', async () => {
 	const { repository, execution, coordinator, storage } = await observed();
 	await storage.put(`execution:${execution.id}`, { ...execution, state: 'succeeded' });
-	await coordinator.recover(execution.id, 'reconcile', 'admin');
+	await coordinator.recover(execution.id, 'reconcile', { kind: 'admin', subject: 'admin' });
 	await world.wait(2_000);
 	expect((await executions(repository)).filter(item => item.operation === 'follow0')).toHaveLength(1);
-	await coordinator.recover(execution.id, 'reconcile', 'admin');
+	await coordinator.recover(execution.id, 'reconcile', { kind: 'admin', subject: 'admin' });
 	await world.wait(2_000);
 	expect(await executions(repository)).toHaveLength(2);
 });
@@ -132,7 +136,7 @@ test('reconciliation restores a missing sibling while preserving a completed chi
 	const completed = { ...progressed, state: 'succeeded', runId: 9010, runAttempt: 3 };
 	await storage.put(`execution:${progressed.id}`, completed);
 	await storage.delete(`execution:${missing.id}`);
-	await coordinator.recover(execution.id, 'reconcile', 'admin');
+	await coordinator.recover(execution.id, 'reconcile', { kind: 'admin', subject: 'admin' });
 	await world.wait(2_000);
 	const recovered = await executions(repository);
 	expect(recovered.find(child => child.id === missing.id)).toMatchObject({ operation: 'follow1' });
@@ -182,10 +186,18 @@ test('suspension during reconciliation prevents subsequent executions from advan
 				...ready,
 				configuration: {
 					...ready.configuration,
-					streams: { ...ready.configuration.streams, second: ready.configuration.streams.main! },
+					streams: {
+						...ready.configuration.streams,
+						[streamName('second')]: defined(ready.configuration.streams[defaultStreamName]),
+					},
 				},
 			},
-			{ stream: 'second', operation: 'follow0', eventId: 'second', sourceSha: stored.sha },
+			{
+				stream: streamName('second'),
+				operation: 'follow0',
+				trigger: parseExecutionTrigger('second'),
+				sourceSha: stored.sha,
+			},
 		),
 	);
 	next.state = 'ready';
@@ -229,14 +241,14 @@ test('legacy continuation repair requires current inventory and can recover afte
 			},
 		}),
 	);
-	await coordinator.recover(execution.id, 'reconcile', 'admin');
+	await coordinator.recover(execution.id, 'reconcile', { kind: 'admin', subject: 'admin' });
 	await world.wait(2_000);
 	expect(await executions(repository)).toHaveLength(1);
 	expect(await storage.get(`quarantine:${execution.id}`)).toMatchObject({
 		error: expect.stringContaining('Workflow needs workflow_dispatch'),
 	});
 	await world.run(app.store.repositories.saveDiscovery(record));
-	await coordinator.recover(execution.id, 'reconcile', 'admin');
+	await coordinator.recover(execution.id, 'reconcile', { kind: 'admin', subject: 'admin' });
 	await world.wait(2_000);
 	expect((await executions(repository)).find(item => item.operation === 'follow0')).toMatchObject({
 		sourceSha: execution.sourceSha,
@@ -252,7 +264,7 @@ test('settled history uses no per-execution D1 access budget before newer active
 		await storage.put(`execution:history-${i}`, {
 			...unstarted,
 			id: `history-${i}`,
-			eventId: `history-${i}`,
+			trigger: parseExecutionTrigger(`history-${i}`),
 			state: i % 3 === 0 ? 'cancelled' : i % 3 === 1 ? 'failed' : 'succeeded',
 			version: '0.0.1',
 			publications: [],
@@ -270,7 +282,11 @@ test('settled history uses no per-execution D1 access budget before newer active
 	});
 	await world.wait(20_000);
 	expect((await executions(repository)).find(run => run.id === execution.id)?.state).toBe('succeeded');
-	expect((await executions(repository)).filter(run => run.eventId === execution.eventId && run.operation === 'follow0'))
+	expect(
+		(await executions(repository)).filter(run =>
+			executionTriggerKey(run.trigger) === executionTriggerKey(execution.trigger) && run.operation === 'follow0'
+		),
+	)
 		.toHaveLength(1);
 	expect(accessReads).toBeLessThan(20);
 	const before = accessReads;

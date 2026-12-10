@@ -1,30 +1,34 @@
 import { Effect, Result, Schema } from 'effect';
-import { discover } from '@/discovery/discover.ts';
+import { discover } from '@/discovery/domain/discover.ts';
+import type { ExecutionId } from '@/domain/execution-id.ts';
+import { executionIdentifier } from '@/domain/execution-id.ts';
 import type { Inventory, Snapshot } from '@/domain/inventory.ts';
 import { packageId, selectorKey, soleMatch } from '@/domain/package-identity.ts';
+import { invalid } from '@/domain/parsing/schema-result.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { prepareOperation, releaseOperation } from '@/domain/release-operation.ts';
 import { tagPrefix } from '@/domain/version-tags.ts';
 import { dependencyOrder } from '@/kernel/collections/dependency-order.ts';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import { invalid } from '@/kernel/schema/result.ts';
 import { mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
 import { deriveExecution } from '@/release/domain/execution/execution.ts';
+import type { ExecutionTrigger } from '@/release/domain/execution/trigger.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 import { executionId } from '@/release/domain/identity-keys.ts';
 
-export interface ReleaseOperation {
-	id: string;
+export interface ReleaseSetMember {
+	id: ExecutionId;
 	operation: string;
 	paced: boolean;
-	dependencies: string[];
+	dependencies: ExecutionId[];
 }
 
-export const releaseOperationsSchema: Schema.Codec<ReleaseOperation[], unknown> = mutableArray(mutableStruct({
-	id: Schema.String,
+export const releaseSetMembersSchema: Schema.Codec<ReleaseSetMember[], unknown> = mutableArray(mutableStruct({
+	id: executionIdentifier,
 	operation: Schema.String,
 	paced: Schema.Boolean,
-	dependencies: mutableArray(Schema.String),
+	dependencies: mutableArray(executionIdentifier),
 }));
 
 function expandPackages(
@@ -32,7 +36,7 @@ function expandPackages(
 	targets: string[],
 	inventory: Inventory,
 	repositoryId: number,
-	event: string,
+	trigger: ExecutionTrigger,
 ): Effect.Effect<Execution[], DomainError> {
 	return Effect.gen(function*() {
 		const workflow = member.workflow;
@@ -57,7 +61,7 @@ function expandPackages(
 		const identified = yield* Effect.forEach(
 			selected,
 			target =>
-				executionId(repositoryId, member.stream, `${member.operation}#${target.id}`, event).pipe(
+				executionId(repositoryId, member.stream, `${member.operation}#${target.id}`, trigger).pipe(
 					Effect.map(id => ({ ...target, executionId: id })),
 				),
 			{ concurrency: 'unbounded' },
@@ -77,14 +81,15 @@ function expandPackages(
 	});
 }
 
+export function releaseSetWorkflowId(preparationId: string): string {
+	return `release-${preparationId}`;
+}
+
 /** Compile a frozen preparation into operations for its verified merged revision. */
 export function compileReleaseSet(preparation: Execution, snapshot: Snapshot): Effect.Effect<Execution[], DomainError> {
 	return Effect.gen(function*() {
-		const plan = preparation.managed?.plan ?? preparation.plan;
-		if (
-			preparation.state !== 'succeeded' || !(preparation.managed?.result ?? preparation.prepared?.result) || !plan
-			|| !('groups' in plan)
-		) {
+		const plan = preparation.preparation?.plan;
+		if (preparation.state !== 'succeeded' || !preparation.preparation?.result || !plan || plan._tag !== 'ReleaseSet') {
 			return yield* precondition('Completed release-set preparation required');
 		}
 		if (snapshot.repository.id !== preparation.repositoryId || snapshot.repository.name !== preparation.repository) {
@@ -110,15 +115,15 @@ export function compileReleaseSet(preparation: Execution, snapshot: Snapshot): E
 			}
 		}
 		const revision = { defaultBranch: snapshot.repository.defaultBranch, inventory };
-		const event = `release-set:${preparation.id}:${snapshot.sha}`;
+		const trigger: ExecutionTrigger = { kind: 'release-set', preparationId: preparation.id, sourceSha: snapshot.sha };
 		const operations: Execution[] = [];
 		const names = new Set(plan.operations.map(op => op.id));
 		for (const operation of plan.operations) {
-			if (operation.id === 'prepare') return yield* precondition('Release set cannot repeat preparation');
+			if (operation.id === prepareOperation) return yield* precondition('Release set cannot repeat preparation');
 			const execution = yield* deriveExecution(preparation, revision, {
 				stream: preparation.stream,
 				operation: operation.id,
-				eventId: event,
+				trigger,
 				sourceSha: snapshot.sha,
 				version: operation.version,
 				perPackage: true,
@@ -163,13 +168,13 @@ export function compileReleaseSet(preparation: Execution, snapshot: Snapshot): E
 			};
 			execution.dependencies = yield* Effect.forEach(
 				needs,
-				name => executionId(preparation.repositoryId, preparation.stream, name, event),
+				name => executionId(preparation.repositoryId, preparation.stream, name, trigger),
 				{ concurrency: 'unbounded' },
 			);
-			execution.releaseSet = { preparationId: preparation.id, group: operation.group, required: [] };
+			execution.releaseSet = { preparationId: preparation.id, group: operation.group, mustPublish: [] };
 			operations.push(execution);
 		}
-		const bindings = new Map(operations.map(op => [op.operation, op.workflow]));
+		const bindings = new Map<string, Execution['workflow']>(operations.map(op => [op.operation, op.workflow]));
 		yield* Effect.fromResult(dependencyOrder(
 			names,
 			name => {
@@ -186,19 +191,19 @@ export function compileReleaseSet(preparation: Execution, snapshot: Snapshot): E
 		const assigned = new Set<string>();
 		for (const group of plan.groups) {
 			const members = operations.filter(op => op.releaseSet?.group === group.id);
-			if (!members.length) return yield* precondition(`Release group has no operations: ${group.id}`);
+			if (!members.length) return yield* precondition(`Planned group has no operations: ${group.id}`);
 			const publications = new Set(
 				[...group.packages, ...members.flatMap(op => op.workflow?.publications ?? [])].map(reference =>
 					selectorKey(reference, inventory.packages)
 				),
 			);
-			const required = stream.required.filter(id => publications.has(selectorKey(id, inventory.packages)));
+			const required = stream.mustPublish.filter(id => publications.has(selectorKey(id, inventory.packages)));
 			for (const id of required) {
 				if (assigned.has(id)) return yield* precondition(`Publication assigned to multiple groups: ${id}`);
 				assigned.add(id);
 			}
 			for (const member of members) {
-				if (member.releaseSet) member.releaseSet.required = required;
+				if (member.releaseSet) member.releaseSet.mustPublish = required;
 				if (member.workflow?.each === 'package') {
 					const selected = member.workflow.publications;
 					const targets = selected
@@ -208,7 +213,7 @@ export function compileReleaseSet(preparation: Execution, snapshot: Snapshot): E
 							)
 						)
 						: required;
-					const expanded = yield* expandPackages(member, targets, inventory, preparation.repositoryId, event);
+					const expanded = yield* expandPackages(member, targets, inventory, preparation.repositoryId, trigger);
 					operations.splice(operations.indexOf(member), 1, ...expanded);
 					const ids = expanded.map(execution => execution.id);
 					for (const other of operations) {
@@ -218,13 +223,13 @@ export function compileReleaseSet(preparation: Execution, snapshot: Snapshot): E
 					}
 					continue;
 				}
-				if (member.operation === 'publish' && member.workflow && !member.workflow.publications) {
+				if (member.operation === releaseOperation && member.workflow && !member.workflow.publications) {
 					member.workflow.publications = required;
 				}
 			}
 		}
-		if (stream.required.some(id => !assigned.has(id))) {
-			return yield* precondition('Required publication is not assigned to a release group');
+		if (stream.mustPublish.some(id => !assigned.has(id))) {
+			return yield* precondition('Required publication is not assigned to a planned group');
 		}
 		return operations;
 	});

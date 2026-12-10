@@ -2,14 +2,15 @@ import { expect, test } from 'bun:test';
 import { call, cliTransport, discoveredWidget } from '@root/test/support/client.ts';
 import { env as runtimeEnv } from '@root/test/support/cloudflare-workers.ts';
 import { bearer, bearerRequest, reply } from '@root/test/support/http.ts';
+import { loggedErrors } from '@root/test/support/process.ts';
 import { widget } from '@root/test/support/repositories.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld, origin } from '@root/test/support/world.ts';
 import { Effect, Fiber, Result, Schema, Struct } from 'effect';
 import { TestClock } from 'effect/testing';
-import { ApiFailure } from '@/contract/client';
-import { routeIds, routes } from '@/contract/routes';
-import { errorEnvelope } from '@/kernel/errors/domain-error.ts';
+import { ApiFailure, InvalidRequest, outgoing } from '@/contract/client.ts';
+import { routeIds, routes } from '@/contract/routes.ts';
+import { errorEnvelope } from '@/domain/problems/domain-error.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,
@@ -23,8 +24,8 @@ import {
 	strictStruct,
 	withValidation,
 } from '@/kernel/schema/structs.ts';
-import { serve } from '@/server/endpoint';
-import { rawRoutes, resolve } from '@/server/router';
+import { serve } from '@/server/endpoint.ts';
+import { rawRoutes, resolve } from '@/server/router.ts';
 
 const legacy = [
 	'GET /health',
@@ -50,25 +51,19 @@ const legacy = [
 	'POST /api/releases/plan',
 	'POST /api/releases/prepare',
 	'POST /api/executions/binaries',
-	'POST /api/executions/approval',
 	'POST /api/cli-sessions/revoke',
 	'POST /api/cli-sessions/revoke-all',
 	'POST /api/executions/cancel',
-	'POST /api/executions/approve',
+	'POST /api/executions/publish',
 	'POST /api/executions/recover',
 	'POST /api/authenticators/options',
 	'POST /api/authenticators/verify',
 	'POST /api/authenticators/remove',
-	'POST /api/packages/add',
-	'POST /api/packages/remove',
-	'POST /api/packages/subscription',
 	'POST /api/notifications/save',
 	'POST /api/notifications/remove',
 	'POST /api/credentials/replace',
 	'POST /api/credentials/reveal',
-	'POST /api/credentials/sync',
 	'POST /api/credentials/grant',
-	'POST /api/credentials/revoke',
 	'POST /api/workflow/token',
 	'POST /api/workflow/start',
 	'POST /api/workflow/begin',
@@ -78,6 +73,7 @@ const legacy = [
 	'POST /api/workflow/triage',
 	'POST /api/workflow/refs-plan',
 	'POST /api/workflow/refs-complete',
+	'POST /api/workflow/publish-release',
 	'POST /api/workflow/release',
 ] as const;
 
@@ -98,16 +94,27 @@ async function refused(work: Promise<unknown>): Promise<ApiFailure> {
 
 test('the route table answers every path the old router answered, and nothing else', async () => {
 	const served = new Set([
-		...routeIds.map(id => `${routes[id].method} ${routes[id].path}`),
+		...routeIds.flatMap(id => {
+			const { method, path, deprecatedPath } = routes[id];
+			return [path, ...deprecatedPath ? [deprecatedPath] : []].map(served => `${method} ${served}`);
+		}),
 		...[...rawRoutes].flatMap(([path, raw]) => raw.methods.map(method => `${method} ${path}`)),
 	]);
 	expect([...served].filter(entry => !legacy.some(old => old === entry))).toEqual([
 		'POST /api/repositories/resolve',
 		'POST /api/repositories/gates',
 		'POST /api/repositories/gates/skip',
+		'POST /api/repositories/gates/restore',
+		'POST /api/hooks/update',
 		'POST /api/executions/get',
+		'POST /api/executions/approval-readiness',
 		'POST /api/executions/backfill',
 		'POST /api/executions/checks',
+		'POST /api/watched-packages/add',
+		'POST /api/watched-packages/remove',
+		'POST /api/notifications/subscription',
+		'POST /api/credentials/deliver-secrets',
+		'POST /api/grants/revoke',
 		'GET /api/v1/changes',
 		'POST /api/v1/admin/reindex',
 		'POST /api/workflow/publish/next',
@@ -140,6 +147,58 @@ test('the route table answers every path the old router answered, and nothing el
 	expect(anonymous.status).toBe(401);
 	expect(decodeSync(errorEnvelope, anonymous.body).problem).toEqual({ code: 'unauthenticated' });
 	expect(world.network.unrouted).toEqual([]);
+});
+
+test('the old hook update path answers like the new one and warns that it is deprecated', async () => {
+	const token = await world.cliSession();
+	const repository = await discoveredWidget(world, token);
+	const body = JSON.stringify({ repositoryId: repository.id, releaseEventId: 'missing' });
+	const post = (path: string) =>
+		world.handle(
+			new Request(`${origin}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body }),
+		);
+	const logs = loggedErrors();
+	const [current, old] = [await post(routes.hooksUpdate.path), await post('/api/releases/update-references')];
+	expect([old.status, await old.json()]).toEqual([current.status, await current.json()]);
+	expect(logs.events()).toContainEqual(
+		expect.objectContaining({
+			event: 'route.deprecated',
+			path: '/api/releases/update-references',
+			replacement: '/api/hooks/update',
+		}),
+	);
+});
+
+test('every deprecated path logs route.deprecated with its replacement', async () => {
+	const token = await world.cliSession();
+	const deprecated = routeIds.flatMap(id => {
+		const { method, path, deprecatedPath } = routes[id];
+		return deprecatedPath ? [{ method, path: deprecatedPath, replacement: path }] : [];
+	});
+	expect(deprecated.map(entry => entry.path)).toEqual(['/api/releases/update-references', '/api/workflow/release']);
+	for (const { method, path, replacement } of deprecated) {
+		const logs = loggedErrors();
+		const response = await world.handle(
+			new Request(`${origin}${path}`, {
+				method,
+				headers: { Authorization: `Bearer ${token}` },
+				body: method === 'GET' ? null : '{}',
+			}),
+		);
+		expect({ path, events: logs.events() }).toEqual({
+			path,
+			events: expect.arrayContaining([expect.objectContaining({ event: 'route.deprecated', path, replacement })]),
+		});
+		expect({ path, status: response.status }).not.toEqual({ path, status: 404 });
+	}
+});
+
+test('a recover request names the recovery', async () => {
+	const api = bearer(world, await world.cliSession());
+	const missing = await api('/api/executions/recover', { id: 'abcdef012345', recovery: 'retry' });
+	expect([missing.status, decodeSync(errorEnvelope, missing.body).problem?.code]).toEqual([404, 'not-found']);
+	const unnamed = await api('/api/executions/recover', { id: 'abcdef012345', action: 'retry' });
+	expect([unnamed.status, decodeSync(errorEnvelope, unnamed.body).problem?.code]).toEqual([400, 'invalid']);
 });
 
 test('contract calls round-trip through the server for a discovered repository', async () => {
@@ -178,10 +237,10 @@ test('contract calls round-trip through the server for a discovered repository',
 	expect([stale.status, stale.problem?.code]).toEqual([409, 'conflict']);
 	expect(stale.message).toBe('Release plan changed; preview it again');
 
-	const missing = await refused(call(routes.executionsApprove, { id: 'missing', sourceSha: plan.sourceSha }, send));
+	const missing = await refused(call(routes.executionsPublish, { id: 'missing', sourceSha: plan.sourceSha }, send));
 	expect([missing.status, missing.problem]).toEqual([404, { code: 'not-found', resource: 'execution', id: 'missing' }]);
 
-	const malformed = await refused(call(routes.executionsApprove, { id: prepared.id, sourceSha: 'abc' }, send));
+	const malformed = await refused(call(routes.executionsPublish, { id: prepared.id, sourceSha: 'abc' }, send));
 	expect(malformed.status).toBe(400);
 	expect(malformed.problem?.code === 'invalid' && malformed.problem.issues.map(issue => issue.path)).toEqual([[
 		'sourceSha',
@@ -192,13 +251,29 @@ test('contract calls round-trip through the server for a discovered repository',
 	expect(world.network.unrouted).toEqual([]);
 });
 
+test('a GET request encodes its query through the route request schema', async () => {
+	expect(await Effect.runPromise(outgoing(routes.executionsList, {}))).toEqual({
+		method: 'GET',
+		path: '/api/executions',
+		body: undefined,
+	});
+	expect(
+		await Effect.runPromise(outgoing(routes.executionsList, { stream: 'main', states: 'failed,running', limit: 3 })),
+	).toEqual({ method: 'GET', path: '/api/executions?stream=main&states=failed%2Crunning&limit=3', body: undefined });
+	const refused = await Effect.runPromise(Effect.flip(outgoing(routes.executionsList, { states: 'sideways' })));
+	expect(refused).toBeInstanceOf(InvalidRequest);
+	expect(refused.path).toBe('/api/executions');
+	const tooMany = await Effect.runPromise(Effect.flip(outgoing(routes.executionsList, { limit: 500 })));
+	expect(tooMany).toBeInstanceOf(InvalidRequest);
+});
+
 test('elevated routes check the request before they spend the security-key proof', async () => {
 	const token = await world.cliSession();
 	const repository = await discoveredWidget(world, token);
 	const send = cliTransport(world, token);
 
 	const legacyClient = await refused(call(routes.credentialsReplace, { alias: 'npm-token', value: 'secret' }, send));
-	expect([legacyClient.status, legacyClient.problem?.code]).toEqual([403, 'forbidden']);
+	expect([legacyClient.status, legacyClient.problem?.code]).toEqual([403, 'security-key-required']);
 	expect(legacyClient.message).toBe('This action needs a security-key touch; upgrade the beepboop CLI');
 
 	await world.elevate();
@@ -208,15 +283,17 @@ test('elevated routes check the request before they spend the security-key proof
 			alias: 'unlisted',
 			repositoryId: repository.id,
 			stream: 'main',
-			operation: 'promote',
+			operation: 'release',
 			delivery: 'runtime',
 		},
 	}, send));
 	expect([guidance.status, guidance.problem?.code]).toEqual([422, 'precondition']);
 	expect(guidance.message).toBe(
-		'Add this name to the selected stream’s credentials list in .github/beepboop.json first',
+		'Add this credential alias to the selected stream’s credentials list in .github/beepboop.json first',
 	);
-	expect(await world.db.prepare('SELECT id FROM sessions WHERE id=?').bind('proof').first()).toEqual({ id: 'proof' });
+	expect(await world.db.prepare('SELECT id FROM ephemeral_documents WHERE id=?').bind('proof').first()).toEqual({
+		id: 'proof',
+	});
 
 	const unnamed = await refused(call(routes.credentialsGrant, {
 		proof: 'proof',
@@ -224,7 +301,7 @@ test('elevated routes check the request before they spend the security-key proof
 			alias: 'npm-token',
 			repositoryId: repository.id,
 			stream: 'main',
-			operation: 'promote',
+			operation: 'release',
 			delivery: 'repository',
 		},
 	}, send));
@@ -233,7 +310,9 @@ test('elevated routes check the request before they spend the security-key proof
 		issues: [{ path: ['secretName'], message: 'Secret name required' }],
 	}]);
 	expect(unnamed.message).toBe('secretName: Secret name required');
-	expect(await world.db.prepare('SELECT id FROM sessions WHERE id=?').bind('proof').first()).toEqual({ id: 'proof' });
+	expect(await world.db.prepare('SELECT id FROM ephemeral_documents WHERE id=?').bind('proof').first()).toEqual({
+		id: 'proof',
+	});
 
 	const stale = await refused(call(
 		routes.credentialsReplace,
@@ -247,7 +326,7 @@ test('elevated routes check the request before they spend the security-key proof
 		send,
 	);
 	expect(stored.version).toBe(1);
-	expect(await world.db.prepare('SELECT id FROM sessions WHERE id=?').bind('proof').first()).toBeNull();
+	expect(await world.db.prepare('SELECT id FROM ephemeral_documents WHERE id=?').bind('proof').first()).toBeNull();
 	const audit = await world.db.prepare('SELECT actor, actor_json FROM audit WHERE action=?').bind('credential.replace')
 		.first();
 	expect(audit).toEqual({
@@ -419,8 +498,27 @@ test('a broken Worker configuration fails with a logged internal error', async (
 	expect(logged.some(line => line.includes('Worker configuration invalid: OWNER_ID'))).toBe(true);
 });
 
+test('an active vault key missing from the keyring fails the Worker configuration', async () => {
+	runtimeEnv.VAULT_ACTIVE_KEY = 'v9';
+	const logged: string[] = [];
+	const error = console.error;
+	console.error = (...values: unknown[]) => logged.push(values.map(String).join(' '));
+	try {
+		const response = await reply(
+			await serve(new Request(`${origin}/api/repositories`, { headers: { Authorization: 'Bearer x' } })),
+		);
+		expect(response.status).toBe(500);
+	} finally {
+		console.error = error;
+	}
+	expect(
+		logged.some(line => line.includes('Worker configuration invalid: VAULT_ACTIVE_KEY v9 is not a key in VAULT_KEYS')),
+	)
+		.toBe(true);
+});
+
 test('the Actions request builders produce bodies the server parses', async () => {
-	const { endpoints, modes, requestBody } = await import('@/actions/protocol.ts');
+	const { modeRoutes, modes, requestBody } = await import('@/actions/protocol.ts');
 	const ids = {
 		start: 'workflowStart',
 		begin: 'workflowBegin',
@@ -430,7 +528,7 @@ test('the Actions request builders produce bodies the server parses', async () =
 		triage: 'workflowTriage',
 		'refs-plan': 'workflowRefsPlan',
 		'refs-complete': 'workflowRefsComplete',
-		release: 'workflowRelease',
+		'publish-release': 'workflowPublishRelease',
 		token: 'workflowToken',
 	} as const satisfies Record<(typeof modes)[number], keyof typeof routes>;
 	const prepared = `${import.meta.dir}/prepared.json`;
@@ -438,8 +536,8 @@ test('the Actions request builders produce bodies the server parses', async () =
 	const environment = {
 		EXECUTION_ID: 'e1',
 		STREAM: 'main',
-		OPERATION: 'promote',
-		RELEASE_VERSION: '1.2.3',
+		OPERATION: 'release',
+		VERSION: '1.2.3',
 		PREPARED_FILE: prepared,
 		PUBLICATIONS: JSON.stringify([
 			{
@@ -454,13 +552,11 @@ test('the Actions request builders produce bodies the server parses', async () =
 		ARTIFACTS: '[]',
 		ALIASES: '["npm-token"]',
 		PERMISSIONS: '{"contents":"write"}',
-		TOKEN_IDENTITY: 'true',
 	};
 	try {
 		for (const mode of modes) {
 			const route = routes[ids[mode]];
-			const mirrored: { path: string; idempotent: boolean } = endpoints[mode];
-			expect({ mode, ...mirrored }).toEqual({ mode, path: route.path, idempotent: route.idempotent });
+			expect({ mode, route: modeRoutes[mode] }).toEqual({ mode, route });
 			const parsed = safeDecode(
 				route.request,
 				Result.getOrThrow(requestBody(mode, environment, Date.parse('2026-11-04T09:00:00Z'))),
@@ -508,6 +604,38 @@ test('the token action reads permission-* inputs, the permissions JSON, or neith
 	});
 	const both = permissions({ INPUTS: inputs, PERMISSIONS: '{"issues":"write"}' });
 	expect(Result.isFailure(both) && both.failure.message).toBe('Set either permissions or the permission-* inputs');
+});
+
+test('the token action defaults to contents read for another repository and forwards explicit settings', async () => {
+	const { requestBody } = await import('@/actions/protocol.ts');
+	const request = (environment: Record<string, string>) =>
+		decodeSync(routes.workflowToken.request, Result.getOrThrow(requestBody('token', environment, 0)));
+	const caller = { GITHUB_REPOSITORY: 'octo/Widget' };
+	const target = { ...caller, TOKEN_REPOSITORY: 'octo/dependency' };
+	expect(request(target)).toEqual({
+		repository: 'octo/dependency',
+		permissions: { contents: 'read' },
+		includeBotIdentity: true,
+	});
+	expect(request({ ...caller, TOKEN_REPOSITORY: 'Octo/widget' })).toEqual({
+		repository: 'Octo/widget',
+		permissions: { contents: 'write', pull_requests: 'write' },
+		includeBotIdentity: true,
+	});
+	expect(request({ ...caller, TOKEN_REPOSITORY: '' })).toEqual({
+		permissions: { contents: 'write', pull_requests: 'write' },
+		includeBotIdentity: true,
+	});
+	expect(request({ ...target, INPUTS: '{"permission-contents":"write"}' }).permissions).toEqual({ contents: 'write' });
+	expect(request({ ...target, PERMISSIONS: '{"issues":"read"}', TOKEN_PURPOSE: 'publish-actions' })).toEqual({
+		repository: 'octo/dependency',
+		permissions: { issues: 'read' },
+		purpose: 'publish-actions',
+		includeBotIdentity: true,
+	});
+	for (const repository of ['dependency', '../dependency', 'octo/..', 'https://github.com/octo/dependency']) {
+		expect(safeDecode(routes.workflowToken.request, { repository }).success).toBe(false);
+	}
 });
 
 test('the public targets schema route serves the checked-in generated contract', async () => {

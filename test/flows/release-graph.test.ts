@@ -2,17 +2,20 @@ import { describe, expect, test } from 'bun:test';
 import { bearer } from '@root/test/support/http.ts';
 import { runWorkflow, workflowJob } from '@root/test/support/repositories.ts';
 import { applySetup } from '@root/test/support/setup.ts';
+import { streamName } from '@root/test/support/streams.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect, Schema, Struct } from 'effect';
-import { discover } from '@/discovery/discover.ts';
-import type { ReleaseGraph, StreamProposal, Target } from '@/discovery/release-graph/graph.ts';
-import { inferReleaseGraph } from '@/discovery/release-graph/graph.ts';
-import type { Destination } from '@/discovery/release-graph/workflows.ts';
-import { workflowModels } from '@/discovery/release-graph/workflows.ts';
+import { discover } from '@/discovery/domain/discover.ts';
+import type { ReleaseGraph, StreamProposal, Target } from '@/discovery/domain/release-graph/graph.ts';
+import { inferReleaseGraph } from '@/discovery/domain/release-graph/graph.ts';
+import type { ObservedDestination } from '@/discovery/domain/release-graph/workflows.ts';
+import { workflowModels } from '@/discovery/domain/release-graph/workflows.ts';
 import { buildSnapshot } from '@/discovery/snapshot/builder.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
 import { packageId } from '@/domain/package-identity.ts';
+import { parseSetupPlan } from '@/domain/setup-plan.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
 import type { SnapshotSource } from '@/github/contents.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
@@ -28,8 +31,7 @@ import {
 	strictStruct,
 	withValidation,
 } from '@/kernel/schema/structs.ts';
-import { adoptionChoices, adoptionMarkdown } from '@/setup/adoption.ts';
-import { parseSetupPlan } from '@/setup/plan.ts';
+import { adoptionChoices, releaseGraphMarkdown } from '@/setup/adoption.ts';
 
 const snapshotSchema = mutableStruct({
 	repository: mutableStruct({ id: Schema.Finite, name: Schema.String, defaultBranch: Schema.String }),
@@ -72,7 +74,7 @@ function plan(snapshot: Snapshot) {
 		snapshot,
 		graph,
 		choices: adoptionChoices(graph, inventory),
-		markdown: adoptionMarkdown(graph, snapshot).join('\n'),
+		markdown: releaseGraphMarkdown(graph, snapshot).join('\n'),
 	};
 }
 
@@ -91,7 +93,7 @@ function source(files: Record<string, string>, id: number, name: string): Snapsh
 function snapshotFrom(files: Record<string, string>, id: number, name: string): Promise<Snapshot> {
 	return Effect.runPromise(buildSnapshot(source(files, id, name)));
 }
-function selection(files: Record<string, string>, id: number, destination: Destination) {
+function selection(files: Record<string, string>, id: number, destination: ObservedDestination) {
 	return target(stream(plan(inMemory(files, id, 'octo/mono')).graph, 'main'), destination).packages;
 }
 function releaseManifest(name: string): string {
@@ -102,15 +104,15 @@ function stream(graph: ReleaseGraph, id: string): StreamProposal {
 	if (!found) throw new Error(`no stream ${id} in ${graph.streams.map(candidate => candidate.id).join(', ')}`);
 	return found;
 }
-function targets(proposal: StreamProposal, destination: Destination): Target[] {
+function targets(proposal: StreamProposal, destination: ObservedDestination): Target[] {
 	return proposal.targets.filter(target => target.destination === destination);
 }
-function target(proposal: StreamProposal, destination: Destination): Target {
+function target(proposal: StreamProposal, destination: ObservedDestination): Target {
 	const [found] = targets(proposal, destination);
 	if (!found) throw new Error(`no ${destination} target in ${proposal.id}`);
 	return found;
 }
-function destinations(proposal: StreamProposal): Destination[] {
+function destinations(proposal: StreamProposal): ObservedDestination[] {
 	return [...new Set(proposal.targets.map(candidate => candidate.destination))].sort();
 }
 function rules(proposal: StreamProposal): string[] {
@@ -120,7 +122,7 @@ function omitted(graph: ReleaseGraph, subject: string): string | undefined {
 	return omissions(graph, subject)[0];
 }
 function omissions(graph: ReleaseGraph, subject: string): string[] {
-	return graph.omissions.filter(omission => omission.subject === `\`${subject}\``).map(omission => omission.reason);
+	return graph.omissions.filter(omission => omission.subject === subject).map(omission => omission.reason);
 }
 function roleOf(proposal: StreamProposal, file: string): string | undefined {
 	return proposal.workflows.find(entry => entry.file === file)?.role;
@@ -129,19 +131,19 @@ function roleOf(proposal: StreamProposal, file: string): string | undefined {
 describe('release streams', () => {
 	test('kp2bw and pykeepass-stubs keep their own tag families', async () => {
 		const { graph, choices } = await load('kp2bw');
-		expect(graph.streams.map(proposal => proposal.id).sort()).toEqual(['main', 'stubs']);
+		expect(graph.streams.map(proposal => proposal.id).sort()).toEqual([defaultStreamName, streamName('stubs')]);
 		const main = stream(graph, 'main'), stubs = stream(graph, 'stubs');
 		expect(main.trigger).toMatchObject({ kind: 'tags', prefix: 'v' });
 		expect(stubs.trigger).toMatchObject({ kind: 'tags', prefix: 'stubs-v' });
 		expect(target(stubs, 'pypi').names).toEqual(['pykeepass-stubs']);
 		expect(target(main, 'pypi').names).toEqual(['kp2bw']);
-		expect(target(main, 'github-release').phase).toBeLessThan(target(main, 'pypi').phase);
-		expect(target(main, 'pypi').phase).toBeLessThan(target(main, 'oci').phase);
+		expect(target(main, 'github-release').order).toBeLessThan(target(main, 'pypi').order);
+		expect(target(main, 'pypi').order).toBeLessThan(target(main, 'oci').order);
 		expect(target(main, 'oci').names).toEqual(['ghcr.io/kjanat/kp2bw']);
 		expect(main.aliases).toContain('publish.yml#finalize');
 		expect(choices.map(choice => [choice.name, choice.packages, choice.versionSource])).toEqual([
-			['stubs', ['pkg:pypi/pykeepass-stubs'], undefined],
-			['main', ['pkg:pypi/kp2bw'], undefined],
+			[streamName('stubs'), ['pkg:pypi/pykeepass-stubs'], undefined],
+			[defaultStreamName, ['pkg:pypi/kp2bw'], undefined],
 		]);
 	});
 
@@ -166,10 +168,10 @@ describe('release streams', () => {
 		const facades = npm.find(candidate => candidate.names.includes('@svg-toolkit/svg-lint'));
 		const bundle = npm.find(candidate => candidate.names.includes('@kjanat/svg-toolkit'));
 		expect(platforms && facades && bundle).toBeTruthy();
-		expect(platforms?.phase).toBeLessThan(facades?.phase ?? 0);
-		expect(facades?.phase).toBeLessThan(bundle?.phase ?? 0);
+		expect(platforms?.order).toBeLessThan(facades?.order ?? 0);
+		expect(facades?.order).toBeLessThan(bundle?.order ?? 0);
 		const crates = targets(main, 'crates-io');
-		expect(crates.map(candidate => candidate.phase)).toEqual([...crates.map(candidate => candidate.phase)].sort());
+		expect(crates.map(candidate => candidate.order)).toEqual([...crates.map(candidate => candidate.order)].sort());
 		expect(crates[0]?.names).toContain('svg-data');
 		expect(crates.at(-1)?.names).toEqual(['svg-language-server']);
 		expect(targets(main, 'pypi')).toEqual([]);
@@ -192,19 +194,19 @@ describe('release streams', () => {
 	test('micro509 and dreamcli keep npm and JSR together without private tooling', async () => {
 		const micro509 = await load('micro509');
 		const main = stream(micro509.graph, 'main');
-		expect(target(main, 'npm').phase).toBe(target(main, 'jsr').phase);
-		expect(target(main, 'npm').phase).toBeLessThan(target(main, 'github-release').phase);
-		expect(target(main, 'github-release').phase).toBeLessThan(target(main, 'docs').phase);
+		expect(target(main, 'npm').order).toBe(target(main, 'jsr').order);
+		expect(target(main, 'npm').order).toBeLessThan(target(main, 'github-release').order);
+		expect(target(main, 'github-release').order).toBeLessThan(target(main, 'docs').order);
 		expect(main.versionGroup.carriers).toContainEqual({ path: 'jsr.json', status: 'derived' });
 		expect(omitted(micro509.graph, '@micro509/tsdown-plugin-argon2')).toStartWith('private');
 		expect(omitted(micro509.graph, 'pkg-pr-new.yml')).toContain('pull-request preview');
-		expect(stream(micro509.graph, 'openssl').channels).toEqual(['nightly']);
+		expect(stream(micro509.graph, 'openssl').cadences).toEqual(['nightly']);
 		const dreamcli = await load('dreamcli');
 		const release = stream(dreamcli.graph, 'dreamcli');
 		expect(release.trigger).toEqual({ kind: 'dispatch', workflow: 'publish.yml' });
 		expect(destinations(release)).toEqual(['docs', 'jsr', 'npm']);
-		expect(target(release, 'npm').phase).toBe(target(release, 'jsr').phase);
-		expect(target(release, 'npm').phase).toBeLessThan(target(release, 'docs').phase);
+		expect(target(release, 'npm').order).toBe(target(release, 'jsr').order);
+		expect(target(release, 'npm').order).toBeLessThan(target(release, 'docs').order);
 		expect(omitted(dreamcli.graph, '@kjanat/dreamcli-docs')).toStartWith('private');
 	});
 
@@ -216,7 +218,7 @@ describe('release streams', () => {
 		expect(target(main, 'npm').names.sort()).toEqual(['@kjanat/rshellcheck', '@kjanat/rshellcheck-wasm']);
 		expect(rules(main)).toContain('destination recovery');
 		expect(main.aliases).toEqual(['release.yml#upstream-aliases']);
-		expect(target(main, 'github-release').phase).toBeLessThan(target(main, 'npm').phase);
+		expect(target(main, 'github-release').order).toBeLessThan(target(main, 'npm').order);
 		expect(omissions(graph, 'shellcheck-rs-workspace').sort()).toEqual([
 			'private (`package.json`)',
 			'private (`pyproject.toml`)',
@@ -225,7 +227,11 @@ describe('release streams', () => {
 
 	test('actionlint separates its SDK and keeps candidate, recovery and alias evidence', async () => {
 		const { graph } = await load('actionlint');
-		expect(graph.streams.map(proposal => proposal.id).sort()).toEqual(['actionlint', 'changelog', 'sdk']);
+		expect(graph.streams.map(proposal => proposal.id).sort()).toEqual([
+			streamName('actionlint'),
+			streamName('changelog'),
+			streamName('sdk'),
+		]);
 		const main = stream(graph, 'actionlint');
 		expect(rules(main)).toContain('prepared candidate');
 		expect(roleOf(main, 'npm-release.yml')).toBe('recovery');
@@ -234,13 +240,17 @@ describe('release streams', () => {
 		expect(main.aliases).toContain('major-tag.yml#move');
 		expect(target(main, 'pypi').names).toEqual(['actionlint-kjanat']);
 		expect(target(main, 'winget').downstream).toBe(true);
-		expect(target(main, 'winget').required).toBe(false);
+		expect(target(main, 'winget').mustPublish).toBe(false);
 		expect(main.versionGroup.carriers).toEqual([
 			{ path: 'distribution/npm/targets.json', status: 'derived' },
 		]);
 		expect(target(stream(graph, 'sdk'), 'crates-io').names).toEqual(['actionlint-extension-api']);
 		const moved = await load('actionlint-go-identity-model');
-		expect(moved.graph.streams.map(proposal => proposal.id).sort()).toEqual(['actionlint', 'changelog', 'sdk']);
+		expect(moved.graph.streams.map(proposal => proposal.id).sort()).toEqual([
+			streamName('actionlint'),
+			streamName('changelog'),
+			streamName('sdk'),
+		]);
 		const sdk = stream(moved.graph, 'sdk');
 		expect(sdk.versionGroup.source).toEqual({ kind: 'file', path: 'plugins/sdk/rust/Cargo.toml' });
 		expect(target(sdk, 'crates-io').names).toEqual(['actionlint-extension-api']);
@@ -252,30 +262,30 @@ describe('release streams', () => {
 		expect(main.facets).toContain('debian-package');
 		expect(target(main, 'github-release').variants).toContain('Debian packages');
 		expect(main.workflows.map(entry => entry.file).sort()).toEqual(['build.yml', 'ci.yml', 'release.yml']);
-		expect(target(main, 'github-release').operations).toEqual(['release.yml#publish']);
+		expect(target(main, 'github-release').jobs).toEqual(['release.yml#publish']);
 		expect(roleOf(main, 'build.yml')).toBe('called');
 		expect(go.choices[0]?.observe?.map(binding => binding.file)).toEqual(['release.yml']);
 		const master = await load('udm-iptv-master');
 		expect(stream(master.graph, 'main').workflows.map(entry => entry.file)).toEqual(['release.yml']);
-		expect(stream(master.graph, 'unifi-os').channels).toEqual(['nightly']);
+		expect(stream(master.graph, 'unifi-os').cadences).toEqual(['nightly']);
 	});
 
 	test('kprint keeps CLI and library versions apart and treats dprint names as aliases', async () => {
 		const { graph, choices } = await load('kprint');
 		const main = stream(graph, 'main'), crates = stream(graph, 'crates');
 		expect(crates.versionGroup.lockstep).toBe('conflicting');
-		expect(choices.find(choice => choice.name === 'crates')?.versioning).toBe('independent');
+		expect(choices.find(choice => choice.name === 'crates')?.versionScope).toBe('per-package');
 		expect(target(main, 'github-release').binaries).toEqual(['kprint']);
 		const compatibility = main.evidence.find(item => item.rule === 'compatibility name');
 		expect(compatibility?.detail).toContain('`kprint` also ships as `dprint`');
-		expect(graph.streams.map(proposal => proposal.id).sort()).toEqual(['crates', 'main']);
-		expect(main.channels).toEqual(expect.arrayContaining(['nightly', 'prerelease']));
-		expect(target(main, 'oci').required).toBe(true);
-		expect(target(main, 'oci-artifact').required).toBe(false);
+		expect(graph.streams.map(proposal => proposal.id).sort()).toEqual([streamName('crates'), defaultStreamName]);
+		expect(main.cadences).toEqual(expect.arrayContaining(['nightly', 'prerelease']));
+		expect(target(main, 'oci').mustPublish).toBe(true);
+		expect(target(main, 'oci-artifact').mustPublish).toBe(false);
 		expect(target(main, 'npm').names).toEqual(['@kprint/kprint']);
 		expect(destinations(main)).toEqual(expect.arrayContaining(['aur', 'homebrew', 'scoop']));
 		expect(roleOf(main, 'release.yml')).toBe('initiator');
-		const order = targets(crates, 'crates-io').map(candidate => candidate.phase);
+		const order = targets(crates, 'crates-io').map(candidate => candidate.order);
 		expect(order).toEqual([...order].sort());
 	});
 
@@ -320,7 +330,7 @@ describe('release streams', () => {
 		expect(rules(producer)).toContain('destination recovery');
 		const sorter = stream((await load('dprint-plugin-sortpackagejson')).graph, 'main');
 		expect(target(sorter, 'npm').names).toEqual(['@kjanat/dprint-plugin-sortpackagejson']);
-		expect(target(sorter, 'github-release').phase).toBeLessThan(target(sorter, 'npm').phase);
+		expect(target(sorter, 'github-release').order).toBeLessThan(target(sorter, 'npm').order);
 		const zig = stream((await load('dprint-plugin-zig')).graph, 'main');
 		expect(destinations(zig)).toEqual(['github-release', 'jsr', 'npm']);
 		const schemaSort = stream((await load('dprint-plugin-json-schema-sort')).graph, 'main');
@@ -345,7 +355,7 @@ describe('release streams', () => {
 		expect(vscode?.destinations).toEqual(['vscode-marketplace', 'open-vsx']);
 		expect(vscode?.gaps.join('\n')).toContain('`actup-lsp`');
 		expect(graph.incomplete.map(product => product.kind)).toContain('zed-extension');
-		expect(choices[0]?.required.some(id => id.includes('vscode'))).toBe(false);
+		expect(choices[0]?.mustPublish.some(id => id.includes('vscode'))).toBe(false);
 		expect(choices[0]?.packages.some(id => id.includes('vscode'))).toBe(false);
 		expect(markdown).toContain('### Not ready to publish');
 		expect(markdown).toContain('Existing releases do not require it.');
@@ -371,7 +381,7 @@ describe('release streams', () => {
 		const { graph, markdown } = plan(inMemory(files, 1, 'octo/widget'));
 		const widget = stream(graph, 'widget');
 		expect(widget.trigger).toEqual({ kind: 'branch', workflow: 'snapshot.yml' });
-		expect(widget.channels).toEqual(['snapshot']);
+		expect(widget.cadences).toEqual(['snapshot']);
 		expect(rules(widget)).toEqual(expect.arrayContaining(['branch push', 'embedded dependency version']));
 		expect(widget.evidence.find(item => item.rule === 'embedded dependency version')?.detail).toContain(
 			'`tree-sitter`',
@@ -650,7 +660,7 @@ describe('release streams', () => {
 		const { graph } = plan(snapshot);
 		expect(target(stream(graph, 'a'), 'npm').names).toEqual(['a']);
 		expect(destinations(stream(graph, 'jsr'))).toEqual(['jsr']);
-		expect(graph.omissions.map(omission => omission.subject)).not.toContain('`manual.yml`');
+		expect(graph.omissions.map(omission => omission.subject)).not.toContain('manual.yml');
 		expect(graph.streams.flatMap(proposal => proposal.workflows.map(entry => entry.file))).toContain('manual.yml');
 	});
 
@@ -662,7 +672,7 @@ describe('release streams', () => {
 			'.github/workflows/b.yml': runWorkflow("{ push: { tags: ['v2.*'] } }", 'cd packages/b && npm publish'),
 		};
 		const { graph, choices } = plan(inMemory(files, 1, 'octo/mono'));
-		expect(graph.streams.map(proposal => proposal.id)).toEqual(['main']);
+		expect(graph.streams.map(proposal => proposal.id)).toEqual([defaultStreamName]);
 		expect(choices[0]?.observe?.map(binding => [binding.file, binding.publications])).toEqual([
 			['a.yml', ['pkg:npm/a']],
 			['b.yml', ['pkg:npm/b']],
@@ -926,7 +936,7 @@ describe('release streams', () => {
 		const chain = plan(inMemory(chained, 1, 'octo/tool'));
 		const main = stream(chain.graph, 'main');
 		expect(main.trigger).toEqual({ kind: 'tags', prefix: 'v', patterns: ['v*'] });
-		expect(main.channels).toEqual(['stable']);
+		expect(main.cadences).toEqual(['stable']);
 		expect(main.workflows.map(entry => [entry.file, entry.role]).sort()).toEqual([
 			['ci.yml', 'entry'],
 			['crates.yml', 'called'],
@@ -935,8 +945,8 @@ describe('release streams', () => {
 		expect(chain.choices[0]?.observe).toEqual([
 			{ name: 'ci', file: 'ci.yml', ref: 'refs/tags/v*', publications: [] },
 			{ name: 'ci-2', file: 'ci.yml', ref: 'refs/heads/main', publications: [] },
-			{ name: 'release', file: 'release.yml', ref: 'refs/tags/v*', publications: ['pkg:npm/tool'] },
-			{ name: 'release-2', file: 'release.yml', ref: 'refs/heads/main', publications: [] },
+			{ name: 'observe-release', file: 'release.yml', ref: 'refs/tags/v*', publications: ['pkg:npm/tool'] },
+			{ name: 'observe-release-2', file: 'release.yml', ref: 'refs/heads/main', publications: [] },
 			{ name: 'crates', file: 'crates.yml', ref: 'refs/tags/v*', publications: ['pkg:cargo/tool'] },
 			{ name: 'crates-2', file: 'crates.yml', ref: 'refs/heads/main', publications: [] },
 		]);
@@ -970,7 +980,7 @@ describe('release streams', () => {
 			tags: ['v1.0.0', 'v1.1.0'],
 		});
 		expect(stream(release.graph, 'tool').trigger).toEqual({ kind: 'release' });
-		expect(stream(release.graph, 'tool').channels).toEqual(['stable']);
+		expect(stream(release.graph, 'tool').cadences).toEqual(['stable']);
 		expect(stream(release.graph, 'tool').versionGroup.source).toEqual({ kind: 'tags', prefix: 'v' });
 		expect(release.choices[0]?.observe).toEqual([
 			{ name: 'publish', file: 'publish.yml', ref: 'refs/tags/v*', publications: ['pkg:npm/tool'] },
@@ -988,7 +998,7 @@ describe('release streams', () => {
 			paths: ['package.json', '.github/workflows/publish.yml'],
 		});
 		expect(stream(branch.graph, 'tool').trigger).toEqual({ kind: 'branch', workflow: 'publish.yml' });
-		expect(stream(branch.graph, 'tool').channels).toEqual(['snapshot']);
+		expect(stream(branch.graph, 'tool').cadences).toEqual(['snapshot']);
 	});
 
 	test('selection honors matrices, mentions, exclusions, extensions and mirrors', () => {
@@ -1154,7 +1164,7 @@ describe('release streams', () => {
 			1,
 			'octo/tool',
 		));
-		expect(target(stream(release.graph, 'main'), 'github-release').operations).toEqual(['release.yml#release']);
+		expect(target(stream(release.graph, 'main'), 'github-release').jobs).toEqual(['release.yml#release']);
 	});
 
 	test('rehearsals, staging registries and release tooling', async () => {
@@ -1406,7 +1416,7 @@ describe('release streams', () => {
 
 	test('job defaults, parent paths, cargo commands, tag refs and npm workspaces select their own packages', async () => {
 		const planned = (files: Record<string, string>, id: number) => plan(inMemory(files, id, 'octo/mono'));
-		const selected = (files: Record<string, string>, id: number, destination: Destination) =>
+		const selected = (files: Record<string, string>, id: number, destination: ObservedDestination) =>
 			[...selection(files, id, destination)].sort();
 		const workspace = {
 			'package.json': JSON.stringify({ name: 'root-tool', version: '1.0.0', workspaces: ['packages/*'] }),
@@ -1998,7 +2008,7 @@ describe('release streams', () => {
 			}, id);
 		const github = configured('https://npm.pkg.github.com', 75);
 		expect(target(stream(github.graph, 'main'), 'npm').packages).toEqual([]);
-		expect(github.choices.flatMap(choice => choice.required)).toEqual([]);
+		expect(github.choices.flatMap(choice => choice.mustPublish)).toEqual([]);
 		expect(
 			target(stream(configured('https://registry.npmjs.org/', 76).graph, 'main'), 'npm').packages,
 		).toEqual(['pkg:npm/widget']);
@@ -2934,7 +2944,7 @@ describe('release streams', () => {
 		};
 		const { choices, graph } = plan(inMemory(files, 1, 'octo/crates'));
 		expect(stream(graph, 'main').versionGroup.lockstep).toBe('conflicting');
-		expect(choices[0]?.versioning).toBe('independent');
+		expect(choices[0]?.versionScope).toBe('per-package');
 	});
 
 	test('a local action runs only its own manifest', async () => {
@@ -3038,6 +3048,15 @@ describe('release streams', () => {
 		expect(nightly?.publications).toEqual([]);
 	});
 
+	test('an editor extension needs a publisher and name to be reported as unfinished', () => {
+		const extension = (manifest: Record<string, unknown>) =>
+			plan(inMemory({ 'package.json': JSON.stringify({ engines: { vscode: '^1.90.0' }, ...manifest }) }, 9, 'octo/ext'))
+				.graph.incomplete.filter(product => product.kind === 'vscode-extension').map(product => product.name);
+		expect(extension({ publisher: 'octo', name: 'ext' })).toEqual(['octo.ext']);
+		expect(extension({ name: 'ext' })).toEqual([]);
+		expect(extension({ publisher: 'octo' })).toEqual([]);
+	});
+
 	test('every fixture explains its groupings and omissions deterministically', async () => {
 		const names = (await Array.fromAsync(
 			new Bun.Glob('*.json').scan(new URL('../fixtures/repositories/', import.meta.url).pathname),
@@ -3054,7 +3073,7 @@ describe('release streams', () => {
 				expect(first.markdown).toContain(`### Stream \`${proposal.id}\``);
 			}
 			for (const omission of first.graph.omissions) {
-				expect(first.markdown).toContain(`- ${omission.subject}: ${omission.reason}.`);
+				expect(first.markdown).toContain(`- \`${omission.subject}\`: ${omission.reason}.`);
 			}
 			for (const choice of first.choices) {
 				const bindings = choice.observe ?? [];
@@ -3081,28 +3100,28 @@ describe('adoption PR', () => {
 		const plan = await Effect.runPromise(parseSetupPlan(preview.body));
 		expect(plan.blockers).toEqual([]);
 		expect(plan.choices.streams).toEqual([{
-			name: 'main',
+			name: defaultStreamName,
 			packages: [],
-			versioning: 'workspace',
-			required: [],
+			versionScope: 'one-for-stream',
+			mustPublish: [],
 			versionSource: { kind: 'tags', prefix: 'v' },
 			observe: [{
-				name: 'release',
+				name: 'observe-release',
 				file: 'release.yml',
 				ref: 'refs/tags/v*',
 				publications: ['pkg:github/kjanat/dprint-plugin-svg'],
-				needs: ['promote'],
+				needs: ['release'],
 			}],
-			promote: {
+			release: {
 				file: 'release-main.yml',
-				job: 'promote',
-				triggers: 'review',
+				job: 'release',
+				existingTriggers: 'keep-and-report',
 				commands: '',
 				publicationSteps: {},
 				tagPrefix: 'v',
 			},
 		}]);
-		expect(plan.adoption?.join('\n')).toContain('### Stream `main`');
+		expect(plan.releasePlanMarkdownLines?.join('\n')).toContain('### Stream `main`');
 		expect(plan.edits.map(edit => edit.path)).toEqual(['.github/beepboop.json', '.github/workflows/release-main.yml']);
 		expect(snapshot.files['.github/workflows/release.yml']).toBeDefined();
 		expect(plan.edits.some(edit => edit.path === '.github/workflows/release.yml')).toBe(false);
@@ -3116,6 +3135,25 @@ describe('adoption PR', () => {
 		const next = await Effect.runPromise(parseSetupPlan(again.body));
 		expect(next.choices).toEqual(plan.choices);
 		expect(next.edits).toEqual(plan.edits);
-		expect(next.adoption).toEqual(plan.adoption);
+		expect(next.releasePlanMarkdownLines).toEqual(plan.releasePlanMarkdownLines);
 	});
+});
+
+test('a user workflow that promotes releases counts as publishing and its promote steps move aliases', () => {
+	const files: Record<string, string> = {
+		'scripts/release.sh': 'case "$1" in\n\tpromote) git tag -f stable ;;\nesac\n',
+		'.github/workflows/promote.yml':
+			'name: Promote\non: workflow_dispatch\njobs:\n  promote:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Promote the release to latest\n        run: echo done\n      - run: bash scripts/release.sh promote\n',
+	};
+	const snapshot = inMemory(files, 97, 'octo/widget');
+	expect(discover(snapshot, ['workflow']).workflows.find(workflow => workflow.file === 'promote.yml')?.publication)
+		.toBe(true);
+	const aliases = workflowModels(snapshot).flatMap(model => model.jobs).flatMap(job => job.effects).flatMap(effect =>
+		effect.kind === 'alias' ? [effect.text] : []
+	);
+	expect(aliases).toEqual([
+		'Promote the release to latest',
+		'promote) git tag -f stable',
+		'bash scripts/release.sh promote',
+	]);
 });

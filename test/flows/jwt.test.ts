@@ -1,13 +1,13 @@
 import { expect, test } from 'bun:test';
-import type { World } from '@root/test/support/world';
-import { adminSubject, eachWorld, epoch, issuer, origin } from '@root/test/support/world';
+import type { World } from '@root/test/support/world.ts';
+import { adminSubject, eachWorld, epoch, issuer, origin } from '@root/test/support/world.ts';
 import { Effect, Result } from 'effect';
 import type { JWTPayload } from 'jose';
 import { decodeJwt, exportJWK, exportPKCS8, generateKeyPair, jwtVerify, SignJWT } from 'jose';
 import { workflowIdentity } from '@/auth/actions-oidc.ts';
 import { administrator } from '@/auth/admin.ts';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { Automation } from '@/automation/service';
+import { Automation } from '@/automation/service.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
 
 let world: World;
 eachWorld(created => {
@@ -146,7 +146,7 @@ for (const kind of ['administrator', 'workflow'] as const) {
 			const unavailable = await authenticate(kind, value);
 			expect(Result.isFailure(unavailable) && unavailable.failure.problem).toEqual({
 				code: 'upstream',
-				service: 'oidc',
+				service: kind === 'administrator' ? 'openauth' : 'github-actions',
 				retryable: true,
 			});
 		}

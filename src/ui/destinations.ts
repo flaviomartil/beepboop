@@ -1,15 +1,15 @@
-import type { ChannelOutcome, RegistryOutcome, RegistryState } from '@/domain/destinations.ts';
-import { isChannelOutcome, registryDestination, winget } from '@/domain/destinations.ts';
+import type { DownstreamManifestOutcome, RegistryOutcome, RegistryState } from '@/domain/destinations.ts';
+import { isDownstreamManifestOutcome, registryDestination, winget } from '@/domain/destinations.ts';
 import type { Inventory, Package } from '@/domain/inventory.ts';
+import type { WinGetSubmissionReviewOutcome, WinGetSubmissionState } from '@/domain/winget-submission.ts';
 import type { ManifestOutcome } from '@/publication/destinations.ts';
 import {
-	channelHref,
 	destinationHref,
 	destinationOutcomes,
+	downstreamManifestHref,
 	primaryState,
-	repositoryChannelOutcomes,
+	repositoryDownstreamManifestOutcomes,
 } from '@/publication/destinations.ts';
-import type { WinGetSubmission } from '@/publication/winget/submission.ts';
 
 export interface DestinationEntry {
 	label: string;
@@ -31,7 +31,12 @@ export const submissionLabels = {
 	merged: 'Merged by Microsoft',
 	closed: 'Closed without merging',
 	failed: 'Submission failed',
-} as const satisfies Record<WinGetSubmission['state'], string>;
+} as const satisfies Record<WinGetSubmissionState, string>;
+
+export const submissionReviewLabels = {
+	'changes-requested': 'Changes requested',
+	'awaiting-review': 'Awaiting review',
+} as const satisfies Record<WinGetSubmissionReviewOutcome, string>;
 
 export function manifestEntry(outcome: ManifestOutcome): DestinationEntry {
 	if (outcome.state === 'unsubmitted') return { label: winget.label, status: 'No submission yet' };
@@ -42,8 +47,13 @@ export function manifestEntry(outcome: ManifestOutcome): DestinationEntry {
 	};
 }
 
-export function repositoryChannels(inventory: Inventory): { outcome: ChannelOutcome; entry: DestinationEntry }[] {
-	return repositoryChannelOutcomes(inventory).map(outcome => ({ outcome, entry: channelEntry(outcome) }));
+export function repositoryDownstreamManifests(
+	inventory: Inventory,
+): { outcome: DownstreamManifestOutcome; entry: DestinationEntry }[] {
+	return repositoryDownstreamManifestOutcomes(inventory).map(outcome => ({
+		outcome,
+		entry: downstreamManifestEntry(outcome),
+	}));
 }
 
 function stateLabel(outcome: RegistryState): string {
@@ -56,16 +66,16 @@ function stateLabel(outcome: RegistryState): string {
 		: 'Not checked';
 }
 
-function channelEntry(outcome: ChannelOutcome): DestinationEntry {
+function downstreamManifestEntry(outcome: DownstreamManifestOutcome): DestinationEntry {
 	return {
 		label: `${registryDestination(outcome.destination).label} ${outcome.name}`,
 		status: outcome.state === 'tracking' ? 'Tracks the default branch' : stateLabel(outcome),
-		href: channelHref(outcome),
+		href: downstreamManifestHref(outcome),
 	};
 }
 
 function registryEntry(outcome: RegistryOutcome, pkg: Package, repository: string): DestinationEntry {
-	if (isChannelOutcome(outcome)) return channelEntry(outcome);
+	if (isDownstreamManifestOutcome(outcome)) return downstreamManifestEntry(outcome);
 	const { label } = registryDestination(outcome.destination);
 	const href = destinationHref(outcome, pkg, repository);
 	return { label, status: stateLabel(outcome), ...(href ? { href } : {}) };

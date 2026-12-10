@@ -12,7 +12,7 @@ bun run beepboop repositories list
 bun run beepboop repositories show kjanat/actionlint
 bun run beepboop repositories discover kjanat/actionlint
 bun run beepboop repositories adopt kjanat/actionlint
-bun run beepboop runs list
+bun run beepboop executions list
 bun run beepboop secrets list
 ```
 
@@ -30,14 +30,17 @@ Every command accepts `--server https://beepboop.kjanat.dev` and reads
 `BEEPBOOP_SERVER`. Plain HTTP works only for localhost. The CLI refuses
 redirects on requests that carry credentials.
 
-Repository and run lists print tables. Add `--json` to get the full API records.
+Repository and execution lists print tables. Add `--json` to get the full API records.
 Plans and other structured responses print as JSON. Every command has `--help`.
 When stdin is a terminal the CLI prompts for a missing repository, stream,
 version, plan or confirmation. Arguments you pass skip their prompts, and scripts
 must pass every required input. `auth login --server URL --no-browser` prints
 the login link and leaves the browser closed.
 
-Flags use camelCase, such as `--releaseVersion`, `--sourceSha` and `--planId`.
+Flags use kebab-case, such as `--release-version`, `--source-sha` and
+`--plan-id`. The camelCase spellings `--releaseVersion`, `--sourceSha`,
+`--planId` and `--secretName` are deprecated. They still work and warn with the
+new name.
 The root `--version` flag prints the CLI version.
 
 The package is `@kjanat/beepboop` on npm and JSR. Install it with
@@ -89,12 +92,12 @@ release and returns at once. Spinners and progress bars stay off when the
 output is not a terminal, and `NO_COLOR` turns off the colors and links. See [Start a release](automation.md#start-a-release).
 
 For a managed stream that stores its version only in `versionFiles`, the CLI
-can start publication when the promotion workflow publishes a matching version
+can start publication when the release workflow publishes a matching version
 tag. Independent versions and tag-based streams without a matching tag
 publisher support preparation only. A new version also stops after preparation
 when `prepare.strategy: "workflow"` delegates the bump. If no publishable
 package manifest carries the version, starting publication requires a workflow
-that publishes the version tag. In those cases, `promote.publishWhen`
+that publishes the version tag. In those cases, `release.publishWhen`
 determines when publication starts.
 
 The confirmation defaults to no. `--yes` skips only the confirmation; the
@@ -124,12 +127,12 @@ beepboop release minor --merge rebase
 ```
 
 When the default branch already carries the version, `beepboop release`
-publishes it after the same single confirmation, including a promotion that
+publishes it after the same single confirmation, including a release that
 waits for you to publish it. It handles only shared-version streams. Independent package versions use `plan-set` and
 `prepare-set` below.
 
 For a stream whose `versionSource` reads tags, an explicit start uses the
-latest matching tag to choose the next version. The promotion workflow must
+latest matching tag to choose the next version. The release workflow must
 publish a version tag with the same prefix. If preparation is needed, merging
 the version PR starts publication for that reviewed commit.
 
@@ -138,46 +141,45 @@ separate steps. Take stream names from `repositories show`. The CLI looks up the
 repository by its enrolled name.
 
 ```sh
-beepboop releases plan kjanat/actionlint --stream main --releaseVersion 2.1.0
-beepboop releases prepare kjanat/actionlint --stream main --releaseVersion 2.1.0 \
-  --sourceSha REVIEWED_SOURCE_SHA --planId REVIEWED_PLAN_ID
-beepboop runs list
-beepboop runs list --all --state failed --state blocked
-beepboop runs publish EXECUTION_ID --sourceSha REVIEWED_SOURCE_SHA
-beepboop runs publish EXECUTION_ID --sourceSha REVIEWED_SOURCE_SHA --force
-beepboop runs cancel EXECUTION_ID
-beepboop runs recover EXECUTION_ID
-beepboop runs recover EXECUTION_ID --action retry
-beepboop runs recover EXECUTION_ID --action redispatch
-beepboop runs checks EXECUTION_ID --choice rerun
+beepboop releases plan kjanat/actionlint --stream main --release-version 2.1.0
+beepboop releases prepare kjanat/actionlint --stream main --release-version 2.1.0 \
+  --source-sha REVIEWED_SOURCE_SHA --plan-id REVIEWED_PLAN_ID
+beepboop executions list
+beepboop executions list --all --state failed --state blocked
+beepboop executions publish EXECUTION_ID --source-sha REVIEWED_SOURCE_SHA
+beepboop executions publish EXECUTION_ID --source-sha REVIEWED_SOURCE_SHA --force
+beepboop executions cancel EXECUTION_ID
+beepboop executions recover EXECUTION_ID
+beepboop executions recover EXECUTION_ID --action retry
+beepboop executions recover EXECUTION_ID --action redispatch
+beepboop executions checks EXECUTION_ID --choice rerun
 beepboop tags backfill --dry-run
 beepboop tags backfill
 ```
 
-`runs list` shows the runs of the current checkout's repository, read from the
+`executions list` shows the executions of the current checkout's repository, read from the
 `origin` remote as `release` does. Outside a checkout it shows every
 repository. `--repository NAME` or `BEEPBOOP_REPOSITORY` picks one, and `--all`
 shows every repository whatever the checkout says. `--stream`, `--operation`,
-`--releaseVersion` and `--limit` (1 to 200) narrow the list, and `--state` can repeat. `--json`
-prints a summary per run (id, repository, stream, operation, state, version,
+`--release-version` and `--limit` (1 to 200) narrow the list, and `--state` can repeat. `--json`
+prints a summary per execution (id, repository, stream, operation, state, version,
 source commit, update time and each publication's id and outcome); add `--full`
 for the whole record.
 
 Pass the exact `sourceSha` and `planId` from the preview. The server rejects a
-preparation whose plan changed. `runs publish` names one reviewed commit, and
-`runs approve` is its earlier name. `--force` publishes when the signature or
+preparation whose plan changed. `executions publish` names one reviewed commit. `--force` publishes when the signature or
 checks fail, and the audit log records each failure it overrode. `--force`
 cannot publish a version whose tag already targets another commit, unless the
 release takes over the tag of an earlier release of that version that published
-nothing. See [Version selection and release refs](automation.md#version-selection-and-release-refs). `runs cancel` cancels the operation and its running
-workflow. `runs recover` reconciles by default. Pass
+nothing. See [Version selection and release refs](automation.md#version-selection-and-release-refs). `executions cancel` cancels the operation and its running
+workflow. `executions recover` reconciles by default. Pass
 `--action retry` to retry. The server applies its usual publishing and
 dispatch rules. `--action redispatch` runs the current workflow of the default
-branch for a failed promotion whose version tag already targets its release
+branch for a failed release whose version tag already targets its release
 commit, and follows that release to its end or for at most 60 minutes. Use it when the fix for the
 failure is in the workflow; a retry would run the old workflow again. See
 [Publish through Beepboop](automation.md#publish-through-beepboop).
-`runs checks` resolves a release that its checks stop: `--choice rerun` reruns
+`executions checks` resolves a release that its checks stop: `--choice rerun` reruns
 the failed checks and waits, `skip` releases it without them, and `always`
 switches them off for the stream.
 
@@ -195,11 +197,11 @@ Independent monorepo releases take a JSON plan, described in
 ```sh
 beepboop releases plan-set OWNER/REPO --stream main --plan release-plan.json
 beepboop releases prepare-set OWNER/REPO --stream main --plan release-plan.json \
-  --sourceSha REVIEWED_SOURCE_SHA --planId REVIEWED_PLAN_ID
-beepboop releases start PREPARATION_ID --sourceSha MERGED_COMMIT_SHA
+  --source-sha REVIEWED_SOURCE_SHA --plan-id REVIEWED_PLAN_ID
+beepboop releases start-set PREPARATION_ID --source-sha MERGED_COMMIT_SHA
 ```
 
-`releases start` accepts only preparations from `prepare-set`. Run it after
+`releases start-set` accepts only preparations from `prepare-set`. Run it after
 preparation finishes and the PR is reviewed and merged, with the merged commit.
 Shared-version preparations follow the stream's publication policy instead.
 
@@ -208,7 +210,7 @@ Shared-version preparations follow the stream's publication policy instead.
 ```sh
 beepboop secrets list
 printf '%s' "$TOKEN" | beepboop secrets set crates-io
-beepboop secrets grant owner/repository crates-io --operation promote
+beepboop secrets grant owner/repository crates-io --operation release
 beepboop secrets revoke GRANT_ID
 ```
 
@@ -228,11 +230,11 @@ file changed before the merge, or when no value is stored under the name.
 
 `secrets grant` lets one stream operation of a repository use a secret. The
 alias must appear in that stream's `credentials` list in `.github/beepboop.json`.
-`--stream` defaults to the only stream, and `--operation` defaults to `promote`.
+`--stream` defaults to the only stream, and `--operation` defaults to `release`.
 `--delivery runtime`, the default, makes the credentials action fetch the value
 during the run, for the granted workflow file, ref and environment. With
 `--delivery repository` or `--delivery environment`, Beepboop copies the value
-into the GitHub secret named by `--secretName` when you press **Copy latest
+into the GitHub secret named by `--secret-name` when you press **Copy latest
 value to GitHub** in the dashboard. Environment delivery also needs
 `--environment`.
 
@@ -299,10 +301,10 @@ A closed setup PR does not block a new one.
 Answer no to choose the setup yourself in the guided flow below. A proposal
 with unresolved requirements starts the guided flow directly.
 
-The guided flow asks for packages and publishing workflows. Beepboop names new
+The guided flow asks for packages and release workflows. Beepboop names new
 workflows after the selected package or the repository and writes their jobs
 and dispatch triggers. A Cargo release that updates a lockfile can use one
-workflow with a preparation job and a publishing job. Managed version PRs need
+workflow with a preparation job and a release job. Managed version PRs need
 no preparation job. For an existing workflow the CLI asks for a job only when
 it cannot tell which one publishes. You map publishing steps to packages
 explicitly.
@@ -311,7 +313,7 @@ Command prompts take Bash commands, and Beepboop writes them into one workflow
 step. Cargo and plain npm packages get editable suggested commands, and a repository with
 `uv.lock` gets `uv lock` at the end of its preparation commands. Generated npm
 targets, VS Code extensions and other package types need your own commands.
-Optional steps let you change filenames and versioning, add release groups and
+Optional steps let you change filenames and versioning, add release streams and
 pick the Actions revision. The default is the current compatible Actions
 release.
 
@@ -326,7 +328,7 @@ anything. A field without a flag keeps its proposed value, and a release option
 nobody chose stays unanswered in the setup PR:
 
 ```sh
-beepboop adopt owner/repository --promote-file release.yml \
+beepboop adopt owner/repository --release-file release.yml \
   --start-from action --version-lands via-direct-commit \
   --publish-when version-pr-merged \
   --binary tool --target linux-amd64 --target darwin-arm64
@@ -334,8 +336,8 @@ beepboop adopt owner/repository --promote-file release.yml \
 
 - `--operations` accepts JSON operation choices. A backfill has
   `"backfill": true` and `"needs": []`. It runs with
-  `beepboop runs backfill PROMOTION_ID OPERATION` for a published release.
-- `--stream` names the release group the other flags change. It is needed
+  `beepboop executions backfill RELEASE_ID OPERATION` for a published release.
+- `--stream` names the release stream the other flags change. It is needed
   when the proposal has several groups, and a new name adds a group.
 - `--package` and `--must-publish` take a package name or PURL and repeat.
   `--must-publish` defaults to the `--package` list.
@@ -345,7 +347,7 @@ beepboop adopt owner/repository --promote-file release.yml \
   `--version-pr-merge` and `--publish-when` take the values of `versionScope`,
   `startFrom`, `versionLands`, `prepare.versionPrMerge` and `publishWhen` in
   `.github/beepboop.json`, shown in completion and help.
-- `--prepare-*` and `--promote-*` set the workflow fields: `file`, `job`,
+- `--prepare-*` and `--release-*` set the workflow fields: `file`, `job`,
   `existing-triggers`, `commands`, `tag-prefix`, `publication-steps`,
   `credentials` and,
   for preparation, `binaries`. A new workflow gets the `prepare` or `publish`
@@ -354,13 +356,19 @@ beepboop adopt owner/repository --promote-file release.yml \
   `--target` (repeats) picks its targets. Without `--target`, the saved targets
   stay. A release without saved targets gets the targets every chosen binary
   can build.
-- `--version-source`, `--version-files`, `--observe`, `--needs`, `--operations`
-  and `--actions-revision` take the JSON or text the choices file uses.
+- `--version-source`, `--version-files`, `--observe`, `--publication-needs`,
+  `--operations` and `--actions-revision` take the JSON or text the choices file uses.
 
 With `--choices`, a flag replaces that one field of the file. `--plan` refuses
-setup flags. The earlier flags `--required`, `--versioning`, `--start`, `--bump`,
-`--approval`, `--prepare-triggers` and `--promote-triggers` still work with their
-earlier values and print the current flag name.
+setup flags. These flags are deprecated: `--required` (use `--must-publish`),
+`--versioning` (`--version-scope`), `--start` (`--start-from`), `--bump`
+(`--version-lands`), `--approval` (`--publish-when`), `--needs`
+(`--publication-needs`), `--prepare-triggers` (`--prepare-existing-triggers`)
+and `--release-triggers` (`--release-existing-triggers`). They still work with
+their earlier values and print the current flag name. The earlier `--promote-*`
+flags also warn and set the corresponding `--release-*` fields. Both
+`--promote-triggers` and `--promote-existing-triggers` point to
+`--release-existing-triggers`.
 
 For automation, pass a JSON choices file with `--choices choices.json` and save
 the preview with `--output setup-plan.json`. That command only previews. After
@@ -380,13 +388,16 @@ preview. The dashboard goes through the same API and validation.
 
 A choices file holds `streams` and an optional `actionsRevision`, which is a
 release tag or a full commit of the published Actions. The choices file is the
-setup API and keeps its field names and values: `versioning` is `versionScope`,
-`required` is `mustPublish`, `start` is `startFrom`, `bump` (`pr`, `commit`) is
-`versionLands`, `approval` (`required`, `merge`, `push`) is `publishWhen` and a
-workflow's `triggers` is `existingTriggers`. Each stream has these fields:
+setup API and uses the names and values of `.github/beepboop.json`. The names
+`versioning`, `required`, `start`, `bump`, `approval`, `needs` and a
+workflow's `triggers` are deprecated. They still load with their earlier values, and
+`beepboop adopt` warns for each one in a `--choices` or `--plan` file. Each
+stream has these fields:
 
-- `name`, `packages` (PURLs), `versioning` (`workspace`, `independent` or
-  `none`) and `required`.
+- `name`, `packages` (PURLs), `versionScope` (`one-for-stream`, `per-package`
+  or `none`), `mustPublish` (PURLs) and `publicationNeeds`.
+- `publishWhen`, `versionLands` and `startFrom` (`action` only), with the
+  values of `.github/beepboop.json`.
 - `versionPrMerge`: `manual`, `squash`, `merge` or `rebase`, written to
   `prepare.versionPrMerge`.
 - `versionSource`, such as `{ "kind": "tags", "prefix": "v" }`, to read the
@@ -396,19 +407,25 @@ workflow's `triggers` is `existingTriggers`. Each stream has these fields:
 - `companionModules` (PURLs), Go modules whose version tag the release also
   pushes on the release commit. Setup proposes it in its notes when a module's
   tags follow another stream's tags, and never sets it unasked.
-- `prepare` and `promote`, each a workflow choice.
+- `prepare` and `release`, each a workflow choice.
 - `observe`, a list of workflows that Beepboop watches. Each entry has `name`,
   `file`, an optional `ref` pattern and the `publications` that workflow
-  produces. An observed stream needs no `prepare` or `promote`.
+  produces. An observed stream needs no `prepare` or `release`.
 
 A workflow choice has these fields:
 
 - `file` and an optional `job`.
-- `triggers`: `review` keeps the existing triggers and reports conflicts.
-  `dispatchOnly` replaces them with Beepboop dispatch. `preserve` keeps them
-  and blocks any integration that conflicts with them. An existing workflow
-  with push or tag triggers needs `dispatchOnly`, and when it has several jobs
-  you first move the publishing job into its own workflow.
+- `existingTriggers`: what happens to the existing triggers of a workflow
+  Beepboop runs. `keep-and-report`: The workflow keeps its existing triggers.
+  Beepboop reports a trigger that conflicts with its dispatch.
+  `replace-with-dispatch`: Beepboop replaces the workflow's existing triggers
+  with its own dispatch. `keep-and-block-conflicts`: The workflow keeps its
+  existing triggers. Beepboop blocks the setup when a trigger cannot work with
+  its dispatch. These sentences come from
+  [`packages/domain/src/setup-terms.ts`](../packages/domain/src/setup-terms.ts).
+  An existing workflow with push or tag triggers needs `replace-with-dispatch`,
+  and when it has several jobs you first move the release job into its own
+  workflow.
 - `commands`, the Bash commands for the generated step.
 - `publicationSteps`, which maps PURLs to the IDs of the steps that publish
   them. A workflow that already reports through Beepboop needs no new mappings.
@@ -418,4 +435,4 @@ A workflow choice has these fields:
 - `binaries`, Go or Cargo builds for the release assets.
 
 A preview with unresolved trigger conflicts stays blocked until you choose
-`triggers` for that workflow.
+`existingTriggers` for that workflow.

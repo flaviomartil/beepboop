@@ -4,22 +4,23 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import type { Scope } from 'effect';
 import { Data, Effect } from 'effect';
+import type { HostFailure } from '@/host/files.ts';
+import { readJson as readHostJson } from '@/host/files.ts';
 import { runMain } from '@/host/main.ts';
 import { terminate } from '@/host/process.ts';
-import { failWith } from '@/kernel/errors/refusal.ts';
+import { awaitWith, errorMessage, failWith } from '@/kernel/errors/refusal.ts';
 import { parseWith } from '@/kernel/schema/decode.ts';
 
 export class ToolFailure
 	extends Data.TaggedError('ToolFailure')<{ readonly message: string; readonly cause?: unknown }>
 {}
 
-function message(cause: unknown): string {
-	if (cause instanceof AggregateError) return [cause.message, ...cause.errors.map(message)].join('\n');
-	return cause instanceof Error ? cause.message : String(cause);
+function toolFailure(cause: unknown): ToolFailure {
+	return new ToolFailure({ message: errorMessage(cause), cause });
 }
 
-function toolFailure(cause: unknown): ToolFailure {
-	return new ToolFailure({ message: message(cause), cause });
+function fromHost(failure: HostFailure): ToolFailure {
+	return new ToolFailure({ message: failure.message, cause: failure.cause });
 }
 
 export const refuse = failWith(text => new ToolFailure({ message: text }));
@@ -28,14 +29,12 @@ export function attempt<A>(run: () => A): Effect.Effect<A, ToolFailure> {
 	return Effect.try({ try: run, catch: toolFailure });
 }
 
-export function attemptPromise<A>(run: (signal: AbortSignal) => Promise<A>): Effect.Effect<A, ToolFailure> {
-	return Effect.tryPromise({ try: run, catch: toolFailure });
-}
+export const attemptPromise = awaitWith((message, cause) => new ToolFailure({ message, cause }));
 
 export const parse = parseWith(toolFailure);
 
 export function readJson(path: string): Effect.Effect<unknown, ToolFailure> {
-	return attemptPromise((): Promise<unknown> => Bun.file(path).json());
+	return readHostJson(path).pipe(Effect.mapError(fromHost));
 }
 
 export function readText(path: string): Effect.Effect<string | undefined, ToolFailure> {

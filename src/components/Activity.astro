@@ -1,23 +1,35 @@
 ---
 import Arrow from '@/components/Arrow.astro';
 import Time from '@/components/Time.astro';
-import { actorLabel, parseActor, runRepository } from '@/domain/audit';
-import { githubHref } from '@/publication/links.ts';
+import type { Actor } from '@/domain/audit.ts';
+import { actorLabel } from '@/domain/audit.ts';
+import { repositoryNameText } from '@/domain/repository-name.ts';
+import { githubHref } from '@/publication/domain/links.ts';
 import type { ViewOf } from '@/server/loaders.ts';
+import { auditActionLabel } from '@/server/views/activity.ts';
 
 interface Props {
 	data: ViewOf<'activity'>;
 }
 const { data } = Astro.props;
+const runTarget = new RegExp(
+	`^(?:https://github\\.com/)?(${repositoryNameText})`,
+);
+function runRepository(target: string): string | undefined {
+	return runTarget.exec(target)?.[1];
+}
 function activityActor(
-	value: string,
+	actor: Actor,
 	target: string,
 ): { label: string; href?: string } {
-	const actor = parseActor(value);
-	const repository = actor.kind === 'run' ? runRepository(target) : undefined;
+	const repository = actor.kind === 'action-start'
+		? actor.repository
+		: actor.kind === 'run'
+		? runRepository(target)
+		: undefined;
 	return {
 		label: actorLabel(actor),
-		...(actor.kind === 'run' && repository
+		...((actor.kind === 'run' || actor.kind === 'action-start') && repository
 			? { href: githubHref(repository, 'actions', 'runs', String(actor.runId)) }
 			: {}),
 	};
@@ -41,7 +53,7 @@ function activityActor(
 					 <td>
 						 <Time value={entry.createdAt} />
 					 </td>
-					 <td>{entry.action.replaceAll('.', ' ').replaceAll('-', ' ')}</td>
+					 <td>{auditActionLabel(entry.action)}</td>
 					 <td>
 						 {actor.label}
 						 {actor.href && (

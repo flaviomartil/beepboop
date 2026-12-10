@@ -1,37 +1,41 @@
 import type { CLIError, Out } from '@kjanat/dreamcli';
 import { Effect, Schema } from 'effect';
-import type { Look } from '@/cli/render/look';
-import { registryOf, table } from '@/cli/render/look';
-import { failure } from '@/cli/render/output';
-import type { ResponseOf, routes } from '@/contract/routes';
-import { packageLabel } from '@/domain/package-label';
-import { approvalPolicies, versionBump } from '@/domain/release-start.ts';
+import type { Look } from '@/cli/render/look.ts';
+import { registryOf, table } from '@/cli/render/look.ts';
+import { failure } from '@/cli/render/output.ts';
+import type { ResponseOf, routes } from '@/contract/routes.ts';
+import { packageLabel } from '@/domain/package-label.ts';
+import { shaSchema } from '@/domain/parsing/schema-result.ts';
+import { storedReleaseStarts } from '@/domain/release-start.ts';
 import type { AutoMergeMethod, VersionPrMerge } from '@/domain/setup-terms.ts';
 import {
-	publishWhenNames,
+	publishWhenSchema,
 	publishWhenSentences,
-	streamVersioning,
-	versionPrMerge,
+	versionLandingSchema,
+	versionPrMergeSchema,
 	versionPrMergeSentences,
+	versionScopeSchema,
 } from '@/domain/setup-terms.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
 import { decodeWith } from '@/kernel/schema/decode.ts';
-import { shaSchema } from '@/kernel/schema/result.ts';
 import type { Contract, Decoded } from '@/kernel/schema/structs.ts';
 import { looseStruct, mutableArray, mutableStruct, schemaIssues } from '@/kernel/schema/structs.ts';
 
 export const streamSchema = looseStruct({
-	versioning: Schema.Literals(streamVersioning),
+	versionScope: versionScopeSchema,
 	packages: Schema.optional(mutableArray(Schema.String)),
+	packageTags: Schema.optional(mutableArray(Schema.String)),
+	startFrom: Schema.optional(storedReleaseStarts),
 	versionSource: Schema.optional(mutableStruct({ kind: Schema.Literal('tags') })),
 	versionFiles: Schema.optional(mutableArray(Schema.Unknown)),
 	prepare: looseStruct({
 		strategy: Schema.optional(Schema.String),
 		workflow: Schema.optional(mutableStruct({ file: Schema.String })),
-		bump: Schema.optional(versionBump),
-		versionPrMerge: Schema.optional(versionPrMerge),
+		versionLands: Schema.optional(versionLandingSchema),
+		versionPrMerge: Schema.optional(versionPrMergeSchema),
 	}),
-	promote: looseStruct({
-		approval: Schema.Literals(approvalPolicies),
+	release: looseStruct({
+		publishWhen: publishWhenSchema,
 		workflow: Schema.optional(mutableStruct({ file: Schema.String })),
 	}),
 });
@@ -57,7 +61,7 @@ export function decodeRelease<S extends Contract>(schema: S, value: unknown): Ef
 
 export interface ReleaseOptions {
 	repository?: string;
-	stream?: string;
+	stream?: StreamName;
 	version?: string;
 	yes: boolean;
 	dryRun: boolean;
@@ -82,7 +86,7 @@ export function versionPrMergeOf(
 
 interface ReleasePreview {
 	repository: { name: string; defaultBranch: string };
-	stream: string;
+	stream: StreamName;
 	config: Decoded<typeof streamSchema>;
 	summary: Decoded<typeof summarySchema>;
 	plan: ResponseOf<typeof routes.releasesPlan>;
@@ -97,11 +101,11 @@ interface ReleasePreview {
 export function printPreview(out: Out, look: Look, preview: ReleasePreview): void {
 	const { repository, stream: selected, config: stream, summary, plan, release } = preview;
 	const { started, pending, direct, committing, merging } = preview;
-	const policy = stream.promote.approval;
+	const { publishWhen } = stream.release;
 	const after = committing
 		? `After Beepboop commits it to ${repository.defaultBranch}`
 		: 'After the version PR merges';
-	const publishing = `\`publishWhen: ${publishWhenNames[policy]}\`: ${publishWhenSentences[policy]}`;
+	const publishing = `\`publishWhen: ${publishWhen}\`: ${publishWhenSentences[publishWhen]}`;
 	out.log(
 		look.heading(
 			`Release ${look.pkg(repository.name)} / ${selected} → ${look.version(summary.version)}`,
@@ -143,7 +147,7 @@ export function printPreview(out: Out, look: Look, preview: ReleasePreview): voi
 	else if (!pending) {
 		out.log(
 			`${repository.defaultBranch} already carries ${look.version(summary.version)}. ${
-				started ? 'Starting publishes it.' : 'This creates its publication run.'
+				started ? 'Starting publishes it.' : 'This creates its release execution.'
 			}`,
 		);
 	}

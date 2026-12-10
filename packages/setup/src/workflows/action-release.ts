@@ -1,16 +1,17 @@
 import { Result } from 'effect';
-import { object } from '@/discovery/managers/manifest-editing.ts';
+import { object } from '@/discovery/domain/managers/manifest-editing.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
-import { yaml } from '@/kernel/parse/yaml.ts';
-import type { SetupPlan } from '@/setup/types.ts';
+import { githubActionsYaml } from '@/domain/parsing/yaml.ts';
+import type { SetupPlan } from '@/domain/setup-plan.ts';
+import { rootPackageManifestFields } from '@/setup/workflows/root-package-manifest.ts';
 
 /** Entry points are a starting list; owners add chunks, licenses and runtime assets. */
-export function actionReleaseOffer(snapshot: Snapshot): SetupPlan['actionRelease'] {
+export function actionReleaseOffer(snapshot: Snapshot): SetupPlan['actionReleaseOffer'] {
 	const manifests = snapshot.paths.filter(path => /(?:^|\/)action\.ya?ml$/.test(path)).sort();
 	if (!manifests.length) return undefined;
 	const files = new Set<string>();
 	for (const path of manifests) {
-		const parsed = yaml(snapshot.files[path] ?? '');
+		const parsed = githubActionsYaml(snapshot.files[path] ?? '');
 		if (Result.isFailure(parsed)) continue;
 		const runs = object(parsed.success.runs);
 		if (typeof runs.using !== 'string' || !/^node\d+$/.test(runs.using)) continue;
@@ -30,19 +31,18 @@ export function actionReleaseOffer(snapshot: Snapshot): SetupPlan['actionRelease
 		}
 	}
 	let commands = '';
-	try {
-		const manifest = object(JSON.parse(snapshot.files['package.json'] ?? '{}'));
-		if (typeof object(manifest.scripts).build === 'string') {
-			const manager = String(manifest.packageManager ?? '').split('@')[0];
-			if (manager === 'bun') commands = 'bun install --frozen-lockfile\nbun run build';
-			else if (manager === 'pnpm') commands = 'pnpm install --frozen-lockfile\npnpm run build';
-			else if (manager === 'yarn') {
-				commands = /^yarn@1(?:\.|$)/.test(String(manifest.packageManager))
-					? 'yarn install --frozen-lockfile\nyarn build'
-					: 'yarn install --immutable\nyarn build';
-			} else if (manager === 'npm' || snapshot.paths.includes('package-lock.json')) commands = 'npm ci\nnpm run build';
-		}
-	} catch { /* Invalid package metadata is reported by discovery. */ }
+	const manifest = rootPackageManifestFields(snapshot);
+	if (manifest.scripts?.build !== undefined) {
+		const packageManager = manifest.packageManager ?? '';
+		const manager = packageManager.split('@')[0];
+		if (manager === 'bun') commands = 'bun install --frozen-lockfile\nbun run build';
+		else if (manager === 'pnpm') commands = 'pnpm install --frozen-lockfile\npnpm run build';
+		else if (manager === 'yarn') {
+			commands = /^yarn@1(?:\.|$)/.test(packageManager)
+				? 'yarn install --frozen-lockfile\nyarn build'
+				: 'yarn install --immutable\nyarn build';
+		} else if (manager === 'npm' || snapshot.paths.includes('package-lock.json')) commands = 'npm ci\nnpm run build';
+	}
 	const entries = [...files].sort();
 	return { manifests, files: entries, missing: entries.filter(path => !snapshot.paths.includes(path)), commands };
 }

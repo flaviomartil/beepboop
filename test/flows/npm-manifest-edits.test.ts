@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import { discover } from '@/discovery/discover.ts';
+import { discover } from '@/discovery/domain/discover.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
+import { fileSource } from '@/domain/version-tags.ts';
 import { npmManager } from '@/publication/registries/npm.ts';
 import { planRelease } from '@/release/domain/planning/managers.ts';
 
@@ -43,7 +44,9 @@ test('an npm manifest without a version gets one line and keeps the rest of its 
 	const { editVersion } = npmManager;
 	if (!editVersion) throw new Error('the npm adapter edits versions');
 	const edit = (before: string) =>
-		Effect.runPromise(editVersion({ source: 'package.json#version', before, version: '2.0.0', packages: [] }));
+		Effect.runPromise(
+			editVersion({ source: fileSource('package.json', 'version'), before, version: '2.0.0', packages: [] }),
+		);
 	expect(await edit('{\n\t"name": "a",\n\t"files": ["a", "b"]\n}\n')).toBe(
 		'{\n\t"name": "a",\n\t"version": "2.0.0",\n\t"files": ["a", "b"]\n}\n',
 	);

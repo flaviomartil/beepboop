@@ -1,6 +1,7 @@
 import { Context, Effect, Layer } from 'effect';
-import { fromPromise, toDomainError } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { toDomainError } from '@/domain/problems/classify.ts';
+import type { ApiError } from '@/domain/problems/domain-error.ts';
+import { DomainError, messageOf } from '@/domain/problems/domain-error.ts';
 import { parseWith } from '@/kernel/schema/decode.ts';
 import type { Contract, Decoded } from '@/kernel/schema/structs.ts';
 
@@ -29,17 +30,34 @@ export interface Sql {
 	readonly batch: (statements: SqlStatement[]) => Effect.Effect<unknown[], DomainError>;
 }
 
+const d1Failure = /^D1_ERROR\b/;
+const d1Unavailable: ApiError = { code: 'upstream', service: 'd1', retryable: true };
+
+function d1Error(error: unknown): DomainError {
+	return error instanceof Error && d1Failure.test(error.message)
+		? new DomainError({
+			problem: d1Unavailable,
+			message: messageOf(d1Unavailable),
+			detail: error.message,
+			cause: error,
+		})
+		: toDomainError(error);
+}
+
+function d1<A>(run: () => Promise<A>): Effect.Effect<A, DomainError> {
+	return Effect.tryPromise({ try: run, catch: d1Error });
+}
+
 export function sql(db: SqlDatabase | Sql): Sql {
 	if ('statement' in db) return db;
 	const statement = (query: string, ...values: unknown[]) =>
 		values.length ? db.prepare(query).bind(...values) : db.prepare(query);
 	return {
 		statement,
-		first: (query, ...values) => fromPromise(() => statement(query, ...values).first()),
-		all: (query, ...values) =>
-			fromPromise(() => statement(query, ...values).all()).pipe(Effect.map(result => result.results)),
-		run: (query, ...values) => fromPromise(() => statement(query, ...values).run()),
-		batch: statements => fromPromise(() => db.batch(statements)),
+		first: (query, ...values) => d1(() => statement(query, ...values).first()),
+		all: (query, ...values) => d1(() => statement(query, ...values).all()).pipe(Effect.map(result => result.results)),
+		run: (query, ...values) => d1(() => statement(query, ...values).run()),
+		batch: statements => d1(() => db.batch(statements)),
 	};
 }
 
@@ -52,24 +70,43 @@ export function optionalColumn<S extends Contract, T>(
 	return row => row === null ? Effect.undefined : parse(schema, row).pipe(Effect.map(pick));
 }
 
+const documentKeys: {
+	readonly setup_documents: 'repository_id';
+	readonly authenticators: 'id';
+	readonly grants: 'id';
+} = {
+	setup_documents: 'repository_id',
+	authenticators: 'id',
+	grants: 'id',
+};
+export type DocumentTable = keyof typeof documentKeys;
+interface UpsertedColumns {
+	readonly setup_documents: { readonly repository_id: number };
+	readonly grants: { readonly id: string; readonly alias: string; readonly repository_id: number };
+}
+
 export function replaceDocument(
 	db: Sql,
-	table: string,
-	key: string,
-	id: unknown,
+	table: DocumentTable,
+	id: string | number,
 	previous: string,
 	next: unknown,
 ): Effect.Effect<SqlResult, DomainError> {
-	return db.run(`UPDATE ${table} SET document=? WHERE ${key}=? AND document=?`, JSON.stringify(next), id, previous);
+	return db.run(
+		`UPDATE ${table} SET document=? WHERE ${documentKeys[table]}=? AND document=?`,
+		JSON.stringify(next),
+		id,
+		previous,
+	);
 }
 
-export function upsertDocument(
+export function upsertDocument<T extends keyof UpsertedColumns>(
 	db: Sql,
-	table: string,
-	key: string,
-	columns: Record<string, unknown>,
+	table: T,
+	columns: UpsertedColumns[T],
 	document: unknown,
 ): Effect.Effect<void, DomainError> {
+	const key = documentKeys[table];
 	const names = [...Object.keys(columns), 'document'];
 	const updates = names.filter(name => name !== key).map(name => `${name}=excluded.${name}`);
 	return db.run(
@@ -81,7 +118,7 @@ export function upsertDocument(
 	).pipe(Effect.asVoid);
 }
 
-export class Database extends Context.Service<Database, Sql>()('beepboop/Database') {}
+export class Database extends Context.Service<Database, Sql>()('beepboopbot/persistence/Database') {}
 
 export function databaseLayer(db: SqlDatabase): Layer.Layer<Database> {
 	return Layer.succeed(Database, sql(db));

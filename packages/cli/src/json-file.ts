@@ -1,6 +1,6 @@
 import type { CLIError } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
-import { failure } from '@/cli/render/output';
+import { failure } from '@/cli/render/output.ts';
 
 export function readJson(path: string): Effect.Effect<unknown, CLIError> {
 	return Effect.tryPromise({

@@ -1,27 +1,31 @@
 import { Clock, Effect } from 'effect';
-import { startLabels } from '@/domain/release-start.ts';
-import type { ReadyRepository } from '@/domain/repository';
-import { publishWhenNames, publishWhenSentences } from '@/domain/setup-terms.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { prepareOperation } from '@/domain/release-operation.ts';
+import { startOriginLabels } from '@/domain/release-start.ts';
+import type { ReadyRepository } from '@/domain/repository.ts';
+import { defaultPublishWhen, publishWhenSentences } from '@/domain/setup-terms.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
 import { createExecution } from '@/release/domain/execution/execution.ts';
-import type { Execution, ReleasePlan, ReleaseStarted } from '@/release/domain/execution/types.ts';
+import type { ExecutionTrigger } from '@/release/domain/execution/trigger.ts';
+import type { Execution, PreparationPlan, ReleaseStarted } from '@/release/domain/execution/types.ts';
 import { executionId, planIdentity } from '@/release/domain/identity-keys.ts';
-import type { ReleaseSetPlan } from '@/release/domain/planning/plan.ts';
 
 export function preparationBody(execution: Pick<Execution, 'configuration' | 'stream' | 'started'>): string {
 	const { started } = execution;
 	if (started) {
-		return `Started from ${startLabels[started.via]}. Merging this PR publishes the release, and nothing asks again.`;
+		return `Started from ${
+			startOriginLabels[started.via]
+		}. Merging this PR publishes the release, and nothing asks again.`;
 	}
-	const policy = execution.configuration.streams[execution.stream]?.promote.approval ?? 'required';
-	return `\`publishWhen: ${publishWhenNames[policy]}\`: ${publishWhenSentences[policy]}`;
+	const publishWhen = execution.configuration.streams[execution.stream]?.release.publishWhen ?? defaultPublishWhen;
+	return `\`publishWhen: ${publishWhen}\`: ${publishWhenSentences[publishWhen]}`;
 }
 
 export function createReleasePreparation(
 	repository: ReadyRepository,
-	stream: string,
-	plan: ReleasePlan | ReleaseSetPlan,
+	stream: StreamName,
+	plan: PreparationPlan,
 	started?: ReleaseStarted,
 ): Effect.Effect<Execution, DomainError> {
 	return Effect.gen(function*() {
@@ -29,24 +33,24 @@ export function createReleasePreparation(
 			return yield* createManagedPreparation(repository, stream, plan, started);
 		}
 		if (plan.sourceSha !== repository.sha) return yield* precondition('Preparation source is not available');
-		const identity = yield* planIdentity(plan, repository);
+		const identity = yield* planIdentity(plan, repository, stream);
 		const execution = yield* createExecution(repository, {
 			stream,
-			operation: 'prepare',
-			eventId: `plan:${identity}`,
+			operation: prepareOperation,
+			trigger: { kind: 'plan', planId: identity },
 			sourceSha: repository.sha,
-			version: 'version' in plan ? plan.version : undefined,
+			version: plan._tag === 'Release' ? plan.version : undefined,
 		});
-		execution.plan = structuredClone(plan);
+		execution.preparation = { _tag: 'Delegated', plan: structuredClone(plan) };
 		if (started) execution.started = started;
 		return execution;
 	});
 }
 
-export function createManagedPreparation(
+function createManagedPreparation(
 	repository: ReadyRepository,
-	stream: string,
-	plan: ReleasePlan | ReleaseSetPlan,
+	stream: StreamName,
+	plan: PreparationPlan,
 	started?: ReleaseStarted,
 ): Effect.Effect<Execution, DomainError> {
 	return Effect.gen(function*() {
@@ -61,10 +65,10 @@ export function createManagedPreparation(
 			);
 		}
 		if (!plan.edits.length) return yield* precondition('Preparation has no edits');
-		const identity = yield* planIdentity(plan, repository);
-		const eventId = `plan:${identity}`;
-		const id = yield* executionId(repository.id, stream, 'prepare', eventId);
-		const versions = 'version' in plan
+		const identity = yield* planIdentity(plan, repository, stream);
+		const trigger: ExecutionTrigger = { kind: 'plan', planId: identity };
+		const id = yield* executionId(repository.id, stream, prepareOperation, trigger);
+		const versions = plan._tag === 'Release'
 			? plan.version
 			: plan.groups.map(group => `${group.id} ${group.version}`).join(', ');
 		const execution: Execution = {
@@ -73,13 +77,13 @@ export function createManagedPreparation(
 			repositoryId: repository.id,
 			repository: repository.name,
 			stream,
-			operation: 'prepare',
-			eventId,
+			operation: prepareOperation,
+			trigger,
 			configuration: structuredClone(configuration),
 			configurationSha: repository.sha,
 			presetShas: { ...repository.presetShas },
 			sourceSha: plan.sourceSha,
-			...('version' in plan ? { version: plan.version } : {}),
+			...(plan._tag === 'Release' ? { version: plan.version } : {}),
 			state: 'ready',
 			dependencies: [],
 			attempts: 0,
@@ -87,8 +91,8 @@ export function createManagedPreparation(
 			artifacts: [],
 			createdAt: clock.currentTimeMillisUnsafe(),
 			updatedAt: clock.currentTimeMillisUnsafe(),
-			managed: {
-				kind: 'prepare',
+			preparation: {
+				_tag: 'Managed',
 				plan: structuredClone(plan),
 				branch: `release/${stream}/${identity}`,
 				title: `chore(release): prepare ${versions}`,

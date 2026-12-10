@@ -5,18 +5,18 @@ import {
 	verifyAuthenticationResponse,
 	verifyRegistrationResponse,
 } from '@simplewebauthn/server';
-import { Effect, Schema, SchemaGetter } from 'effect';
-import type { AuthenticatorStore, SavedCredential, StoredCredential } from '@/auth/adapters/d1/authenticators.ts';
-import type { SessionStore } from '@/auth/adapters/d1/sessions.ts';
+import { Duration, Effect, Schema, SchemaGetter } from 'effect';
+import type { AuthenticatorStore, SavedAuthenticator, StoredAuthenticator } from '@/auth/adapters/d1/authenticators.ts';
+import type { EphemeralDocumentStore } from '@/auth/adapters/d1/ephemeral-documents.ts';
 import { consumeElevation, grantElevation } from '@/auth/elevation.ts';
+import type { SecurityChallenge } from '@/auth/ephemeral-documents.ts';
 import type { AuthBindings } from '@/auth/service.ts';
+import { record } from '@/domain/parsing/schema-result.ts';
+import { fromPromise, fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { decodeRequest, forbidden, notFound, precondition } from '@/domain/problems/domain-error.ts';
 import { base64, bytes } from '@/kernel/crypto/base64.ts';
-import { fromJson, fromPromise, fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { decodeRequest, forbidden, precondition } from '@/kernel/errors/domain-error.ts';
-import { record } from '@/kernel/schema/result.ts';
-import type { Decoded } from '@/kernel/schema/structs.ts';
-import { mapped, mutableArray, mutableStruct, safeDecode } from '@/kernel/schema/structs.ts';
+import { mapped, mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
 
 const clientExtensionResults = Schema.Unknown.pipe(
 	Schema.decodeTo(mutableStruct({}), {
@@ -57,50 +57,46 @@ const authenticationResponse: Schema.Codec<AuthenticationResponseJSON, unknown> 
 });
 
 export function enrollmentRefusal(register: boolean, enrolled: number): string | undefined {
-	return !register && enrolled === 0 ? 'Enroll a security key first.' : undefined;
+	return !register && enrolled === 0 ? 'Enroll an authenticator first.' : undefined;
 }
 
-const challengeFields = { subject: Schema.String, challenge: Schema.String };
-const registrationFields = { ...challengeFields, label: Schema.optional(Schema.String) };
-const securityChallenge = Schema.Union([
-	mutableStruct({ kind: Schema.Literal('authenticate'), ...challengeFields }),
-	mutableStruct({ kind: Schema.Literal('register-initial'), ...registrationFields }),
-	mutableStruct({ kind: Schema.Literal('register-additional'), ...registrationFields }),
-]);
-type SecurityChallenge = Decoded<typeof securityChallenge>;
 type RegistrationChallenge = Exclude<SecurityChallenge, { kind: 'authenticate' }>;
-type SecurityRequest = { kind: 'authenticate' } | {
-	kind: 'register';
-	label?: string | undefined;
-	proof?: string | undefined;
-};
+export type SecurityRequest =
+	| { readonly kind: 'authenticate' }
+	| { readonly kind: 'register'; readonly label?: string | undefined; readonly proof?: string | undefined };
+
+export const securityChallengeLifetime = Duration.minutes(2);
 
 export class Authenticators {
-	private readonly sessions: SessionStore;
+	private readonly documents: EphemeralDocumentStore;
 	private readonly store: AuthenticatorStore;
-	constructor(private env: AuthBindings, store: AuthenticatorStore, sessions: SessionStore) {
-		this.sessions = sessions;
+	constructor(private env: AuthBindings, store: AuthenticatorStore, documents: EphemeralDocumentStore) {
+		this.documents = documents;
 		this.store = store;
 	}
-	private saved(subject: string): Effect.Effect<StoredCredential[], DomainError> {
+	private saved(subject: string): Effect.Effect<StoredAuthenticator[], DomainError> {
 		return this.store.saved(subject);
 	}
-	private credentials(subject: string): Effect.Effect<SavedCredential[], DomainError> {
-		return this.saved(subject).pipe(Effect.map(entries => entries.map(entry => entry.credential)));
+	private authenticators(subject: string): Effect.Effect<SavedAuthenticator[], DomainError> {
+		return this.saved(subject).pipe(Effect.map(entries => entries.map(entry => entry.authenticator)));
 	}
 	options(
 		subject: string,
 		request: SecurityRequest,
 	): Effect.Effect<{ id: string; options: unknown }, DomainError> {
 		return Effect.gen({ self: this }, function*() {
-			const credentials = yield* this.credentials(subject);
+			const authenticators = yield* this.authenticators(subject);
 			const register = request.kind === 'register';
-			const kind = !register ? 'authenticate' : credentials.length === 0 ? 'register-initial' : 'register-additional';
+			const kind = !register
+				? 'authenticate'
+				: authenticators.length === 0
+				? 'register-initial'
+				: 'register-additional';
 			if (request.kind === 'register' && kind === 'register-additional') {
 				yield* this.consume(subject, request.proof ?? '');
 			}
 			const rpID = new URL(this.env.APPLICATION_ORIGIN).hostname;
-			const refusal = enrollmentRefusal(register, credentials.length);
+			const refusal = enrollmentRefusal(register, authenticators.length);
 			if (refusal) return yield* precondition(refusal);
 			const options = register
 				? yield* fromPromise(() =>
@@ -109,7 +105,7 @@ export class Authenticators {
 						rpName: 'Beepboop',
 						userName: subject,
 						userID: new TextEncoder().encode(subject),
-						excludeCredentials: credentials.map((c) => ({ id: c.id })),
+						excludeCredentials: authenticators.map(authenticator => ({ id: authenticator.id })),
 						authenticatorSelection: {
 							authenticatorAttachment: 'cross-platform',
 							userVerification: 'required',
@@ -123,7 +119,10 @@ export class Authenticators {
 					generateAuthenticationOptions({
 						rpID,
 						userVerification: 'required',
-						allowCredentials: credentials.map((c) => ({ id: c.id, transports: c.transports })),
+						allowCredentials: authenticators.map(authenticator => ({
+							id: authenticator.id,
+							transports: authenticator.transports,
+						})),
 					})
 				);
 			const id = crypto.randomUUID();
@@ -133,7 +132,7 @@ export class Authenticators {
 				...(request.kind === 'register' && request.label !== undefined ? { label: request.label.slice(0, 80) } : {}),
 				challenge: options.challenge,
 			};
-			yield* this.sessions.open('security-challenge', id, challenge, 120000);
+			yield* this.documents.open('security-challenge', id, challenge, securityChallengeLifetime);
 			return { id, options };
 		});
 	}
@@ -163,11 +162,17 @@ export class Authenticators {
 			) {
 				return yield* precondition('A physical security key is required');
 			}
-			const c = result.registrationInfo.credential;
-			const document = JSON.stringify({ ...c, label: challenge.label, publicKey: base64(c.publicKey) });
+			const registered = result.registrationInfo.credential;
+			const authenticator: SavedAuthenticator = {
+				id: registered.id,
+				publicKey: base64(registered.publicKey),
+				counter: registered.counter,
+				...(registered.transports === undefined ? {} : { transports: registered.transports }),
+				...(challenge.label === undefined ? {} : { label: challenge.label }),
+			};
 			const insert = challenge.kind === 'register-initial'
-				? this.store.enrollInitial(c.id, subject, document)
-				: this.store.enroll(c.id, subject, document);
+				? this.store.enrollInitial(subject, authenticator)
+				: this.store.enroll(subject, authenticator);
 			if ((yield* insert).meta.changes !== 1) {
 				return yield* precondition('Initial key was already enrolled; authenticate with the existing key');
 			}
@@ -176,18 +181,15 @@ export class Authenticators {
 	}
 	verify(subject: string, id: string, response: unknown): Effect.Effect<{ proof?: string }, DomainError> {
 		return Effect.gen({ self: this }, function*() {
-			const document = yield* this.sessions.take(id);
-			if (document === undefined) return yield* forbidden('Challenge expired');
-			const parsedChallenge = safeDecode(securityChallenge, yield* fromJson(document));
-			if (!parsedChallenge.success) return yield* forbidden('Challenge expired; request a new security-key challenge');
-			const challenge = parsedChallenge.data;
+			const challenge = yield* this.documents.take('security-challenge', id);
+			if (challenge === undefined) return yield* forbidden('Challenge expired; request a new authenticator challenge');
 			if (challenge.subject !== subject) return yield* forbidden('Challenge subject mismatch');
 			const rpID = new URL(this.env.APPLICATION_ORIGIN).hostname;
 			if (challenge.kind !== 'authenticate') return yield* this.register(subject, challenge, response, rpID);
 			const responseId = (yield* Effect.fromResult(record(response))).id;
-			const stored = (yield* this.saved(subject)).find((entry) => entry.credential.id === responseId);
+			const stored = (yield* this.saved(subject)).find(entry => entry.authenticator.id === responseId);
 			if (!stored) return yield* precondition('Unknown authenticator');
-			const saved = stored.credential;
+			const saved = stored.authenticator;
 			const parsed = yield* decodeRequest(authenticationResponse, response);
 			const expectedChallenge = challenge.challenge;
 			const publicKey = yield* fromSync(() => bytes(saved.publicKey));
@@ -207,16 +209,27 @@ export class Authenticators {
 				counter: result.authenticationInfo.newCounter,
 			});
 			if (update.meta.changes !== 1) return yield* precondition('Authenticator changed during verification');
-			return { proof: yield* grantElevation(this.sessions, subject) };
+			return { proof: yield* grantElevation(this.documents, subject) };
 		});
 	}
 	consume(subject: string, proof: string): Effect.Effect<void, DomainError> {
-		return consumeElevation(this.sessions, subject, proof);
+		return consumeElevation(this.documents, subject, proof);
 	}
 	list(subject: string): Effect.Effect<{ id: string; label: string }[], DomainError> {
-		return this.credentials(subject).pipe(
-			Effect.map(credentials => credentials.map((c) => ({ id: c.id, label: c.label ?? 'Security key' }))),
+		return this.authenticators(subject).pipe(
+			Effect.map(authenticators =>
+				authenticators.map(authenticator => ({ id: authenticator.id, label: authenticator.label ?? 'Authenticator' }))
+			),
 		);
+	}
+	removable(subject: string, id: string): Effect.Effect<void, DomainError> {
+		return Effect.gen({ self: this }, function*() {
+			const authenticators = yield* this.authenticators(subject);
+			if (!authenticators.some(authenticator => authenticator.id === id)) {
+				return yield* notFound('authenticator', 'Unknown authenticator', id);
+			}
+			if (authenticators.length < 2) return yield* precondition('Cannot remove the last enrolled key');
+		});
 	}
 	remove(subject: string, id: string): Effect.Effect<void, DomainError> {
 		return this.store.remove(subject, id).pipe(

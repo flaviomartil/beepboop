@@ -1,23 +1,20 @@
-import { Buffer } from 'node:buffer';
 import { Effect, Schema } from 'effect';
 import type { RunIdentity } from '@/auth/actions-oidc.ts';
-import type { RepositoryGateway } from '@/automation/gateway.ts';
 import { validDistributionArtifact } from '@/domain/distribution-validation.ts';
-import { filesFromZip, maxDirectoryEntries, maxDistributionFiles } from '@/kernel/archive/zip.ts';
-import { fromPromise, fromSync } from '@/kernel/errors/classify.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import type { DistributionFile } from '@/release/distribution/validation.ts';
+import { gitFileModes } from '@/domain/git-file-modes.ts';
+import { fromPromise, fromSync } from '@/domain/problems/classify.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import type { RepositoryGateway } from '@/github/repository-gateway.ts';
+import { sha256Hex } from '@/kernel/crypto/sha256.ts';
 import { readDistributionFile } from '@/release/distribution/validation.ts';
-
-export interface DistributionArtifact {
-	id: number;
-	digest: string;
-}
+import { filesFromZip, maxDirectoryEntries, maxDistributionFiles } from '@/release/distribution/zip.ts';
+import type { DistributionArtifact, DistributionFile } from '@/release/domain/distribution-files.ts';
 
 const manifestPath = 'beepboop-distribution.json';
+export const distributionArtifactMaximumBytes = 8 * 1024 * 1024;
 const manifestSchema = Schema.Struct({
 	version: Schema.Literal(1),
-	files: Schema.Array(Schema.Struct({ path: Schema.String, mode: Schema.Literals(['100644', '100755']) })),
+	files: Schema.Array(Schema.Struct({ path: Schema.String, mode: Schema.Literals(gitFileModes) })),
 });
 
 export function readDistributionArtifact(
@@ -73,7 +70,7 @@ export function readDistributionArtifact(
 		) return yield* precondition('Distribution artifact does not belong to this workflow run and digest');
 		const attempt = yield* gateway.read(
 			Schema.Struct({ run_started_at: Schema.String }),
-			`/repos/${identity.repository}/actions/runs/${identity.runId}/attempts/${identity.attempt}`,
+			`/repos/${identity.repository}/actions/runs/${identity.runId}/attempts/${identity.runAttempt}`,
 			token,
 		);
 		const createdAt = Date.parse(metadata.created_at), startedAt = Date.parse(attempt.run_started_at);
@@ -85,12 +82,17 @@ export function readDistributionArtifact(
 			`/repos/${identity.repository}/actions/runs/${identity.runId}`,
 			token,
 		);
-		if (currentRun.run_attempt !== identity.attempt) {
+		if (currentRun.run_attempt !== identity.runAttempt) {
 			return yield* precondition('Distribution artifact belongs to a different workflow attempt');
 		}
-		const bytes = yield* gateway.downloadWorkflowArtifact(identity.repository, artifact.id, token);
-		const hash = yield* fromPromise(() => crypto.subtle.digest('SHA-256', new Uint8Array(bytes)));
-		if (Buffer.from(hash).toString('hex') !== artifact.digest) {
+		const bytes = yield* gateway.downloadWorkflowArtifact(
+			identity.repository,
+			artifact.id,
+			token,
+			distributionArtifactMaximumBytes,
+		);
+		const hash = yield* fromPromise(() => sha256Hex(new Uint8Array(bytes)));
+		if (hash !== artifact.digest) {
 			return yield* precondition('Distribution artifact digest mismatch');
 		}
 		const entries = yield* fromSync(() => filesFromZip(bytes));

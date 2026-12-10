@@ -7,8 +7,10 @@ import { virtualTime } from '@root/test/support/time.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { Automation } from '@/automation/service';
+import { Automation } from '@/automation/service.ts';
+import type { PublicRepositoryJsonFile } from '@/domain/preset.ts';
+import { parsePresetReference, presetFile } from '@/domain/preset.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
 
 let world: World;
 let presets: Repository;
@@ -23,8 +25,14 @@ eachWorld(created => {
 	presets = world.github.create('octo/presets', { 'release.json': jsonFile(policy) });
 });
 
+function publishedPreset(reference: string): PublicRepositoryJsonFile {
+	const parsed = parsePresetReference(reference);
+	if (parsed?.kind !== 'github') throw new Error(`Expected a GitHub preset reference: ${reference}`);
+	return presetFile(parsed);
+}
+
 function load(reference = 'github>octo/presets:release') {
-	return world.run(Automation.use(service => service.gateway.preset(reference)));
+	return world.run(Automation.use(service => service.gateway.publicJsonFile(publishedPreset(reference))));
 }
 
 function exchanges(mark: number, host?: string): string[] {
@@ -154,7 +162,7 @@ test('ref discovery that stalls for 10 seconds falls back to the API', async () 
 		}));
 	const mark = world.network.mark();
 	const loaded = await virtualTime(
-		new RepositoryGateway(world.env, ownerId).preset('github>octo/presets:release'),
+		new RepositoryGateway(world.env, ownerId).publicJsonFile(publishedPreset('github>octo/presets:release')),
 	);
 	expect(loaded).toEqual({ value: policy, sha: world.github.head(presets) });
 	expect([attempts(), aborted]).toEqual([1, true]);
@@ -181,10 +189,7 @@ for (
 
 test('a preset missing from raw and from the API stays missing', async () => {
 	const mark = world.network.mark();
-	const exit = await world.run(
-		Automation.use(service => service.gateway.preset('github>octo/presets:absent')).pipe(Effect.flip),
-	);
-	expect(exit.message).toBe('Preset missing');
+	expect(await load('github>octo/presets:absent')).toBeUndefined();
 	const head = world.github.head(presets);
 	expect(exchanges(mark, 'raw.githubusercontent.com')).toEqual([
 		`raw.githubusercontent.com 404 /octo/presets/${head}/absent.json`,
@@ -192,4 +197,15 @@ test('a preset missing from raw and from the API stays missing', async () => {
 	expect(exchanges(mark, 'api.github.com')).toContain(
 		'api.github.com 404 /repos/octo/presets/contents/absent.json',
 	);
+});
+
+test('a public JSON file outside a valid repository name is refused before any request', async () => {
+	const mark = world.network.mark();
+	const refused = await world.run(
+		Automation.use(service => service.gateway.publicJsonFile({ repository: 'octo/..', path: 'release.json' })).pipe(
+			Effect.flip,
+		),
+	);
+	expect(refused.message).toBe('Invalid repository');
+	expect(exchanges(mark)).toEqual([]);
 });

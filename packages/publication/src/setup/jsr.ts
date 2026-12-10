@@ -1,10 +1,11 @@
 import { Effect } from 'effect';
-import { Secrets } from '@/credentials/vault.ts';
-import { object } from '@/discovery/managers/manifest-editing.ts';
+import { CredentialReader } from '@/credentials/vault.ts';
+import { object } from '@/discovery/domain/managers/manifest-editing.ts';
+import type { Actor } from '@/domain/audit.ts';
 import { jsrPackageNamePattern } from '@/domain/catalog.ts';
-import { toDomainError } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { domainError, upstream } from '@/kernel/errors/domain-error.ts';
+import { toDomainError } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { domainError, upstream } from '@/domain/problems/domain-error.ts';
 import { responseJson, responseText, scopedResponse } from '@/kernel/http/body.ts';
 import { Registry } from '@/publication/registries/registry.ts';
 
@@ -74,13 +75,13 @@ export function jsrTokenRefused(names: string[]): DomainError {
 export function setUpJsrPackages(
 	ids: Iterable<string>,
 	repository: string,
-	actor: string,
-): Effect.Effect<void, DomainError, Registry | Secrets> {
+	actor: Actor,
+): Effect.Effect<void, DomainError, Registry | CredentialReader> {
 	const names = [...new Set(ids)].flatMap(id => id.startsWith('pkg:jsr/') ? [decodeURIComponent(id.slice(8))] : []);
 	if (!names.length) return Effect.void;
 	return Effect.gen(function*() {
-		const secrets = yield* Secrets;
-		const token = yield* secrets.reveal(jsrTokenAlias, actor).pipe(
+		const credentials = yield* CredentialReader;
+		const token = yield* credentials.reveal(jsrTokenAlias, actor).pipe(
 			Effect.catchIf(error => error.problem.code !== 'upstream', () => Effect.fail(jsrTokenRefused(names))),
 		);
 		for (const name of names) yield* setUpJsrPackage(name, repository, token);

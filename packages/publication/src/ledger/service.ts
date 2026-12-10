@@ -1,12 +1,16 @@
 import { Clock, Context, Effect, Layer } from 'effect';
 import type { RunExpectation, RunIdentity } from '@/auth/actions-oidc.ts';
+import { registryLabel } from '@/domain/catalog.ts';
 import type { Inventory, Package } from '@/domain/inventory.ts';
-import { packageId, parseReleaseIdentity } from '@/domain/package-identity.ts';
-import { toDomainError } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { packageId, parseIdentityUpgradingLegacyTypes } from '@/domain/package-identity.ts';
+import { toDomainError } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import type { ClaimStep, NextStep, PublishReport, ReportStep } from '@/domain/publication-ledger-protocol.ts';
+import { publicationDependencyCycle } from '@/domain/publication-order.ts';
 import { parseRetryAfter } from '@/kernel/http/http-date.ts';
-import type { ClaimStep, NextStep, PublishReport, ReportStep } from '@/publication/contract.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
+import type { PublishKind } from '@/publication/domain/publish-kinds.ts';
 import type { Ledger, LedgerRecord } from '@/publication/ledger.ts';
 import {
 	availability,
@@ -17,17 +21,16 @@ import {
 	pacedPublication,
 	publicationOf,
 	publish,
+	publishKindOf,
 	rateLimit,
-	registries,
 	released,
-	reservation,
 	reuse,
+	runHolder,
 	view,
 } from '@/publication/ledger.ts';
 import type { LedgerExecution } from '@/publication/ledger-plan.ts';
 import { dependencyBlocker, planLedger, publicationDeadlock } from '@/publication/ledger-plan.ts';
-import type { Publication } from '@/publication/publication.ts';
-import type { PacedManager, PublishKind } from '@/publication/publish-pace.ts';
+import type { PacedManager } from '@/publication/publish-pace.ts';
 import { PublishPacing, paced } from '@/publication/publish-pace.ts';
 import type { CheckOutcome } from '@/publication/registries/outcome.ts';
 import { verifiedPublication } from '@/publication/registries/verification.ts';
@@ -107,14 +110,14 @@ export class PublicationLedger extends Context.Service<PublicationLedger, {
 					_tag: 'SameRun',
 					mismatch: 'Publication identity mismatch',
 				});
-				return { execution, holder: `${identity.runId}:${identity.attempt}` };
+				return { execution, holder: runHolder(identity.runId, identity.runAttempt) };
 			});
 			const recordPublication = Effect.fnUntraced(function*(
 				executionId: string,
 				record: LedgerRecord,
 				publication: Publication,
 			) {
-				const identity = yield* Effect.fromResult(parseReleaseIdentity(record.purl)).pipe(
+				const identity = yield* Effect.fromResult(parseIdentityUpgradingLegacyTypes(record.purl)).pipe(
 					Effect.mapError(toDomainError),
 				);
 				yield* store.recordPublication(executionId, { ...publication, identity });
@@ -168,7 +171,7 @@ export class PublicationLedger extends Context.Service<PublicationLedger, {
 				return record ? Effect.succeed(record) : Effect.fail(precondition(`${purl} is not in this execution's plan`));
 			};
 			const probe = (execution: LedgerOwner, record: LedgerRecord): Effect.Effect<Publication, DomainError> =>
-				Effect.fromResult(parseReleaseIdentity(record.purl)).pipe(
+				Effect.fromResult(parseIdentityUpgradingLegacyTypes(record.purl)).pipe(
 					Effect.mapError(toDomainError),
 					Effect.flatMap(identity => {
 						const publication: Publication = {
@@ -198,7 +201,7 @@ export class PublicationLedger extends Context.Service<PublicationLedger, {
 				if (found.outcome === 'failed') {
 					return settled(
 						ledger,
-						fail(record, holder, `${registries[record.manager]} has a different ${label(record)}`, true, now),
+						fail(record, holder, `${registryLabel(record.manager)} has a different ${label(record)}`, true, now),
 					);
 				}
 				return Effect.undefined;
@@ -211,7 +214,7 @@ export class PublicationLedger extends Context.Service<PublicationLedger, {
 				held: PublishKind | undefined,
 			) {
 				const inventory = yield* store.inventory(repositoryId);
-				const kind = held ?? reservation(inventory?.packages.find(matches)?.publicationStatus);
+				const kind = held ?? publishKindOf(inventory?.packages.find(matches)?.publicationStatus);
 				const allowedAt = yield* pacing.reserve(manager, kind, reservationId);
 				return { kind, allowedAt };
 			});
@@ -248,7 +251,7 @@ export class PublicationLedger extends Context.Service<PublicationLedger, {
 							executions,
 							now,
 						);
-						if (cycle) return yield* precondition(`Publication dependency cycle at ${cycle.id}`);
+						if (cycle) return yield* precondition(publicationDependencyCycle(cycle.id));
 					}
 					return wait
 						? { kind: 'wait' as const, ...wait }
@@ -292,7 +295,7 @@ export class PublicationLedger extends Context.Service<PublicationLedger, {
 							return {
 								kind: 'wait' as const,
 								until: now + unconfirmedRetry,
-								reason: `${registries[record.manager]} could not confirm whether it has ${label(record)}`,
+								reason: `${registryLabel(record.manager)} could not confirm whether it has ${label(record)}`,
 							};
 						}
 						if (paced(record.manager)) {
@@ -301,11 +304,11 @@ export class PublicationLedger extends Context.Service<PublicationLedger, {
 								record.manager,
 								pkg => packageId(pkg) === record.id,
 								`${execution.id}:${record.id}`,
-								record.reservation,
+								record.publishKind,
 							);
-							if (!record.reservation || slot.allowedAt > (record.notBefore ?? 0)) {
-								const notBefore = record.reservation ? Math.max(record.notBefore ?? 0, slot.allowedAt) : slot.allowedAt;
-								record = { ...record, reservation: slot.kind, notBefore };
+							if (!record.publishKind || slot.allowedAt > (record.notBefore ?? 0)) {
+								const notBefore = record.publishKind ? Math.max(record.notBefore ?? 0, slot.allowedAt) : slot.allowedAt;
+								record = { ...record, publishKind: slot.kind, notBefore };
 								yield* settleRecord(ledger, record);
 							}
 							const until = record.notBefore ?? 0;
@@ -314,7 +317,9 @@ export class PublicationLedger extends Context.Service<PublicationLedger, {
 								return {
 									kind: 'wait' as const,
 									until,
-									reason: `${registries[record.manager]} allows ${label(record)} at ${new Date(until).toISOString()}`,
+									reason: `${registryLabel(record.manager)} allows ${label(record)} at ${
+										new Date(until).toISOString()
+									}`,
 								};
 							}
 						}

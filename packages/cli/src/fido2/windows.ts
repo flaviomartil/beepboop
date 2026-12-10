@@ -2,8 +2,8 @@ import type { Pointer } from 'bun:ffi';
 import { dlopen, FFIType, ptr, read, toArrayBuffer } from 'bun:ffi';
 import type { Scope } from 'effect';
 import { Effect } from 'effect';
-import type { Assertion, AssertionRequest, Authenticator, SecurityKeyError } from '@/cli/fido2/types';
-import { refuseSecurityKey, securityKeyFailure } from '@/cli/fido2/types';
+import type { Assertion, AssertionRequest, Authenticator, SecurityKeyError } from '@/cli/fido2/types.ts';
+import { refuseSecurityKey, securityKeyFailure } from '@/cli/fido2/types.ts';
 
 const CLIENT_DATA_VERSION = 1;
 const CREDENTIAL_VERSION = 1;

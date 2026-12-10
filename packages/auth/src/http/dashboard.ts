@@ -1,35 +1,40 @@
-import { Effect } from 'effect';
+import { Duration, Effect } from 'effect';
 import { administrator } from '@/auth/admin.ts';
 import { accessCookie, cookie, flowCookie, refreshCookie } from '@/auth/cookies.ts';
+import type { LoginFlow } from '@/auth/ephemeral-documents.ts';
 import { cliAuthRoute } from '@/auth/http/cli.ts';
 import { AuthPages } from '@/auth/pages.ts';
 import type { AuthBindings, AuthenticationDependencies } from '@/auth/service.ts';
-import { fromJson, fromPromise, recover } from '@/kernel/errors/classify.ts';
-import { decodeError } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import { logRecovered } from '@/kernel/logging/failure-log.ts';
-import { loginSecretPattern } from '@/kernel/schema/ids.ts';
-import { record, text } from '@/kernel/schema/result.ts';
+import { loginSecretPattern } from '@/auth/session-secrets.ts';
+import { text } from '@/domain/parsing/schema-result.ts';
+import { fromPromise, recover } from '@/domain/problems/classify.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { logRecovered } from '@/domain/problems/failure-log.ts';
+
+export const dashboardSignOutPath = '/auth/logout';
 
 function cookieHeader(name: string, value: string, seconds: number): string {
 	return `${name}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${seconds}`;
 }
 const refreshSeconds = 60 * 60 * 24 * 30;
-export interface SessionTokens {
+const maximumRefreshTokenLength = 4096;
+export const loginFlowLifetime = Duration.minutes(10);
+export interface DashboardSession {
 	access: string;
 	refresh: string;
 	expiresIn: number;
 }
-function sessionHeaders(tokens: SessionTokens | undefined, location?: string): Headers {
+function sessionHeaders(tokens: DashboardSession | undefined, location?: string): Headers {
 	const headers = new Headers(location === undefined ? {} : { Location: location });
 	headers.append('Set-Cookie', cookieHeader(accessCookie, tokens?.access ?? '', tokens?.expiresIn ?? 0));
 	headers.append('Set-Cookie', cookieHeader(refreshCookie, tokens?.refresh ?? '', tokens ? refreshSeconds : 0));
 	return headers;
 }
 export interface LoginCompletion {
-	consumeFlow(id: string): Effect.Effect<string | undefined, DomainError>;
-	exchange(code: string, verifier: string): Effect.Effect<SessionTokens, DomainError>;
+	consumeFlow(id: string): Effect.Effect<LoginFlow | undefined, DomainError>;
+	exchange(code: string, verifier: string): Effect.Effect<DashboardSession, DomainError>;
 	verify(access: string): Effect.Effect<string, DomainError>;
 }
 const loginFailed = Effect.fnUntraced(function*(reason: string) {
@@ -50,10 +55,11 @@ export function returnPath(value: unknown): string {
 		? `${url.pathname}${url.search}`
 		: '/';
 }
-function loginTarget(cli: unknown, target: unknown): string {
-	return typeof cli === 'string' && loginSecretPattern.test(cli)
-		? `/auth/cli/authorize?challenge=${cli}`
-		: returnPath(target);
+function cliChallengeOf(value: string | null): string | null {
+	return value !== null && loginSecretPattern.test(value) ? value : null;
+}
+function loginTarget(cliChallenge: string | null, target: unknown): string {
+	return cliChallenge === null ? returnPath(target) : `/auth/cli/authorize?challenge=${cliChallenge}`;
 }
 export function completeLogin(
 	request: Request,
@@ -62,19 +68,20 @@ export function completeLogin(
 	return Effect.gen(function*() {
 		const id = cookie(request, flowCookie);
 		if (!id) return yield* loginFailed('This sign-in link has no login attempt behind it. Cookies may be blocked.');
-		const document = yield* steps.consumeFlow(id);
-		if (!document) return new Response(null, { status: 302, headers: { Location: '/auth/login' } });
+		const flow = yield* steps.consumeFlow(id);
+		if (!flow) return new Response(null, { status: 302, headers: { Location: '/auth/login' } });
 		return yield* Effect.gen(function*() {
-			const flow = yield* Effect.fromResult(record(yield* fromJson(document)));
 			const url = new URL(request.url);
 			if (url.searchParams.get('state') !== flow.state) {
 				return new Response(null, { status: 302, headers: { Location: '/auth/login' } });
 			}
 			const code = yield* Effect.fromResult(text(url.searchParams.get('code')));
-			const verifier = yield* Effect.fromResult(text(flow.verifier));
-			const tokens = yield* steps.exchange(code, verifier);
+			const tokens = yield* steps.exchange(code, flow.verifier);
 			yield* steps.verify(tokens.access);
-			return new Response(null, { status: 302, headers: sessionHeaders(tokens, loginTarget(flow.cli, flow.return)) });
+			return new Response(null, {
+				status: 302,
+				headers: sessionHeaders(tokens, loginTarget(flow.cliChallenge, flow.return)),
+			});
 		}).pipe(recover(error => loginFailed(decodeError(error))));
 	});
 }
@@ -88,9 +95,9 @@ export function authRoute(
 		if (path.startsWith('/auth/cli/')) {
 			return yield* cliAuthRoute(request, env, request => administrator(request, env, dependencies), dependencies);
 		}
-		const renew: Effect.Effect<SessionTokens | undefined> = Effect.gen(function*() {
+		const renew: Effect.Effect<DashboardSession | undefined> = Effect.gen(function*() {
 			const refresh = cookie(request, refreshCookie);
-			if (!refresh || refresh.length > 4096) return undefined;
+			if (!refresh || refresh.length > maximumRefreshTokenLength) return undefined;
 			const result = yield* fromPromise(signal => dependencies.client(signal).refresh(refresh)).pipe(
 				Effect.orElseSucceed(() => undefined),
 			);
@@ -112,30 +119,33 @@ export function authRoute(
 		}
 		if (path === '/auth/login') {
 			const parameters = new URL(request.url).searchParams;
+			const cliChallenge = cliChallengeOf(parameters.get('cli'));
 			const renewed = yield* renew;
 			if (renewed) {
 				return new Response(null, {
 					status: 302,
-					headers: sessionHeaders(renewed, loginTarget(parameters.get('cli'), parameters.get('return'))),
+					headers: sessionHeaders(renewed, loginTarget(cliChallenge, parameters.get('return'))),
 				});
 			}
 			const { url, challenge } = yield* fromPromise(signal =>
 				dependencies.client(signal).authorize(`${env.APPLICATION_ORIGIN}/auth/callback`, 'code', { pkce: true })
 			);
+			if (challenge.verifier === undefined) return yield* precondition('Login challenge has no PKCE verifier');
 			const id = crypto.randomUUID();
-			yield* dependencies.sessions.open('login-flow', id, {
-				...challenge,
-				cli: parameters.get('cli'),
+			yield* dependencies.ephemeralDocuments.open('login-flow', id, {
+				state: challenge.state,
+				verifier: challenge.verifier,
+				cliChallenge,
 				return: returnPath(parameters.get('return')),
-			}, 600000);
+			}, loginFlowLifetime);
 			return new Response(null, {
 				status: 302,
-				headers: { Location: url, 'Set-Cookie': cookieHeader(flowCookie, id, 600) },
+				headers: { Location: url, 'Set-Cookie': cookieHeader(flowCookie, id, Duration.toSeconds(loginFlowLifetime)) },
 			});
 		}
 		if (path === '/auth/callback') {
 			return yield* completeLogin(request, {
-				consumeFlow: id => dependencies.sessions.take(id),
+				consumeFlow: id => dependencies.ephemeralDocuments.take('login-flow', id),
 				exchange: (code, verifier) =>
 					Effect.gen(function*() {
 						const result = yield* fromPromise(signal =>
@@ -156,7 +166,7 @@ export function authRoute(
 					),
 			});
 		}
-		if (path === '/auth/logout' && request.method === 'POST') {
+		if (path === dashboardSignOutPath && request.method === 'POST') {
 			return yield* signOut(
 				request,
 				env.APPLICATION_ORIGIN,
@@ -176,7 +186,7 @@ export function signOut(
 			return Response.json({ error: 'Invalid request origin' }, { status: 403 });
 		}
 		const refresh = cookie(request, refreshCookie);
-		if (refresh && refresh.length <= 4096) {
+		if (refresh && refresh.length <= maximumRefreshTokenLength) {
 			yield* revoke(refresh).pipe(logRecovered('auth.revoke_failed'));
 		}
 		return new Response(null, { status: 303, headers: sessionHeaders(undefined, '/auth/login') });

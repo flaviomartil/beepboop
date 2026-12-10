@@ -1,12 +1,12 @@
 import { Effect, Schema } from 'effect';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { textSchema as text } from '@/domain/parsing/schema-result.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import type { Decoded, Encoded } from '@/kernel/schema/structs.ts';
 import { decodeSync, matchesPattern, mutableArray, refined, strictStruct } from '@/kernel/schema/structs.ts';
 import { assetName, checksumOf, expand, https, parseChecksums, releaseTag } from '@/publication/distribution/assets.ts';
 
-const text = Schema.String.check(Schema.isMinLength(1));
 const stagedPath = refined(
 	text,
 	path => !path.startsWith('/') && !path.split('/').some(part => part === '..' || part === ''),

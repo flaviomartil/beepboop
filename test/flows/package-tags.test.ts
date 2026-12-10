@@ -19,22 +19,24 @@ import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect, Fiber, Result, Schema } from 'effect';
 import { TestClock } from 'effect/testing';
-import type { PackageTagView } from '@/contract/views';
-import { packageTagPage as pageSchema } from '@/contract/views';
+import type { PackageTagView } from '@/contract/views.ts';
+import { packageTagPage as pageSchema } from '@/contract/views.ts';
 import { validateAgainst } from '@/discovery/validation/validate.ts';
 import { parseRepositoryConfiguration } from '@/domain/configuration/presets.ts';
 import { configurationSchema } from '@/domain/configuration/schema.ts';
 import type { Inventory, Package } from '@/domain/inventory.ts';
 import { excluded, registry } from '@/domain/package-publication.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { fileSource } from '@/domain/version-tags.ts';
 import { decodeSync } from '@/kernel/schema/structs.ts';
-import { storedConfiguration } from '@/persistence/codecs/configuration';
+import { storedConfiguration } from '@/persistence/codecs/configuration.ts';
 import type { PackageTagRow } from '@/release/domain/package-tags.ts';
 import {
+	checkPackageTagPage,
+	checkPackageTagPages,
 	packageTagBase,
 	packageTagBudget,
 	packageTagGroups,
-	packageTagPage,
-	packageTagPages,
 	packageTagRows,
 	packageTagWindow,
 	taggedReleases,
@@ -58,7 +60,7 @@ function configuration(packageTags: string[]) {
 				required: ['pkg:npm/widget'],
 				credentials: ['npm-token'],
 				prepare: { strategy: 'managed' },
-				promote: {
+				release: {
 					approval: 'required',
 					workflow: {
 						file: 'publish.yml',
@@ -135,7 +137,7 @@ function discovered(manager: 'cargo' | 'npm', name: string): Package {
 		name,
 		version: '1.0.0',
 		manifest: `${name}/${manager === 'npm' ? 'package.json' : 'Cargo.toml'}`,
-		versionSource: 'manifest:',
+		versionSource: fileSource(`${name}/${manager === 'npm' ? 'package.json' : 'Cargo.toml'}`),
 		publication: registry,
 		dependencies: [],
 	};
@@ -181,7 +183,7 @@ test('package tag rows cover each released version and keep tags on another comm
 			releases,
 			refs,
 		).map(
-			row => [row.tag, row.state, row.target],
+			row => [row.tag, row.state, row.state === 'conflict' ? row.target : undefined],
 		),
 	).toEqual([
 		['svg-data-v1.0.0', 'conflict', other],
@@ -280,7 +282,7 @@ const widgetPackage: Package = {
 	name: 'widget',
 	version: '1.0.0',
 	manifest: 'package.json',
-	versionSource: 'manifest:package.json',
+	versionSource: fileSource('package.json', 'version'),
 	publication: registry,
 	dependencies: [],
 };
@@ -296,10 +298,10 @@ const paths = { paths: ['.github/workflows/publish.yml', '.github/workflows/ci.y
 test('packageTags survive parsing and storage', () => {
 	const document = JSON.parse(configuration(['pkg:npm/widget']));
 	const parsed = decodeSync(configurationSchema, document);
-	expect(parsed.streams.main?.packageTags).toEqual(['pkg:npm/widget']);
+	expect(parsed.streams[defaultStreamName]?.packageTags).toEqual(['pkg:npm/widget']);
 	const repository = parseRepositoryConfiguration(document);
 	if (Result.isFailure(repository)) throw repository.failure;
-	expect(repository.success.streams.main?.packageTags).toEqual(['pkg:npm/widget']);
+	expect(repository.success.streams[defaultStreamName]?.packageTags).toEqual(['pkg:npm/widget']);
 	const encoded = JSON.stringify(parsed);
 	expect(JSON.stringify(decodeSync(storedConfiguration, JSON.parse(encoded)))).toBe(encoded);
 	document.streams.main.packageTags = 'pkg:npm/widget';
@@ -331,7 +333,7 @@ test('validation blocks packageTags outside the stream packages or its registry 
 		['blocking', 'unknown-reference', 'Stream main packageTags names pkg:npm/missing, which discovery did not find'],
 	]);
 	document.streams.main.packageTags = ['pkg:npm/widget'];
-	delete document.streams.main.promote.workflow.refs;
+	delete document.streams.main.release.workflow.refs;
 	expect(found(document)).toEqual([
 		['warning', 'package-tag', 'Stream main pushes no version tag, so Beepboop creates no package tags for it'],
 	]);
@@ -424,7 +426,7 @@ test('a backfill names an unknown stream and a stream without a version tag', as
 	};
 	expect(await refusal('other')).toEqual([422, 'Unknown stream other']);
 	const document = JSON.parse(configuration(['pkg:npm/widget']));
-	delete document.streams.main.promote.workflow.refs;
+	delete document.streams.main.release.workflow.refs;
 	world.github.push(repository, { '.github/beepboop.json': jsonFile(document, '\t') }, 'Drop the version tag');
 	expect((await api('/api/repositories/discover', { repository: 'octo/widget' })).status).toBe(200);
 	expect(await refusal('main')).toEqual([422, 'Stream main pushes no version tag, so its packages get no tags']);
@@ -552,7 +554,7 @@ test('a page checks eight rows at a time and starts none after its window', asyn
 	const page = await Effect.runPromise(
 		Effect.gen(function*() {
 			const fiber = yield* Effect.forkChild(
-				packageTagPage(rows, undefined, row =>
+				checkPackageTagPage(rows, undefined, row =>
 					Effect.sleep(packageTagWindow + 1).pipe(
 						Effect.as({ tag: row.tag, version: row.version, commit: row.commit, outcome: 'unpublished' as const }),
 					)),
@@ -571,7 +573,7 @@ test('a page checks eight rows at a time and starts none after its window', asyn
 		next: 'widget-v1.0.7',
 	});
 	const rest = await Effect.runPromise(
-		packageTagPage(
+		checkPackageTagPage(
 			rows,
 			page.next,
 			row =>
@@ -594,7 +596,7 @@ test('a release follows the pages until every row has its answer', async () => {
 	const results = await Effect.runPromise(
 		Effect.gen(function*() {
 			const fiber = yield* Effect.forkChild(
-				packageTagPages(rows, row =>
+				checkPackageTagPages(rows, row =>
 					Effect.sync(() => started.push(row.tag)).pipe(
 						Effect.andThen(Effect.sleep(packageTagWindow + 1)),
 						Effect.as({ tag: row.tag, version: row.version, commit: row.commit, outcome: 'unpublished' as const }),
@@ -614,7 +616,7 @@ test('a row still running when the page budget ends reports a failure', async ()
 	const page = await Effect.runPromise(
 		Effect.gen(function*() {
 			const fiber = yield* Effect.forkChild(
-				packageTagPage(rows, undefined, row =>
+				checkPackageTagPage(rows, undefined, row =>
 					row.tag === 'widget-v1.0.0'
 						? Effect.never
 						: Effect.succeed({ tag: row.tag, version: row.version, commit: row.commit, outcome: 'exists' as const })),

@@ -4,8 +4,21 @@ import { expect, test } from '@playwright/test';
 async function start(page: Page) {
 	await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
 	await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
+	await page.addInitScript(() => {
+		let armed = 0;
+		window.setTimeout = new Proxy(window.setTimeout, {
+			apply(schedule, self, args) {
+				if (args[1] === 5000) document.documentElement.dataset.pollsArmed = String(++armed);
+				return Reflect.apply(schedule, self, args);
+			},
+		});
+	});
 	await page.goto('/polling');
 	await expect(page.locator('body')).toHaveAttribute('data-ready', 'true');
+	await armed(page, 1);
+}
+async function armed(page: Page, polls: number) {
+	await expect(page.locator('html')).toHaveAttribute('data-polls-armed', String(polls));
 }
 async function visibility(page: Page, hidden: boolean) {
 	await page.evaluate(value => {
@@ -18,10 +31,12 @@ const snapshot = (updatedAt: number) => [{
 	repositoryId: 1,
 	repository: 'o/r',
 	stream: 'release',
-	operation: 'publish',
+	operation: 'release',
 	state: 'running',
 	sourceSha: 'a'.repeat(40),
 	updatedAt,
+	publications: [],
+	requiredPublications: 0,
 }];
 
 test('slow snapshots stay serial and the next poll waits for completion', async ({ page }) => {
@@ -36,11 +51,8 @@ test('slow snapshots stay serial and the next poll waits for completion', async 
 	expect(requests).toHaveLength(1);
 	const first = requests[0];
 	if (!first) throw new Error('Missing polling request');
-	await Promise.all([
-		page.waitForEvent('requestfinished', request => request === first.request()),
-		first.fulfill({ json: snapshot(100) }),
-	]);
-	await page.evaluate(() => Promise.resolve());
+	await first.fulfill({ json: snapshot(100) });
+	await armed(page, 2);
 	await page.clock.runFor(4999);
 	expect(requests).toHaveLength(1);
 	await page.clock.runFor(1);
@@ -61,24 +73,19 @@ test('timed out and failed requests release the polling slot for retries', async
 	await expect.poll(() => requests.length).toBe(1);
 	await page.clock.runFor(20_000);
 	await expect.poll(() => failures.length).toBe(1);
+	await armed(page, 2);
 	await page.clock.runFor(5000);
 	await expect.poll(() => requests.length).toBe(2);
 	const retry = requests[1];
 	if (!retry) throw new Error('Missing polling request');
-	await Promise.all([
-		page.waitForEvent('requestfinished', request => request === retry.request()),
-		retry.fulfill({ status: 503, json: { error: 'temporarily unavailable' } }),
-	]);
-	await page.evaluate(() => Promise.resolve());
+	await retry.fulfill({ status: 503, json: { error: 'temporarily unavailable' } });
+	await armed(page, 3);
 	await page.clock.runFor(5000);
 	await expect.poll(() => requests.length).toBe(3);
 	const recovered = requests[2];
 	if (!recovered) throw new Error('Missing polling request');
-	await Promise.all([
-		page.waitForEvent('requestfinished', request => request === recovered.request()),
-		recovered.fulfill({ json: snapshot(100) }),
-	]);
-	await page.evaluate(() => Promise.resolve());
+	await recovered.fulfill({ json: snapshot(100) });
+	await armed(page, 4);
 	await page.clock.runFor(5000);
 	await expect.poll(() => requests.length).toBe(4);
 });
@@ -97,6 +104,7 @@ test('hidden pages and pagehide cancel polling, and returning pages resume it', 
 	await page.clock.runFor(30_000);
 	expect(requests).toHaveLength(0);
 	await visibility(page, false);
+	await armed(page, 2);
 	await page.clock.runFor(5000);
 	await expect.poll(() => requests.length).toBe(1);
 	await visibility(page, true);
@@ -104,6 +112,7 @@ test('hidden pages and pagehide cancel polling, and returning pages resume it', 
 	await page.clock.runFor(30_000);
 	expect(requests).toHaveLength(1);
 	await visibility(page, false);
+	await armed(page, 3);
 	await page.clock.runFor(5000);
 	await expect.poll(() => requests.length).toBe(2);
 	await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
@@ -111,6 +120,7 @@ test('hidden pages and pagehide cancel polling, and returning pages resume it', 
 	await page.clock.runFor(30_000);
 	expect(requests).toHaveLength(2);
 	await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+	await armed(page, 4);
 	await page.clock.runFor(5000);
 	await expect.poll(() => requests.length).toBe(3);
 });
@@ -124,9 +134,11 @@ test('only a snapshot newer than the rendered page reloads it', async ({ page })
 	await start(page);
 	await page.clock.runFor(5000);
 	await expect.poll(() => polls).toBe(1);
+	await armed(page, 2);
 	expect(navigations).toBe(1);
 	await page.clock.runFor(5000);
 	await expect.poll(() => polls).toBe(2);
+	await armed(page, 3);
 	expect(navigations).toBe(1);
 	await page.clock.runFor(5000);
 	await expect.poll(() => navigations).toBe(2);

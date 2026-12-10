@@ -1,11 +1,12 @@
 import { Effect, Schema } from 'effect';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { WinGetSubmission } from '@/domain/winget-submission.ts';
+import { openWinGetSubmissionStates } from '@/domain/winget-submission.ts';
 import { decodeSync, mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
-import type { Sql } from '@/persistence/d1/database';
-import { parse } from '@/persistence/d1/database';
-import { documentRow } from '@/persistence/d1/document-row';
-import type { WinGetSubmission } from '@/publication/winget/submission.ts';
+import type { Sql } from '@/persistence/d1/database.ts';
+import { parse } from '@/persistence/d1/database.ts';
+import { documentRow } from '@/persistence/d1/document-row.ts';
 import { parseSubmission } from '@/publication/winget/submission.ts';
 
 const submissionRow = mutableStruct({ id: Schema.String, document: Schema.String });
@@ -103,7 +104,10 @@ export class WinGetSubmissions {
 
 	open(after: string | null, now: number): Effect.Effect<{ id: string; document: string }[], DomainError> {
 		return this.sql.all(
-			"SELECT id,document FROM winget_submissions WHERE json_extract(document,'$.state') IN ('open','pending') AND lease_until<? AND (? IS NULL OR id>?) ORDER BY id LIMIT 100",
+			`SELECT id,document FROM winget_submissions WHERE json_extract(document,'$.state') IN (${
+				openWinGetSubmissionStates.map(() => '?').join(',')
+			}) AND lease_until<? AND (? IS NULL OR id>?) ORDER BY id LIMIT 100`,
+			...openWinGetSubmissionStates,
 			now,
 			after,
 			after,

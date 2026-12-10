@@ -1,6 +1,6 @@
 import type { Scope } from 'effect';
 import { Clock, Context, Effect, Layer, Ref } from 'effect';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import { Journal } from '@/persistence/durable/journal.ts';
 import type { Keyspace, Write } from '@/persistence/durable/keyspace.ts';
 import { Singleton } from '@/persistence/durable/keyspace.ts';
@@ -40,7 +40,7 @@ export class AlarmPlanner extends Context.Service<AlarmPlanner, {
 	readonly requestReconcile: (at: number) => Effect.Effect<void, DomainError>;
 	readonly reconcileWrite: (at: number) => Effect.Effect<Write, DomainError>;
 	readonly holdReconcile: (until: number) => Effect.Effect<void, DomainError>;
-	readonly releaseReconcile: Effect.Effect<void, DomainError>;
+	readonly clearReconcileHold: Effect.Effect<void, DomainError>;
 }>()('beepboopbot/release/AlarmPlanner') {
 	static readonly layer = Layer.effect(
 		AlarmPlanner,
@@ -86,7 +86,7 @@ export class AlarmPlanner extends Context.Service<AlarmPlanner, {
 						Effect.map(current => Singleton.write(Keys.reconcileAt, Math.min(current ?? Number.POSITIVE_INFINITY, at))),
 					),
 				holdReconcile: until => storage.write(Keys.reconcileAt, until),
-				releaseReconcile: storage.write(Keys.reconcileAt, null),
+				clearReconcileHold: storage.write(Keys.reconcileAt, null),
 			});
 		}),
 	);

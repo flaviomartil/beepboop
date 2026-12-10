@@ -1,23 +1,49 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Repository, Run } from '@root/test/support/github.ts';
 import { botId } from '@root/test/support/github.ts';
 import { withConsoleLog } from '@root/test/support/process.ts';
-import type { RunIdentity, World } from '@root/test/support/world.ts';
+import type { FakeWorkflowRunIdentity, World } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
+import type { Mode } from '@/actions/protocol.ts';
+import type { ConfiguredOperation, Operation } from '@/domain/release-operation.ts';
+import { configuredOperation } from '@/domain/release-operation.ts';
 import { git } from '@/host/git.ts';
-import { bundleRuntime } from '@/tooling/actions/runtime-bundle';
+import { decodeSync } from '@/kernel/schema/structs.ts';
+import { bundleRuntime } from '@/tooling/actions/runtime-bundle.ts';
 
 export const tokenHost = 'pipelines.actions.githubusercontent.com';
 export const tokenRequest = {
 	ACTIONS_ID_TOKEN_REQUEST_URL: `https://${tokenHost}/token?api-version=2.0`,
 	ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token',
 };
+const runtimeBundlePrefix = 'beepboop-runtime-bundle-';
+
+function processRunning(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error instanceof Error && 'code' in error && error.code === 'EPERM';
+	}
+}
+
+export function removeRuntimeBundlesOfEndedProcesses(directory = tmpdir()): void {
+	for (const entry of readdirSync(directory)) {
+		const pid = Number(entry.slice(runtimeBundlePrefix.length));
+		if (!entry.startsWith(runtimeBundlePrefix) || !Number.isSafeInteger(pid) || processRunning(pid)) continue;
+		rmSync(join(directory, entry), { recursive: true, force: true });
+	}
+}
+
 let runtime: Promise<string> | undefined;
 function sharedRuntime(): Promise<string> {
 	return runtime ??= (async () => {
-		const directory = mkdtempSync(join(tmpdir(), 'beepboop-runtime-bundle-'));
+		removeRuntimeBundlesOfEndedProcesses();
+		const directory = join(tmpdir(), `${runtimeBundlePrefix}${process.pid}`);
+		rmSync(directory, { recursive: true, force: true });
+		mkdirSync(directory, { recursive: true });
 		process.once('exit', () => rmSync(directory, { recursive: true, force: true }));
 		try {
 			await Effect.runPromise(bundleRuntime(directory));
@@ -57,8 +83,8 @@ async function withRuntime<A>(prefix: string, work: (directory: string, runtime:
 
 export function runAction(
 	world: World,
-	mode: string,
-	run: RunIdentity | string,
+	mode: Mode,
+	run: FakeWorkflowRunIdentity | string,
 	variables: Record<string, string>,
 ): Promise<ActionResult> {
 	return withRuntime('beepboop-action-', async (directory, runtime) => {
@@ -97,16 +123,24 @@ export function runAction(
 	});
 }
 
-export function runIdentity(repository: Repository, run: Pick<Run, 'id' | 'headSha'>, file: string): RunIdentity {
+export function runIdentity(
+	repository: Repository,
+	run: Pick<Run, 'id' | 'headSha'>,
+	file: string,
+): FakeWorkflowRunIdentity {
 	return { repository, runId: run.id, sha: run.headSha, file, actorId: botId };
+}
+
+export function configuredOperationNamed(name: string): ConfiguredOperation {
+	return decodeSync(configuredOperation, name);
 }
 
 export function begin(
 	world: World,
-	identity: RunIdentity,
+	identity: FakeWorkflowRunIdentity,
 	executionId: string,
 	stream: string,
-	operation: string,
+	operation: Operation,
 ): Promise<ActionResult> {
 	return runAction(world, 'begin', identity, { EXECUTION_ID: executionId, STREAM: stream, OPERATION: operation });
 }
@@ -114,7 +148,7 @@ export function begin(
 export function runRuntime(
 	entry: 'prepare' | 'pull-request' | 'refs',
 	env: Record<string, string>,
-): Promise<void> {
+): Promise<string> {
 	return withRuntime('beepboop-runtime-', async (directory, runtime) => {
 		const result = Bun.spawnSync(['bun', '--no-install', join(runtime, `${entry}.ts`)], {
 			cwd: directory,
@@ -125,6 +159,7 @@ export function runRuntime(
 		const stdout = result.stdout.toString();
 		const stderr = result.stderr.toString();
 		if (result.exitCode !== 0) throw new Error(`${entry} exited ${result.exitCode}\n${stdout}${stderr}`);
+		return stdout;
 	});
 }
 

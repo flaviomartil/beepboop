@@ -2,8 +2,7 @@ name: Beepboop triage
 description: Triage GitHub issues and pull requests with an OIDC-delivered TypeSafe credential
 inputs:
   service:
-    description: Beepboop service origin
-    default: https://beepboop.kjanat.dev
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
   target:
     description: Issue or pull request URL or owner/repo#number. Defaults to the triggering item.
     examples:
@@ -26,6 +25,7 @@ runs:
   using: composite
   steps:
     - name: Setup Bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
       uses: $/packages/actions/actions/deps/bun
     - name: Get TypeSafe credential
       id: credential

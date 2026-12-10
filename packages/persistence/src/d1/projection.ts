@@ -1,8 +1,10 @@
 import { Effect } from 'effect';
-import type { ProjectedEntity } from '@/contract/changes';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import type { Sql, SqlDatabase, SqlStatement } from '@/persistence/d1/database';
-import { sql } from '@/persistence/d1/database';
+import type { ProjectedEntity } from '@/domain/change-feed.ts';
+import type { ExecutionState } from '@/domain/execution-states.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
+import type { Sql, SqlDatabase, SqlStatement } from '@/persistence/d1/database.ts';
+import { sql } from '@/persistence/d1/database.ts';
 
 interface Common {
 	id: string;
@@ -12,18 +14,18 @@ interface Common {
 	updatedAt: number;
 }
 export type Projection =
-	| (Common & { entity: 'execution'; state: string })
+	| (Common & { entity: 'execution'; state: ExecutionState })
 	| (Common & { entity: Exclude<ProjectedEntity, 'execution'> });
 
 export interface CompletionMetadata {
-	readonly stream: string;
+	readonly stream: StreamName;
 	readonly group: string | null;
 	readonly version: string;
 	readonly sort: string;
 	readonly at: number | null;
 }
 export interface ProjectionRules {
-	readonly executionState: (document: string) => string | undefined;
+	readonly executionState: (document: string) => ExecutionState | undefined;
 	readonly completion: (document: string, repositoryId: number) => CompletionMetadata | undefined;
 }
 

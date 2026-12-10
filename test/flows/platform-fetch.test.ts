@@ -1,8 +1,8 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import type { World } from '@root/test/support/world';
-import { eachWorld } from '@root/test/support/world';
+import type { World } from '@root/test/support/world.ts';
+import { eachWorld } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
-import { applicationLayer } from '@/automation/service';
+import { applicationLayerFromUnparsedBindings } from '@/automation/service.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
 import { platformFetch } from '@/kernel/http/fetcher.ts';
 import { githubOutage } from '@/server/github-status.ts';
@@ -59,12 +59,15 @@ test('a World reads GitHub status as operational through its own network', async
 });
 
 test('a World reads GitHub status as operational through the default application transport', async () => {
-	expect(await Effect.runPromise(githubOutage.pipe(Effect.provide(applicationLayer(world.env))))).toBeUndefined();
+	expect(await Effect.runPromise(githubOutage.pipe(Effect.provide(applicationLayerFromUnparsedBindings(world.env)))))
+		.toBeUndefined();
 });
 
 test('the dashboard reads GitHub status through the default application transport', async () => {
 	const calls = workerdFetch();
-	const outage = await Effect.runPromise(githubOutage.pipe(Effect.provide(applicationLayer(world.env))));
+	const outage = await Effect.runPromise(
+		githubOutage.pipe(Effect.provide(applicationLayerFromUnparsedBindings(world.env))),
+	);
 	expect(outage?.description).toBe('GitHub reports problems with Actions');
 	expect(calls.map(call => call.input)).toEqual(['https://www.githubstatus.com/api/v2/summary.json']);
 });

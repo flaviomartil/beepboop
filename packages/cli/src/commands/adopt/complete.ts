@@ -1,39 +1,35 @@
-import type { CLIError, CLISchema, CommandSchema, CompletionContext, CompletionHandler } from '@kjanat/dreamcli';
+import type { CLISchema, CommandSchema, CompletionContext, CompletionHandler } from '@kjanat/dreamcli';
 import { flag, parse } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
-import { Client } from '@/cli/client/api';
-import { defaultServer } from '@/cli/config';
-import { checkoutRepository } from '@/cli/git-checkout';
-import { routes } from '@/contract/routes';
-import { parseSetupPlan } from '@/setup/plan.ts';
-import type { SetupPlan } from '@/setup/types.ts';
+import { Client } from '@/cli/client/api.ts';
+import { defaultServer } from '@/cli/config.ts';
+import { checkoutRepository } from '@/cli/git-checkout.ts';
+import { routes } from '@/contract/routes.ts';
+import { textSchema } from '@/domain/parsing/schema-result.ts';
+import type { SetupPlan } from '@/domain/setup-plan.ts';
+import { safeDecode } from '@/kernel/schema/structs.ts';
 
-function flagValue(argv: readonly string[], name: string): string | undefined {
-	let value: string | undefined;
-	for (const [index, token] of argv.entries()) {
-		if (token === `--${name}`) value = argv[index + 1];
-		else if (token.startsWith(`--${name}=`)) value = token.slice(name.length + 3);
-	}
-	return value;
+interface CompletedCommandInput {
+	readonly repository: string | undefined;
+	readonly server: string | undefined;
 }
 
-function adoptedRepository(
-	{ argv, commandPath }: CompletionContext,
-	schema: CLISchema,
-): Effect.Effect<string, CLIError> {
+const noCompletedCommandInput: CompletedCommandInput = { repository: undefined, server: undefined };
+
+function completedCommandInput({ argv, commandPath }: CompletionContext, schema: CLISchema): CompletedCommandInput {
 	let commands = schema.commands, offset = 0, selected: CommandSchema | undefined;
 	for (const name of commandPath) {
 		selected = commands.find(command => command.name === name);
-		if (!selected) return checkoutRepository(process.cwd());
+		if (!selected) return noCompletedCommandInput;
 		const command = selected;
 		const index = argv.findIndex((token, index) =>
 			index >= offset && (token === command.name || command.aliases.includes(token))
 		);
-		if (index < 0) return checkoutRepository(process.cwd());
+		if (index < 0) return noCompletedCommandInput;
 		offset = index + 1;
 		commands = selected.commands;
 	}
-	if (!selected) return checkoutRepository(process.cwd());
+	if (!selected) return noCompletedCommandInput;
 	const builtins = Object.fromEntries(
 		Object.entries(schema.builtins)
 			.filter(([, mode]) => mode === 'on')
@@ -43,21 +39,21 @@ function adoptedRepository(
 					.schema,
 			]),
 	);
-	const repository =
-		parse({ ...selected, flags: { ...builtins, ...selected.flags } }, argv.slice(offset)).args.repository;
-	if (typeof repository === 'string' && repository) return Effect.succeed(repository);
-	return checkoutRepository(process.cwd());
+	const parsed = parse({ ...selected, flags: { ...builtins, ...selected.flags } }, argv.slice(offset));
+	return {
+		repository: safeDecode(textSchema, parsed.args.repository).data,
+		server: safeDecode(textSchema, parsed.flags.server).data,
+	};
 }
 
 function candidates(pick: (plan: SetupPlan) => readonly string[]): CompletionHandler {
 	return context =>
 		Effect.runPromise(Effect.gen(function*() {
-			const { app } = yield* Effect.promise(() => import('@/cli/main'));
-			const client = yield* Client.at(
-				flagValue(context.argv, 'server') ?? context.env.BEEPBOOP_SERVER ?? defaultServer,
-			);
-			const repository = yield* adoptedRepository(context, app.schema);
-			return pick(yield* parseSetupPlan(yield* client.call(routes.setupPreview, { repository })));
+			const { app } = yield* Effect.promise(() => import('@/cli/main.ts'));
+			const input = completedCommandInput(context, app.schema);
+			const client = yield* Client.at(input.server ?? context.env.BEEPBOOP_SERVER ?? defaultServer);
+			const repository = input.repository ?? (yield* checkoutRepository(process.cwd()));
+			return pick(yield* client.call(routes.setupPreview, { repository }));
 		}));
 }
 
@@ -71,7 +67,7 @@ export const packageCandidates = candidates(plan =>
 
 export const binaryCandidates = candidates(plan =>
 	[
-		...plan.choices.streams.flatMap(stream => stream.promote?.binaries?.builds ?? []),
+		...plan.choices.streams.flatMap(stream => stream.release?.binaries?.builds ?? []),
 		...(plan.binaryCandidates ?? []).map(candidate => candidate.build),
 	].map(build => build.name)
 );

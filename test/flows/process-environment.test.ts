@@ -37,7 +37,7 @@ test('action fixtures ignore the enclosing workflow context and leave its output
 				PATH: process.env.PATH ?? '',
 				HOME: process.env.HOME ?? '',
 				BEEPBOOP_EXECUTION_ID: 'outer-workflow-execution',
-				RELEASE_VERSION: '9.9.9',
+				VERSION: '9.9.9',
 				SERVICE_ORIGIN: 'https://outer-workflow.invalid',
 				ACTIONS_ID_TOKEN_REQUEST_URL: 'https://outer-workflow.invalid/token',
 				ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'outer-token',

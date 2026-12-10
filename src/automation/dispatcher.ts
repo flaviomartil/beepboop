@@ -6,22 +6,33 @@ import { ReleaseCommits } from '@/automation/release-commits.ts';
 import { ReleaseSets } from '@/automation/release-sets.ts';
 import { runJobs } from '@/automation/run-jobs.ts';
 import { Automation } from '@/automation/service.ts';
-import type { WorkflowRun } from '@/github/resources.ts';
-import { dispatchSchema, workflowRunSchema, workflowRunsSchema } from '@/github/resources.ts';
+import { runningStates, statesAwaitingTheDispatchedWorkflowRun } from '@/domain/execution-state-groups.ts';
+import { recover } from '@/domain/problems/classify.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { logFailure } from '@/domain/problems/failure-log.ts';
+import { executionIdInput, titleInput } from '@/domain/workflow-inputs.ts';
+import { workflowPath } from '@/domain/workflow-path.ts';
+import type { GitHubWorkflowRun } from '@/github/resources.ts';
 import type { GitHubRunResult } from '@/github/run-state.ts';
 import { classifyRun } from '@/github/run-state.ts';
 import { GitHubRejection } from '@/github/transport.ts';
-import { recover } from '@/kernel/errors/classify.ts';
-import { decodeError } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import { logFailure } from '@/kernel/logging/failure-log.ts';
+import {
+	dispatchWorkflowRun,
+	listWorkflowDispatchRuns,
+	readWorkflowRunById,
+	rerunFailedWorkflowRunJobs,
+} from '@/github/workflow-run-resources.ts';
+import { structurallyEqual } from '@/kernel/collections/structural-equality.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import { LedgerStore } from '@/publication/ledger/service.ts';
-import { released } from '@/publication/ledger.ts';
-import type { Publication } from '@/publication/publication.ts';
+import { released, runHolder } from '@/publication/ledger.ts';
 import {
 	dependenciesReady,
+	dispatchingSince,
 	expectedRunTitle,
+	inState,
 	recheckable,
 	reopened,
 	runTitle,
@@ -29,6 +40,8 @@ import {
 } from '@/release/domain/execution/execution.ts';
 import { resolveInputs } from '@/release/domain/execution/outputs.ts';
 import { githubFailureReason } from '@/release/domain/execution/run-labels.ts';
+import type { RedispatchCause } from '@/release/domain/execution/transitions.ts';
+import { redispatched } from '@/release/domain/execution/transitions.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 import { AlarmPlanner } from '@/release/services/coordinator/alarm-planner.ts';
 import { Executions } from '@/release/services/coordinator/executions.ts';
@@ -45,7 +58,7 @@ export class Dispatcher extends Context.Service<Dispatcher, {
 	readonly redispatch: (
 		execution: Execution,
 		publications: Publication[],
-		requested: string,
+		cause: RedispatchCause,
 	) => Effect.Effect<void, DomainError>;
 }>()('beepboop/automation/Dispatcher') {
 	static readonly layer = Layer.effect(
@@ -64,7 +77,7 @@ export class Dispatcher extends Context.Service<Dispatcher, {
 			const redispatch = Effect.fnUntraced(function*(
 				execution: Execution,
 				publications: Publication[],
-				requested: string,
+				cause: RedispatchCause,
 			) {
 				const clock = yield* Clock.Clock;
 				const token = yield* gateway.token(execution.repository, execution.repositoryId, {
@@ -72,11 +85,7 @@ export class Dispatcher extends Context.Service<Dispatcher, {
 					actions: 'write',
 				});
 				const run = execution.runId
-					? yield* gateway.read(
-						workflowRunSchema,
-						`/repos/${execution.repository}/actions/runs/${execution.runId}`,
-						token,
-					)
+					? yield* readWorkflowRunById(gateway, execution.repository, execution.runId, token)
 					: null;
 				const moved = yield* commits.moved(
 					execution,
@@ -87,45 +96,27 @@ export class Dispatcher extends Context.Service<Dispatcher, {
 					moved
 					&& !(run !== null && run.head_sha === execution.sourceSha && (yield* refs.versionTagged(execution)))
 				) return yield* precondition(moved);
-				if (run !== null && execution.eventId.startsWith('observed:') && run.conclusion === 'success') {
+				if (run !== null && execution.trigger.kind === 'observed' && run.conclusion === 'success') {
 					return yield* precondition(
 						`Workflow run ${run.id} succeeded, so it has no failed jobs to re-run. Fix the reported problem and re-run the workflow on GitHub`,
 					);
 				}
 				if (run !== null && (run.head_sha === execution.sourceSha || execution.currentWorkflow)) {
-					yield* gateway.call(
-						`/repos/${execution.repository}/actions/runs/${execution.runId}/rerun-failed-jobs`,
-						token,
-						'POST',
+					yield* rerunFailedWorkflowRunJobs(gateway, execution.repository, run.id, token);
+					yield* executions.put(
+						redispatched(execution, publications, cause, {
+							kind: 'rerun-failed-jobs',
+							runAttempt: run.run_attempt,
+						}),
 					);
-					yield* executions.put({
-						...execution,
-						state: 'uncertain',
-						github: undefined,
-						cancelledBy: undefined,
-						runAttempt: run.run_attempt,
-						reason: `${requested}; re-running the failed jobs`,
-						publications,
-					});
 				} else {
-					yield* executions.put({
-						...execution,
-						state: 'ready',
-						cancelledBy: undefined,
-						supersededRuns: [...(execution.supersededRuns ?? []), ...(execution.runId ? [execution.runId] : [])],
-						runId: undefined,
-						runAttempt: undefined,
-						github: undefined,
-						workflowSha: undefined,
-						reason: `${requested}; dispatching a new run`,
-						publications,
-					});
+					yield* executions.put(redispatched(execution, publications, cause, { kind: 'new-run' }));
 				}
 				yield* planner.requestReconcile(clock.currentTimeMillisUnsafe());
 			});
 			const retryable = Effect.fnUntraced(function*(
 				execution: Execution,
-				run: Pick<WorkflowRun, 'id' | 'run_attempt'>,
+				run: Pick<GitHubWorkflowRun, 'id' | 'run_attempt'>,
 				result: GitHubRunResult,
 			) {
 				// Classify GitHub first: ledger evidence must never override cancellation,
@@ -133,11 +124,9 @@ export class Dispatcher extends Context.Service<Dispatcher, {
 				if (!result.retry) return false;
 				const ledger = yield* ledgers.get(execution.id);
 				if (ledger === undefined) return result.retry === 'runner-unassigned';
-				const open = ledger.records.filter(record =>
-					record.required && !released(record) && record.status.state !== 'uploaded'
-				);
+				const open = ledger.records.filter(record => record.required && !released(record));
 				if (!open.length) return false;
-				const holder = `${run.id}:${run.run_attempt}`;
+				const holder = runHolder(run.id, run.run_attempt);
 				return open.every(record =>
 					(record.status.state === 'failed-retryable' && record.status.holder === holder)
 					|| (result.retry === 'runner-unassigned' && record.status.state === 'planned')
@@ -158,12 +147,8 @@ export class Dispatcher extends Context.Service<Dispatcher, {
 				});
 				if (execution.runId) {
 					const runId = execution.runId;
-					const run = yield* gateway.read(
-						workflowRunSchema,
-						`/repos/${execution.repository}/actions/runs/${runId}`,
-						token,
-					);
-					if (run.repository.id !== execution.repositoryId || run.path !== `.github/workflows/${workflow.file}`) {
+					const run = yield* readWorkflowRunById(gateway, execution.repository, runId, token);
+					if (run.repository.id !== execution.repositoryId || run.path !== workflowPath(workflow.file)) {
 						return yield* precondition('Run identity changed');
 					}
 					const runAttempt = run.run_attempt;
@@ -179,39 +164,39 @@ export class Dispatcher extends Context.Service<Dispatcher, {
 						run.status === 'completed' ? yield* runJobs(gateway, execution.repository, run, token) : [],
 					);
 					if (result.observation.completed) {
-						yield* recheck.probe(execution);
-						const limited = execution.publications.flatMap(publication =>
+						const probed = yield* recheck.probe(execution);
+						const limited = probed.publications.flatMap(publication =>
 							publication.outcome === 'rate-limited' ? [Date.parse(publication.retryAfter)] : []
 						);
 						if (
 							limited.length && (result.retry || result.observation.kind === 'succeeded'
 								|| (!result.jobs.length && ['failed', 'timed-out'].includes(result.observation.kind)))
 						) {
-							yield* sets.rateLimited(execution, runId, limited);
+							yield* sets.rateLimited(probed, runId, limited);
 							return;
 						}
-						const settled = settleRun(execution, result);
+						const settled = settleRun(probed, result);
 						if (
 							settled.state === 'failed' && runAttempt <= automaticRetries
-							&& (yield* retryable(execution, run, result))
+							&& (yield* retryable(probed, run, result))
 						) {
 							const retried = yield* Effect.result(redispatch(
-								{ ...execution, runAttempt },
-								reopened(execution.publications),
-								`Attempt ${runAttempt}: ${githubFailureReason(result)}; retrying open publications`,
+								{ ...probed, runAttempt },
+								reopened(probed.publications),
+								{ kind: 'automatic-retry', attempt: runAttempt, failure: githubFailureReason(result) },
 							));
 							if (retried._tag === 'Success') return;
 						}
 						const ended = {
 							...settled,
-							runAttempt: execution.workflow?.refs?.distribution && !execution.refPlan
-								? execution.runAttempt
+							runAttempt: probed.workflow?.refs?.distribution && !probed.refPlan
+								? probed.runAttempt
 								: runAttempt,
 						};
 						yield* executions.put(
 							yield* releases.published(ended).pipe(
 								recover(error =>
-									logFailure('release.recheck-failed', error, { executionId: ended.id }).pipe(Effect.as(ended))
+									logFailure('execution.recheck-failed', error, { executionId: ended.id }).pipe(Effect.as(ended))
 								),
 							),
 						);
@@ -219,42 +204,38 @@ export class Dispatcher extends Context.Service<Dispatcher, {
 						const next = { ...settleRun(execution, result), runAttempt };
 						if (
 							next.state !== execution.state || next.reason !== execution.reason || runAttempt !== execution.runAttempt
-							|| JSON.stringify(next.github) !== JSON.stringify(execution.github)
+							|| !structurallyEqual(next.github, execution.github)
 						) yield* executions.put(next);
 					}
 					return;
 				}
-				if (['dispatching', 'uncertain'].includes(execution.state)) {
-					const data = yield* gateway.read(
-						workflowRunsSchema,
-						`/repos/${execution.repository}/actions/workflows/${workflow.file}/runs?event=workflow_dispatch&per_page=100`,
-						token,
-					);
+				if (statesAwaitingTheDispatchedWorkflowRun.includes(execution.state)) {
+					const data = yield* listWorkflowDispatchRuns(gateway, execution.repository, workflow.file, token);
 					const matches = data.workflow_runs.filter(
 						(run) =>
 							run.display_title === expectedRunTitle(execution)
-							&& run.path === `.github/workflows/${workflow.file}`
+							&& run.path === workflowPath(workflow.file)
 							&& run.head_branch === workflow.ref?.replace(/^refs\/(heads|tags)\//, '')
 							&& run.repository.id === execution.repositoryId
 							&& !execution.supersededRuns?.includes(run.id),
 					);
 					const run = matches.length === 1 ? matches[0] : undefined;
 					if (run) {
-						yield* executions.put({
+						yield* executions.put(inState({
 							...execution,
-							state: 'running',
+
 							runId: run.id,
 							runAttempt: run.run_attempt,
 							workflowSha: undefined,
-						});
+						}, 'running'));
 					} else {
-						yield* executions.put({
+						yield* executions.put(inState({
 							...execution,
-							state: 'uncertain',
+
 							reason: matches.length
 								? 'Multiple matching runs require review'
 								: 'Dispatch outcome awaiting reconciliation',
-						});
+						}, 'uncertain'));
 					}
 					return;
 				}
@@ -268,56 +249,46 @@ export class Dispatcher extends Context.Service<Dispatcher, {
 					if (
 						!releaseId || active.some(other =>
 							other.stream === execution.stream
-							&& ['dispatching', 'running', 'uncertain'].includes(other.state)
+							&& runningStates.includes(other.state)
 							&& other.releaseSet?.workflowId !== releaseId
 						)
 					) return;
 				}
 				const reason = yield* commits.moved(execution, token);
 				if (reason) {
-					yield* executions.put({ ...execution, state: 'failed', reason });
+					yield* executions.put(inState({ ...execution, reason }, 'failed'));
 					return;
 				}
-				execution.resolvedInputs = yield* resolveInputs(execution, all);
-				const draftRelease = yield* releases.draft(execution);
-				if (draftRelease) execution.draftRelease = draftRelease;
-				busy.add(execution.stream);
-				yield* executions.put({
-					...execution,
-					state: 'dispatching',
-					attempts: execution.attempts + 1,
-					dispatchedAt: clock.currentTimeMillisUnsafe(),
-				});
-				const dispatched = yield* Effect.result(gateway.read(
-					dispatchSchema,
-					`/repos/${execution.repository}/actions/workflows/${workflow.file}/dispatches`,
-					token,
-					'POST',
-					{
-						ref: workflow.ref,
-						inputs: {
-							...workflow.inputs,
-							...(execution.package ? { package: execution.package.id } : {}),
-							...(execution.titled ? { beepboop_title: runTitle(execution) } : {}),
-							beepboop_execution_id: execution.id,
-						},
+				const resolved: Execution = { ...execution, resolvedInputs: yield* resolveInputs(execution, all) };
+				const draftRelease = yield* releases.draft(resolved);
+				const ready: Execution = draftRelease ? { ...resolved, draftRelease } : resolved;
+				busy.add(ready.stream);
+				yield* executions.put(
+					dispatchingSince({ ...ready, attempts: ready.attempts + 1 }, clock.currentTimeMillisUnsafe()),
+				);
+				const dispatched = yield* Effect.result(dispatchWorkflowRun(gateway, ready.repository, workflow.file, token, {
+					ref: workflow.ref,
+					inputs: {
+						...workflow.inputs,
+						...(ready.package ? { package: ready.package.id } : {}),
+						...(ready.titled ? { [titleInput]: runTitle(ready) } : {}),
+						[executionIdInput]: ready.id,
 					},
-				));
+				}));
 				if (dispatched._tag === 'Failure') {
 					const error = dispatched.failure;
 					if (!(error instanceof GitHubRejection)) return yield* error;
-					yield* executions.put({
-						...execution,
-						state: error.retryAt === undefined ? 'failed' : 'ready',
-						attempts: execution.attempts + 1,
+					yield* executions.put(inState({
+						...ready,
+						attempts: ready.attempts + 1,
 						notBefore: error.retryAt,
 						reason: `Dispatch rejected: ${decodeError(error)}`,
-					});
+					}, error.retryAt === undefined ? 'failed' : 'ready'));
 					return;
 				}
 				const runId = dispatched.success?.workflow_run_id;
 				if (runId) {
-					yield* executions.put({ ...execution, state: 'running', attempts: execution.attempts + 1, runId });
+					yield* executions.put(inState({ ...ready, attempts: ready.attempts + 1, runId }, 'running'));
 				}
 			});
 

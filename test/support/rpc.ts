@@ -27,6 +27,7 @@ export interface Instance<T> {
 	name: string;
 	object: T;
 	storage: MemoryStorage;
+	startupFinished: () => Promise<unknown>;
 }
 
 export class FakeNamespace<T extends Rpc.DurableObjectBranded> {
@@ -41,7 +42,9 @@ export class FakeNamespace<T extends Rpc.DurableObjectBranded> {
 		const existing = this.instances.get(name);
 		if (existing) return existing;
 		const storage = new MemoryStorage(`${this.className}:${name}`, this.trace);
-		const created = { name, object: this.create(durableObjectState(name, storage)), storage };
+		const blockedStartups: Promise<unknown>[] = [];
+		const object = this.create(durableObjectState(name, storage, blockedStartups));
+		const created = { name, object, storage, startupFinished: () => Promise.all(blockedStartups) };
 		this.instances.set(name, created);
 		return created;
 	}

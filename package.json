@@ -56,7 +56,7 @@
 		"prestart": "run -pk types db:local",
 		"start": "astro dev",
 		"sync": "astro sync",
-		"test": "bun scripts/test.ts --check --parallel",
+		"test": "bun scripts/test.ts --check --parallel=6",
 		"test:browser": "playwright test --config browser/playwright.config.ts",
 		"types": "wrangler types >/dev/null",
 		"winget": "bun packages/actions/src/generate-winget.ts"

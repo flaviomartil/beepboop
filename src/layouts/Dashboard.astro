@@ -1,15 +1,16 @@
 ---
 import icon from '@root/assets/beepboop-icon.png';
+import { dashboardSignOutPath } from '@/auth/http/dashboard.ts';
 import Arrow from '@/components/Arrow.astro';
 import Field from '@/components/Field.astro';
-import type { GitHubOutage } from '@/github/status.ts';
+import type { GitHubStatusPageOutage } from '@/github/status.ts';
 import type { Section } from '@/server/sections.ts';
 import { sectionPages, sections } from '@/server/sections.ts';
 import '@/styles/dashboard.css';
 
 interface Props {
 	section: Section;
-	outage: GitHubOutage | undefined;
+	outage: GitHubStatusPageOutage | undefined;
 }
 const { section, outage } = Astro.props;
 const { title, description } = sectionPages[section];
@@ -61,7 +62,7 @@ const { title, description } = sectionPages[section];
 			<div class="sidebar-bottom">
 				<p>Repository-owned releases.</p>
 				<p>One place to follow them.</p>
-				<form action="/auth/logout" method="post">
+				<form action={dashboardSignOutPath} method="post">
 					<button class="quiet">Sign out</button>
 				</form>
 			</div>

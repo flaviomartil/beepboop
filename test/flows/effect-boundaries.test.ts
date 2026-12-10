@@ -1,33 +1,33 @@
 import { expect, spyOn, test } from 'bun:test';
 import { join } from 'node:path';
-import { tokenRequest } from '@root/test/support/actions';
-import type { World } from '@root/test/support/world';
-import { adminSubject, eachWorld, issuer, origin } from '@root/test/support/world';
+import { tokenRequest } from '@root/test/support/actions.ts';
+import type { World } from '@root/test/support/world.ts';
+import { adminSubject, eachWorld, issuer, origin } from '@root/test/support/world.ts';
 import { experimental_AstroContainer } from 'astro/container';
 import { createContext } from 'astro/middleware';
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Result, Schema } from 'effect';
 import { identityToken } from '@/actions/session.ts';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { Client } from '@/cli/client/api';
-import { applyVersionFiles } from '@/discovery/editing/version-files.ts';
-import { fromSync, recover } from '@/kernel/errors/classify.ts';
+import { Client } from '@/cli/client/api.ts';
+import { applyVersionFiles } from '@/discovery/domain/editing/version-files.ts';
+import { yamlData, yamlDocument } from '@/domain/parsing/yaml.ts';
+import { fromSync, recover } from '@/domain/problems/classify.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
 import { responseBytes } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
-import { yamlData, yamlDocument } from '@/kernel/parse/yaml.ts';
 import { decodeSync, mutableStruct } from '@/kernel/schema/structs.ts';
-import { onRequest } from '@/middleware';
-import type { Publication } from '@/publication/publication.ts';
+import { onRequest } from '@/middleware.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import { goManager } from '@/publication/registries/go.ts';
 import { jsrManager } from '@/publication/registries/jsr.ts';
-import { verifyImage } from '@/publication/registries/oci.ts';
+import { ociManager } from '@/publication/registries/oci.ts';
 import { pypiManager } from '@/publication/registries/pypi.ts';
 import type { Manager } from '@/publication/registries/registry.ts';
 import { registryLayer } from '@/publication/registries/registry.ts';
 import { verifyRegistry } from '@/publication/registries/verification.ts';
 import { vscodeManager } from '@/publication/registries/vscode.ts';
 import { setUpJsrPackage } from '@/publication/setup/jsr.ts';
-import { loaders } from '@/server/loaders';
-import { temporaryDirectory } from '@/tooling/runtime';
+import { loaders } from '@/server/loaders.ts';
+import { temporaryDirectory } from '@/tooling/runtime.ts';
 
 let world: World;
 eachWorld(created => {
@@ -88,10 +88,10 @@ test('JSR version bytes and npm channel reads cancel and unlock on interruption'
 	);
 	await interruptBody(response =>
 		verifyRegistry(
-			{ ...publication('npm', 'widget'), channel: 'latest' },
+			{ ...publication('npm', 'widget'), distTag: 'latest' },
 			input => Promise.resolve(String(input).endsWith('/tags') ? response : Response.json({})),
 			'https://registry.test/widget',
-			() => ({ name: 'widget', version: '1.0.0', digest: 'digest' }),
+			() => ({ name: 'widget', version: '1.0.0', digest: 'digest', withdrawn: false }),
 			'https://registry.test/tags',
 		)
 	);
@@ -109,14 +109,14 @@ test('JSR setup reads cancel on both success and error responses', async () => {
 
 test('OCI authentication, manifest bytes, and GitHub release downloads cancel and unlock', async () => {
 	const image = { ...publication('npm', 'ghcr.io/octo/widget'), digest: `sha256:${'a'.repeat(64)}` };
-	await interruptBody(response => verifyImage(image, input =>
+	await interruptBody(response => ociManager.verifyPublication(image, input =>
 		Promise.resolve(
 			String(input).includes('/token') ? response : new Response(null, { status: 401 }),
 		))
 	);
 	await interruptBody(response => {
 		response.headers.set('docker-content-digest', image.digest);
-		return verifyImage(image, () => Promise.resolve(response));
+		return ociManager.verifyPublication(image, () => Promise.resolve(response));
 	});
 	await interruptBody(response =>
 		new RepositoryGateway(world.env, Number(world.env.OWNER_ID), () => Promise.resolve(response))
@@ -181,7 +181,7 @@ test('the incoming CLI token body is cancelled when its request is aborted', asy
 	await interruptBody(response => {
 		const request = new Request(`${origin}/auth/cli/token`, { method: 'POST', body: response.body });
 		return Effect.flatMap(
-			Effect.promise(() => import('@/server/endpoint')),
+			Effect.promise(() => import('@/server/endpoint.ts')),
 			({ handleRequest }) => handleRequest(request),
 		)
 			.pipe(Effect.provide(world.application));

@@ -5,7 +5,8 @@ import { applySetup, previewSetup } from '@root/test/support/setup.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
-import { Automation } from '@/automation/service';
+import { Automation } from '@/automation/service.ts';
+import { requestGrant } from '@/credentials/grant.ts';
 
 let world: World;
 eachWorld(created => {
@@ -59,20 +60,23 @@ jobs:
 		const api = bearer(world, await world.cliSession());
 		await world.run(Effect.gen(function*() {
 			const service = yield* Automation;
-			yield* service.vault().replace(alias, 'fixture-owner-token', 'test');
+			yield* service.vault().replace(alias, 'fixture-owner-token', { kind: 'admin', subject: 'test' });
 			if (alias !== 'crates-io') {
-				yield* service.vault().grant({
-					_tag: 'EnvironmentSecret',
-					id: 'fixture-cargo-grant',
-					alias,
-					repository: repository.name,
-					repositoryId: repository.id,
-					operation: 'publish',
-					workflow: 'publish.yml',
-					ref: 'refs/tags/v*',
-					environment: 'release',
-					secretName,
-				}, 'test');
+				yield* service.vault().grant(
+					yield* requestGrant({
+						delivery: 'environment',
+						id: 'fixture-cargo-grant',
+						alias,
+						repository: repository.name,
+						repositoryId: repository.id,
+						operation: 'publish',
+						workflow: 'publish.yml',
+						ref: 'refs/tags/v*',
+						environment: 'release',
+						secretName,
+					}),
+					{ kind: 'admin', subject: 'test' },
+				);
 			}
 		}));
 		const permissions: unknown[] = [];
@@ -213,7 +217,7 @@ test('missing workflow-write permission preserves safe setup previews without sw
 	expect(plan.blockers.some(message => message.includes('Workflows: write'))).toBe(true);
 	const observed = {
 		...plan.choices,
-		streams: plan.choices.streams.map(({ prepare: _prepare, promote: _promote, ...stream }) => ({
+		streams: plan.choices.streams.map(({ prepare: _prepare, release: _release, ...stream }) => ({
 			...stream,
 			...(stream.observe ? { observe: stream.observe.map(({ needs: _needs, ...binding }) => binding) } : {}),
 		})),
@@ -227,7 +231,7 @@ test('missing workflow-write permission preserves safe setup previews without sw
 			packages: ['pkg:cargo/tool'],
 			required: ['pkg:cargo/tool'],
 			versioning: 'workspace',
-			promote: {
+			release: {
 				file: 'managed.yml',
 				job: 'publish',
 				triggers: 'review',

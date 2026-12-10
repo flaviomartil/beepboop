@@ -1,6 +1,6 @@
 import type { Document, Scalar } from 'yaml';
-import { isScalar, parseDocument, visit } from 'yaml';
-import { githubActionsYamlDocument } from '@/kernel/parse/yaml.ts';
+import { isScalar, visit } from 'yaml';
+import { githubActionsYamlDocument } from '@/domain/parsing/yaml.ts';
 
 interface Pin {
 	repository: string;
@@ -46,7 +46,7 @@ export function renderWorkflow(document: Document): string {
 
 function endsInKeptBlock(rendered: string): boolean {
 	const scalars: Scalar[] = [];
-	visit(parseDocument(rendered), {
+	visit(githubActionsYamlDocument(rendered), {
 		Scalar(_, scalar) {
 			scalars.push(scalar);
 		},

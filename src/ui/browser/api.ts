@@ -1,7 +1,7 @@
 import { Data, Effect } from 'effect';
-import type { Transport, Unreachable } from '@/contract/client';
-import { ApiFailure, call, elevatedCall, send } from '@/contract/client';
-import type { Route } from '@/contract/routes';
+import type { InvalidRequest, Transport, Unreachable } from '@/contract/client.ts';
+import { ApiFailure, call, elevatedCall, send } from '@/contract/client.ts';
+import type { Route } from '@/contract/routes.ts';
 import type { Contract, Decoded, Encoded } from '@/kernel/schema/structs.ts';
 
 export class SessionExpired extends Data.TaggedError('SessionExpired')<{ readonly message: string }> {}
@@ -34,14 +34,14 @@ function expired(failure: ApiFailure): Effect.Effect<never, ApiFailure | Session
 export function api<Q extends Contract, S extends Contract>(
 	route: Route<Q, S>,
 	input: Encoded<Q>,
-): Effect.Effect<Decoded<S>, ApiFailure | Unreachable | SessionExpired> {
+): Effect.Effect<Decoded<S>, ApiFailure | Unreachable | InvalidRequest | SessionExpired> {
 	return call(route, input, browser).pipe(Effect.catchTag('ApiFailure', expired));
 }
 export function elevatedApi<Q extends Contract, S extends Contract, E>(
 	route: Route<Q, S>,
 	input: (proof: string | undefined) => Encoded<Q>,
 	prove: Effect.Effect<string, E>,
-): Effect.Effect<Decoded<S>, ApiFailure | Unreachable | SessionExpired | E> {
+): Effect.Effect<Decoded<S>, ApiFailure | Unreachable | InvalidRequest | SessionExpired | E> {
 	return elevatedCall(route, input, browser, prove).pipe(
 		Effect.catchIf((error): error is ApiFailure => error instanceof ApiFailure, expired),
 	);

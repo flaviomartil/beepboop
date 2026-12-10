@@ -197,7 +197,11 @@ export function executionContext(): ExecutionContext {
 	};
 }
 
-export function durableObjectState(name: string, storage: MemoryStorage): DurableObjectState {
+export function durableObjectState(
+	name: string,
+	storage: MemoryStorage,
+	blockedStartups: Promise<unknown>[] = [],
+): DurableObjectState {
 	const id: DurableObjectId = {
 		name,
 		toString: () => name,
@@ -217,7 +221,11 @@ export function durableObjectState(name: string, storage: MemoryStorage): Durabl
 			clone: () => unsupported('facets'),
 		},
 		waitUntil: deferBackground,
-		blockConcurrencyWhile: callback => callback(),
+		blockConcurrencyWhile: callback => {
+			const running = callback();
+			blockedStartups.push(running);
+			return running;
+		},
 		acceptWebSocket: () => unsupported('acceptWebSocket'),
 		getWebSockets: () => [],
 		setWebSocketAutoResponse() {},

@@ -4,7 +4,7 @@ export const sections = [
 	'packages',
 	'notifications',
 	'releases',
-	'runs',
+	'executions',
 	'winget',
 	'secrets',
 	'activity',
@@ -48,12 +48,12 @@ export const sectionPages = {
 		path: '/releases',
 		nav: 'Prepare a release',
 		title: 'Prepare a release',
-		description: 'Choose what to release, review the changes, then open a preparation pull request.',
+		description: 'Choose what to release, review the changes, then open a version PR.',
 	},
-	runs: {
-		path: '/runs',
-		nav: 'Release runs',
-		title: 'Release runs',
+	executions: {
+		path: '/executions',
+		nav: 'Executions',
+		title: 'Executions',
 		description: 'See what shipped, what is waiting, and what needs your attention.',
 	},
 	winget: {
@@ -64,21 +64,21 @@ export const sectionPages = {
 	},
 	secrets: {
 		path: '/secrets',
-		nav: 'Secrets',
-		title: 'Secrets',
+		nav: 'Credentials',
+		title: 'Credentials',
 		description: 'Store publishing credentials and choose which workflows may use them.',
 	},
 	activity: {
 		path: '/activity',
 		nav: 'Activity',
 		title: 'Activity',
-		description: 'The history of release operations, access changes, and workflow requests.',
+		description: 'The history of executions, grant changes, and workflow requests.',
 	},
 	security: {
 		path: '/security',
-		nav: 'Security keys',
-		title: 'Security keys',
-		description: 'Use a physical security key to approve access to publishing credentials.',
+		nav: 'Authenticators',
+		title: 'Authenticators',
+		description: 'Use an authenticator to approve credential changes and grants.',
 	},
 } as const satisfies Record<Section, SectionPage>;
 

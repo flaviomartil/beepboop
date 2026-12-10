@@ -1,36 +1,35 @@
 import type { GitHubJobKind, GitHubRunState } from '@/domain/github-run-state.ts';
+import type { GitHubRunConclusion, GitHubRunStatus } from '@/github/run-values.ts';
 
 export interface RunJob {
 	name: string;
-	status: string;
-	conclusion: string | null;
+	status: GitHubRunStatus;
+	conclusion: GitHubRunConclusion | null;
 	started_at?: string | null | undefined;
 	completed_at?: string | null | undefined;
 	runner_id?: number | null | undefined;
 	steps?: readonly unknown[] | null | undefined;
 }
 
-const conclusions = {
-	success: 'succeeded',
-	failure: 'failed',
-	cancelled: 'cancelled',
-	skipped: 'skipped',
-	neutral: 'neutral',
-	timed_out: 'timed-out',
-	action_required: 'action-required',
-	startup_failure: 'startup-failure',
-	stale: 'stale',
-} as const satisfies Record<string, GitHubJobKind>;
+const conclusions: ReadonlyMap<unknown, GitHubJobKind> = new Map<unknown, GitHubJobKind>([
+	['success', 'succeeded'],
+	['failure', 'failed'],
+	['cancelled', 'cancelled'],
+	['skipped', 'skipped'],
+	['neutral', 'neutral'],
+	['timed_out', 'timed-out'],
+	['action_required', 'action-required'],
+	['startup_failure', 'startup-failure'],
+	['stale', 'stale'],
+]);
+
+const waitingStatuses: ReadonlySet<unknown> = new Set(['queued', 'requested', 'pending', 'waiting']);
 
 function kind(status: unknown, conclusion: unknown): GitHubJobKind {
-	if (status === 'completed') {
-		return typeof conclusion === 'string' && Object.hasOwn(conclusions, conclusion)
-			? conclusions[conclusion as keyof typeof conclusions]
-			: 'unknown';
-	}
+	if (status === 'completed') return conclusions.get(conclusion) ?? 'unknown';
 	if (conclusion !== null && conclusion !== undefined) return 'unknown';
 	if (status === 'in_progress') return 'running';
-	if (['queued', 'requested', 'pending', 'waiting'].includes(String(status))) return 'waiting';
+	if (waitingStatuses.has(status)) return 'waiting';
 	return 'unknown';
 }
 

@@ -1,14 +1,17 @@
 import { Effect } from 'effect';
+import { packageVersionChangedEvent, releaseAutomationEvent } from '@/domain/automation-events.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
-import type { ReadyRepository } from '@/domain/repository';
-import { readiness, requireReady } from '@/domain/repository';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import type { ReadyRepository } from '@/domain/repository.ts';
+import { readiness, requireReady } from '@/domain/repository.ts';
+import type { WatchedPackageReference } from '@/domain/watched-registries.ts';
+import { parseWatchedPackage } from '@/domain/watched-registries.ts';
 import type { ReleaseEvents } from '@/notifications/adapters/d1/events.ts';
 import { matchesSubscription } from '@/notifications/subscriptions.ts';
 import { createExecution } from '@/release/domain/execution/execution.ts';
 import type { AutomationEvent, Execution, SubscriptionDelivery } from '@/release/domain/execution/types.ts';
-import { executionId } from '@/release/domain/identity-keys.ts';
+import { subscriptionIssueId } from '@/release/domain/identity-keys.ts';
 
 export interface EventDelivery {
 	readonly events: ReleaseEvents;
@@ -16,8 +19,7 @@ export interface EventDelivery {
 	readonly repository: (id: number) => Effect.Effect<RepositoryRecord | undefined, DomainError>;
 	readonly packagePublished: (
 		repositoryId: number,
-		registry: string,
-		name: string,
+		reference: WatchedPackageReference,
 		version: string,
 	) => Effect.Effect<void, DomainError>;
 	readonly openIssue: (
@@ -32,7 +34,7 @@ export const deliverPending = Effect.fnUntraced(function*(delivery: EventDeliver
 	for (const pending of yield* delivery.events.pending()) {
 		const delivered = yield* Effect.gen(function*() {
 			const repository = yield* delivery.repository(pending.repositoryId);
-			if (!repository) return yield* precondition('Destination unavailable');
+			if (!repository) return yield* precondition('Repository unavailable');
 			const ready = yield* requireReady(repository);
 			if ('issue' in pending) {
 				yield* delivery.openIssue(ready, pending.id, pending.issue);
@@ -44,36 +46,41 @@ export const deliverPending = Effect.fnUntraced(function*(delivery: EventDeliver
 
 export const deliverEvent = Effect.fnUntraced(function*(delivery: EventDelivery, event: AutomationEvent) {
 	if (
-		event.event === 'release'
+		event.event === releaseAutomationEvent
 		&& (!event.release || event.release.repository.name !== event.source
 			|| event.release.version !== event.version)
 	) {
 		return yield* precondition('Release event requires its upstream identity');
 	}
 	const deliveries: SubscriptionDelivery[] = [];
-	const separator = event.source.indexOf(':');
-	const published = event.event === 'package.version.changed' && event.version && separator > 0
-		? {
-			registry: event.source.slice(0, separator),
-			name: event.source.slice(separator + 1),
-			version: event.version,
-		}
+	const reference = event.event === packageVersionChangedEvent ? parseWatchedPackage(event.source) : undefined;
+	const published = reference && event.version ? { reference, version: event.version } : undefined;
+	const repositories = yield* delivery.repositories;
+	const upstream = event.event === releaseAutomationEvent ? event.release : undefined;
+	const sourceStreams = upstream
+		&& repositories.find(repository =>
+			repository.id === upstream.repository.id && repository.name === upstream.repository.name
+		)?.configuration?.streams;
+	const sourceStream = upstream && sourceStreams && Object.hasOwn(sourceStreams, upstream.stream)
+		? sourceStreams[upstream.stream]
 		: undefined;
-	for (const stored of yield* delivery.repositories) {
+	for (const stored of repositories) {
 		const state = readiness(stored);
 		if (state.kind !== 'ready') continue;
 		const repository = state.repository;
 		if (
 			published
-			&& repository.inventory.packages.some(pkg => pkg.manager === published.registry && pkg.name === published.name)
+			&& repository.inventory.packages.some(pkg =>
+				pkg.manager === published.reference.registry && pkg.name === published.reference.name
+			)
 		) {
-			yield* delivery.packagePublished(repository.id, published.registry, published.name, published.version);
+			yield* delivery.packagePublished(repository.id, published.reference, published.version);
 		}
 		for (const subscription of repository.configuration.subscriptions) {
-			if (!matchesSubscription(subscription, event)) continue;
+			if (!matchesSubscription(subscription, event, sourceStream)) continue;
 			if ('issue' in subscription) {
 				if (!event.version) continue;
-				const id = yield* executionId(repository.id, subscription.id, 'issue', `package:${event.id}`);
+				const id = yield* subscriptionIssueId(repository.id, subscription.id, event.id);
 				deliveries.push({
 					id,
 					eventId: event.id,
@@ -89,7 +96,7 @@ export const deliverEvent = Effect.fnUntraced(function*(delivery: EventDelivery,
 				createExecution(repository, {
 					stream: subscription.stream,
 					operation: subscription.operation,
-					eventId: `${subscription.id}:${event.id}`,
+					trigger: { kind: 'subscription', subscriptionId: subscription.id, eventId: event.id },
 					sourceSha: repository.sha,
 					version: event.version,
 					upstreamRelease: event.release,

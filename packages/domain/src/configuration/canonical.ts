@@ -2,7 +2,9 @@ import { Predicate, Result } from 'effect';
 import { readableConfiguration } from '@/domain/configuration/names.ts';
 import type { Package } from '@/domain/inventory.ts';
 import { packageId, soleMatch } from '@/domain/package-identity.ts';
+import { parsePresetReference } from '@/domain/preset.ts';
 import { configurableStarts } from '@/domain/release-start.ts';
+import { structurallyEqual } from '@/kernel/collections/structural-equality.ts';
 
 type Rewrite = (reference: string) => string;
 
@@ -44,12 +46,12 @@ function field(key: string, value: unknown, rewrite: Rewrite): unknown {
 		case 'packageTags':
 		case 'mustPublish':
 			return references(value, rewrite);
-		case 'needs':
+		case 'publicationNeeds':
 			return Predicate.isObject(value)
 				? Object.fromEntries(Object.entries(value).map(([id, needs]) => [rewrite(id), references(needs, rewrite)]))
 				: value;
 		case 'prepare':
-		case 'promote':
+		case 'release':
 			return role(value, rewrite);
 		case 'workflows':
 			return Predicate.isObject(value)
@@ -69,7 +71,12 @@ function stream(value: unknown, rewrite: Rewrite): unknown {
 }
 
 export function canonicalConfiguration(value: unknown, packages: readonly Package[]): unknown {
-	const readable = readableConfiguration(value);
+	// Preserve both operation names in raw documents until the external presets can resolve their references.
+	const hasExternalPresets = Predicate.isObject(value) && Array.isArray(value.extends)
+		&& value.extends.some(reference =>
+			typeof reference === 'string' && parsePresetReference(reference)?.kind === 'github'
+		);
+	const readable = readableConfiguration(value, hasExternalPresets ? null : undefined);
 	if (!Predicate.isObject(readable) || !Predicate.isObject(readable.streams)) return readable;
 	const rewrite = purlOf(packages);
 	return {
@@ -81,5 +88,5 @@ export function canonicalConfiguration(value: unknown, packages: readonly Packag
 }
 
 export function outdatedConfiguration(value: unknown, packages: readonly Package[]): boolean {
-	return JSON.stringify(canonicalConfiguration(value, packages)) !== JSON.stringify(value);
+	return !structurallyEqual(canonicalConfiguration(value, packages), value);
 }

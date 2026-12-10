@@ -19,7 +19,8 @@
 			"@/actions/*": ["./packages/actions/src/*"],
 			"@/setup/*": ["./packages/setup/src/*"],
 			"@/release/*": ["./packages/release/src/*"],
-			"@/server/*": ["./packages/server/src/*", "./src/server/*"]
+			"@/server/*": ["./packages/server/src/*", "./src/server/*"],
+			"@/contract/*": ["./packages/contract/src/*"]
 		},
 		"target": "ES2022",
 		"module": "ESNext",

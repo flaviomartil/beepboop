@@ -1,4 +1,4 @@
-import { object } from '@/discovery/managers/manifest-editing.ts';
+import { object } from '@/discovery/domain/managers/manifest-editing.ts';
 
 export const ownerId = 6353477;
 export const ownerLogin = 'octo';
@@ -14,7 +14,7 @@ export interface Commit {
 	parents: string[];
 	message: string;
 	verified: boolean;
-	authorId: number;
+	authorId: number | null;
 }
 export interface Pull {
 	number: number;
@@ -39,6 +39,7 @@ export interface Run {
 	event: string;
 	headSha: string;
 	headBranch: string | null;
+	headRepositoryId?: number | null;
 	status: string;
 	conclusion: string | null;
 	attempt: number;
@@ -76,6 +77,7 @@ export interface TreeEntry {
 export interface Repository {
 	id: number;
 	name: string;
+	owner?: { id: number; login: string };
 	defaultBranch: string;
 	private: boolean;
 	trees: Map<string, Map<string, TreeEntry>>;
@@ -158,7 +160,7 @@ export class FakeGitHub {
 		this.route(
 			'GET',
 			/^\/app\/installations$/,
-			() => json([{ id: installationId, account: { id: ownerId, login: ownerLogin } }]),
+			() => json([{ id: installationId, account: { id: ownerId, login: ownerLogin }, suspended_at: this.suspendedAt }]),
 		);
 		this.route(
 			'POST',
@@ -193,7 +195,7 @@ export class FakeGitHub {
 			if (this.uninstalled.has(repository.name)) throw new HttpError(404, 'Not Found');
 			return json({
 				id: installationId,
-				account: { id: ownerId, login: ownerLogin },
+				account: repository.owner ?? { id: ownerId, login: ownerLogin },
 				suspended_at: this.suspendedAt,
 			});
 		});
@@ -203,7 +205,7 @@ export class FakeGitHub {
 				id: repository.id,
 				node_id: `R_${repository.id}`,
 				full_name: repository.name,
-				owner: { id: ownerId, login: ownerLogin },
+				owner: repository.owner ?? { id: ownerId, login: ownerLogin },
 				default_branch: repository.defaultBranch,
 				private: repository.private,
 				allow_auto_merge: repository.allowAutoMerge,
@@ -218,7 +220,7 @@ export class FakeGitHub {
 			return json({
 				sha: commit.sha,
 				commit: { message: commit.message, verification: { verified: commit.verified } },
-				author: { id: commit.authorId },
+				author: commit.authorId === null ? null : { id: commit.authorId },
 			});
 		});
 		this.route('GET', new RegExp(`^${repo}/git/trees/([0-9a-f]{40})$`), (match, url) => {
@@ -603,7 +605,7 @@ export class FakeGitHub {
 					const commit = this.resolve(repository, sha);
 					return {
 						sha,
-						author: { id: commit.authorId },
+						author: commit.authorId === null ? null : { id: commit.authorId },
 						parents: commit.parents.map(sha => ({ sha })),
 						commit: { tree: { sha: commit.tree }, verification: { verified: commit.verified } },
 					};
@@ -1107,7 +1109,7 @@ export class FakeGitHub {
 			run_attempt: run.attempt,
 			display_title: run.title,
 			repository: { id: repository.id },
-			head_repository: { id: repository.id },
+			head_repository: run.headRepositoryId === null ? null : { id: run.headRepositoryId ?? repository.id },
 		};
 	}
 	private releaseJson(repository: Repository, release: Release) {

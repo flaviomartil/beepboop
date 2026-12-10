@@ -1,12 +1,12 @@
 import { Clock, Effect, Schema } from 'effect';
+import { decode, textSchema } from '@/domain/parsing/schema-result.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import type { RefState } from '@/domain/refs.ts';
 import type { GitObject } from '@/github/resources.ts';
 import { createdTagSchema, gitTagSchema } from '@/github/resources.ts';
 import type { GitHubRequests } from '@/github/transport.ts';
 import { GitHubRejection, rateLimited } from '@/github/transport.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import { decode, textSchema } from '@/kernel/schema/result.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
 import { looseStruct, mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
 

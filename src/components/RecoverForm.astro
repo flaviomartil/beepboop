@@ -1,14 +1,21 @@
 ---
+import { routes } from '@/contract/routes.ts';
+import type { RecoveryAction } from '@/contract/views.ts';
+
 interface Props {
 	id: string;
-	recovery: 'reconcile' | 'retry';
+	recovery: RecoveryAction;
 	label: string;
 }
 const { id, recovery, label } = Astro.props;
 ---
-<form data-action="recover" method="post" action="/api/executions/recover">
+<form
+	data-action="recover"
+	method="post"
+	action={routes.executionsRecover.path}
+>
 	<input type="hidden" name="id" value={id}>
-	<input type="hidden" name="action" value={recovery}>
+	<input type="hidden" name="recovery" value={recovery}>
 	<slot name="detail" />
 	<button aria-label={label}><slot /></button>
 </form>

@@ -1,10 +1,10 @@
 import { Effect } from 'effect';
-import { goDiscoverer, splitModulePath } from '@/discovery/managers/go.ts';
-import { object } from '@/discovery/managers/manifest-editing.ts';
+import { goDiscoverer, splitModulePath } from '@/discovery/domain/managers/go.ts';
+import { object } from '@/discovery/domain/managers/manifest-editing.ts';
 import { responseJson } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
 import { ioConcurrency } from '@/kernel/http/retry.ts';
-import type { Publication } from '@/publication/publication.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import type { CheckOutcome } from '@/publication/registries/outcome.ts';
 import type { Adapter } from '@/publication/registries/registry.ts';
 import {

@@ -1,19 +1,21 @@
-import { Effect } from 'effect';
-import { cliSubject } from '@/auth/cli-sessions.ts';
+import { Duration, Effect } from 'effect';
+import { cliBearer, cliSubject } from '@/auth/cli-sessions.ts';
 import { AuthPages } from '@/auth/pages.ts';
 import type { AuthBindings, AuthenticationDependencies } from '@/auth/service.ts';
-import { fromJson, fromPromise, toDomainError } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { cliToken, confirmationCode, loginSecretPattern } from '@/auth/session-secrets.ts';
+import { fromPromise, toDomainError } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { sha256Hex } from '@/kernel/crypto/sha256.ts';
 import { responseText } from '@/kernel/http/body.ts';
-import { cliToken, confirmationCode, loginSecretPattern, sha256Hex } from '@/kernel/schema/ids.ts';
-import { record, string } from '@/kernel/schema/result.ts';
+
+export const cliApprovalLifetime = Duration.minutes(5);
 
 /** Browser approval and a one-time, verifier-bound exchange, using the existing OAuth login. */
 export function cliAuthRoute(
 	request: Request,
 	env: AuthBindings,
 	verify: (request: Request, env: AuthBindings) => Effect.Effect<string, DomainError>,
-	dependencies: Pick<AuthenticationDependencies, 'sessions' | 'cliSessions'>,
+	dependencies: Pick<AuthenticationDependencies, 'ephemeralDocuments' | 'cliSessions'>,
 ): Effect.Effect<Response, DomainError, AuthPages> {
 	return Effect.gen(function*() {
 		const url = new URL(request.url);
@@ -23,26 +25,21 @@ export function cliAuthRoute(
 			const verifier = yield* responseText(request).pipe(Effect.mapError(({ cause }) => toDomainError(cause)));
 			if (!loginSecretPattern.test(verifier)) return json({ error: 'Invalid login verifier' }, 400);
 			const hash = yield* fromPromise(() => sha256Hex(verifier));
-			const document = yield* dependencies.sessions.take(`cli-approval:${hash}`);
-			if (document === undefined) return json({ pending: true }, 202);
-			const approval = yield* Effect.fromResult(record(yield* fromJson(document)));
+			const approval = yield* dependencies.ephemeralDocuments.take('cli-approval', hash);
+			if (approval === undefined) return json({ pending: true }, 202);
 			if (approval.subject !== env.ADMIN_SUBJECT) return json({ error: 'Access denied' }, 403);
 			const token = cliToken();
-			const subject = yield* Effect.fromResult(string(approval.subject));
 			// Store only hashes of terminal credentials; the browser never receives them.
-			yield* dependencies.cliSessions.create(yield* fromPromise(() => sha256Hex(token)), subject);
+			yield* dependencies.cliSessions.create(yield* fromPromise(() => sha256Hex(token)), approval.subject);
 			return json({ token });
 		}
 		if (url.pathname === '/auth/cli/logout' && request.method === 'POST') {
-			if (
-				!(yield* cliSubject(request, env, dependencies.cliSessions).pipe(
-					Effect.as(true),
-					Effect.orElseSucceed(() => false),
-				))
-			) {
-				return json({ error: 'CLI session revoked' }, 401);
-			}
-			const token = request.headers.get('authorization')?.slice(7) ?? '';
+			const token = cliBearer(request);
+			const signedIn = yield* cliSubject(request, env, dependencies.cliSessions).pipe(
+				Effect.as(true),
+				Effect.orElseSucceed(() => false),
+			);
+			if (token === undefined || !signedIn) return json({ error: 'CLI session revoked' }, 401);
 			yield* dependencies.cliSessions.revoke(yield* fromPromise(() => sha256Hex(token)));
 			return json({ ok: true });
 		}
@@ -68,7 +65,7 @@ export function cliAuthRoute(
 		const approved = request.method === 'POST';
 		if (approved) {
 			if (request.headers.get('origin') !== env.APPLICATION_ORIGIN) return json({ error: 'Invalid origin' }, 403);
-			yield* dependencies.sessions.offer('cli-approval', `cli-approval:${challenge}`, { subject }, 300000);
+			yield* dependencies.ephemeralDocuments.offer('cli-approval', challenge, { subject }, cliApprovalLifetime);
 		}
 		const pages = yield* AuthPages;
 		return new Response(

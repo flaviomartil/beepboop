@@ -1,6 +1,6 @@
 import { Result } from 'effect';
-import type { SecurityKeyError } from '@/cli/fido2/types';
-import { rejectSecurityKey } from '@/cli/fido2/types';
+import type { SecurityKeyError } from '@/cli/fido2/types.ts';
+import { rejectSecurityKey } from '@/cli/fido2/types.ts';
 
 export type CborValue = number | string | boolean | Uint8Array | CborValue[] | CborMap;
 export type CborMap = Map<number | string, CborValue>;

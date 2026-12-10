@@ -1,19 +1,19 @@
 import { Result, Schema } from 'effect';
 import { registryLabel } from '@/domain/catalog.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import type { Package } from '@/domain/inventory.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import type { LedgerEntry, LedgerPackage } from '@/domain/publication-ledger-protocol.ts';
+import { ledgerManagers, releasedState } from '@/domain/publication-ledger-protocol.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
-import { mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
-import type { LedgerEntry, LedgerManager, LedgerPackage } from '@/publication/contract.ts';
-import { ledgerManagers } from '@/publication/contract.ts';
-import type { Publication } from '@/publication/publication.ts';
-import type { PublishKind } from '@/publication/publish-pace.ts';
+import { decodeSync, mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
+import type { PublishKind } from '@/publication/domain/publish-kinds.ts';
+import { publishKinds } from '@/publication/domain/publish-kinds.ts';
 
-export const registries: Record<LedgerManager, string> = {
-	cargo: registryLabel('cargo'),
-	pypi: registryLabel('pypi'),
-	npm: registryLabel('npm'),
-};
+export function runHolder(runId: number, runAttempt: number): string {
+	return `${runId}:${runAttempt}`;
+}
 export const leaseDuration = 15 * 60_000;
 export const rateLimitAttempts = 5;
 
@@ -52,9 +52,9 @@ const record = mutableStruct({
 	required: Schema.Boolean,
 	dependencies: mutableArray(Schema.String),
 	generated: Schema.optional(Schema.Boolean),
-	channel: Schema.optional(Schema.String),
+	distTag: Schema.optional(Schema.String),
 	digest: Schema.optional(Schema.String),
-	reservation: Schema.optional(Schema.Literals(['new', 'update'])),
+	publishKind: Schema.optional(Schema.Literals(publishKinds)),
 	notBefore: Schema.optional(Schema.Finite),
 	status,
 	attempts: mutableArray(attempt),
@@ -67,6 +67,30 @@ export const ledgerSchema = mutableStruct({
 	records: mutableArray(record),
 });
 export type Ledger = Decoded<typeof ledgerSchema>;
+const storedLedgerSchema = mutableStruct({
+	...ledgerSchema.fields,
+	records: mutableArray(mutableStruct({
+		...record.fields,
+		reservation: Schema.optional(Schema.Literals(publishKinds)),
+		channel: Schema.optional(Schema.String),
+	})),
+});
+
+export function decodeStoredLedger(value: unknown): Ledger {
+	const stored = decodeSync(storedLedgerSchema, value);
+	return {
+		...stored,
+		records: stored.records.map(({ reservation, channel, ...current }) => {
+			const publishKind = current.publishKind ?? reservation;
+			const distTag = current.distTag ?? channel;
+			return {
+				...current,
+				...(publishKind === undefined ? {} : { publishKind }),
+				...(distTag === undefined ? {} : { distTag }),
+			};
+		}),
+	};
+}
 
 export type Availability =
 	| { kind: 'open' }
@@ -100,7 +124,7 @@ export function availability(record: LedgerRecord, holder: string, now: number):
 				? {
 					kind: 'wait',
 					until: status.retryAfter,
-					reason: `${registries[record.manager]} rate limits ${label(record)} until ${
+					reason: `${registryLabel(record.manager)} rate limits ${label(record)} until ${
 						new Date(status.retryAfter).toISOString()
 					}`,
 				}
@@ -110,7 +134,7 @@ export function availability(record: LedgerRecord, holder: string, now: number):
 				? {
 					kind: 'wait',
 					until: record.notBefore ?? now,
-					reason: `${registries[record.manager]} allows ${label(record)} at ${
+					reason: `${registryLabel(record.manager)} allows ${label(record)} at ${
 						new Date(record.notBefore ?? now).toISOString()
 					}`,
 				}
@@ -168,7 +192,7 @@ export function publish(record: LedgerRecord, holder: string, url: string, now: 
 export function rateLimit(record: LedgerRecord, holder: string, retryAfter: number, now: number): LedgerRecord {
 	const limited = record.attempts.filter(entry => entry.holder === holder && entry.event === 'rate-limited').length;
 	if (limited + 1 >= rateLimitAttempts) {
-		return fail(record, holder, `${registries[record.manager]} kept rate limiting ${label(record)}`, false, now);
+		return fail(record, holder, `${registryLabel(record.manager)} kept rate limiting ${label(record)}`, false, now);
 	}
 	return settle(
 		record,
@@ -198,17 +222,15 @@ export function fail(
 }
 
 export function released(record: LedgerRecord): boolean {
-	return ['uploaded', 'published', 'reused'].includes(record.status.state);
+	return releasedState(record.status.state);
 }
 
 export function entry(record: LedgerRecord): LedgerEntry {
+	const fields = { purl: record.purl, required: record.required };
 	const status = record.status;
-	return {
-		purl: record.purl,
-		required: record.required,
-		state: status.state,
-		...('error' in status ? { error: status.error } : {}),
-	};
+	return status.state === 'failed-retryable' || status.state === 'failed-permanent'
+		? { ...fields, state: status.state, error: status.error }
+		: { ...fields, state: status.state };
 }
 
 export function view(record: LedgerRecord): LedgerPackage {
@@ -221,7 +243,7 @@ export function view(record: LedgerRecord): LedgerPackage {
 		manifest: record.manifest,
 		required: record.required,
 		...(record.generated ? { generated: true } : {}),
-		...(record.channel ? { channel: record.channel } : {}),
+		...(record.distTag ? { distTag: record.distTag } : {}),
 	};
 }
 
@@ -268,6 +290,6 @@ export function pacedPublication(record: LedgerRecord, until: number): Publicati
 	};
 }
 
-export function reservation(publicationStatus: string | undefined): PublishKind {
+export function publishKindOf(publicationStatus: Package['publicationStatus']): PublishKind {
 	return publicationStatus === 'missing' ? 'new' : 'update';
 }

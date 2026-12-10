@@ -1,15 +1,20 @@
 import type { FlagBuilder, FlagConfig } from '@kjanat/dreamcli';
 import { flag } from '@kjanat/dreamcli';
-import { binaryCandidates, packageCandidates } from '@/cli/commands/adopt/complete';
-import type { SetupFlagPath } from '@/cli/commands/adopt/flags';
-import { setupFlagPaths } from '@/cli/commands/adopt/flags';
+import { binaryCandidates, packageCandidates } from '@/cli/commands/adopt/complete.ts';
+import type { SetupFlagPath } from '@/cli/commands/adopt/flags.ts';
+import { setupFlagPaths } from '@/cli/commands/adopt/flags.ts';
 import { binaryTargets } from '@/domain/binary-platforms.ts';
-import { approvalPolicies, configurableStarts, versionBumps } from '@/domain/release-start.ts';
+import { configurableStarts } from '@/domain/release-start.ts';
 import {
 	companionModulesSentence,
-	existingTriggerChoices,
+	existingTriggersChoices,
 	existingTriggersQuestion,
+	legacyApprovalPolicies,
+	legacyVersionings,
+	legacyVersionLandings,
+	legacyWorkflowTriggers,
 	mustPublishSentence,
+	publicationNeedsSentence,
 	publishWhenQuestion,
 	publishWhens,
 	startFromQuestion,
@@ -20,11 +25,9 @@ import {
 	versionScopeQuestion,
 	versionScopes,
 } from '@/domain/setup-terms.ts';
-import { workflowTriggers } from '@/domain/workflow-setup.ts';
-import { streamVersionings } from '@/setup/contract.ts';
 
 export const describedSetupFlags = {
-	stream: flag.string().describe('Release group the setup flags change; needed when the proposal has several'),
+	stream: flag.string().describe('Release stream the setup flags change; needed when the proposal has several'),
 	package: flag.array(flag.string()).complete(packageCandidates).describe(
 		'Package to release, by name or package URL; repeat it',
 	),
@@ -37,37 +40,44 @@ export const describedSetupFlags = {
 	'publish-when': flag.enum(publishWhens).describe(publishWhenQuestion),
 	'version-pr-merge': flag.enum(versionPrMerges).describe(versionPrMergeQuestion),
 	required: flag.array(flag.string()).deprecated('Use --must-publish'),
-	versioning: flag.enum(streamVersionings).deprecated('Use --version-scope'),
+	versioning: flag.enum(legacyVersionings).deprecated('Use --version-scope'),
 	start: flag.array(flag.enum(configurableStarts)).deprecated('Use --start-from'),
-	bump: flag.enum(versionBumps).deprecated('Use --version-lands'),
-	approval: flag.enum(approvalPolicies).deprecated('Use --publish-when'),
+	bump: flag.enum(legacyVersionLandings).deprecated('Use --version-lands'),
+	approval: flag.enum(legacyApprovalPolicies).deprecated('Use --publish-when'),
 	'version-source': flag.string().describe('Advanced: versionSource as JSON'),
 	'version-files': flag.string().describe('Advanced: versionFiles as JSON'),
 	'companion-module': flag.array(flag.string()).describe(`${companionModulesSentence.slice(0, -1)}; repeat it`),
 	observe: flag.string().describe('Advanced: observed workflows as JSON'),
-	needs: flag.string().describe('Advanced: package dependencies as JSON'),
+	'publication-needs': flag.string().describe(`Advanced: ${publicationNeedsSentence}, as JSON`),
+	needs: flag.string().deprecated('Use --publication-needs'),
 	operations: flag.string().describe('Advanced: extra operations as JSON'),
 	'prepare-file': flag.string().describe('Preparation workflow file'),
 	'prepare-job': flag.string().describe('Job in the preparation workflow'),
-	'prepare-existing-triggers': flag.enum(existingTriggerChoices).describe(
+	'prepare-existing-triggers': flag.enum(existingTriggersChoices).describe(
 		`Preparation workflow: ${existingTriggersQuestion}`,
 	),
-	'prepare-triggers': flag.enum(workflowTriggers).deprecated('Use --prepare-existing-triggers'),
+	'prepare-triggers': flag.enum(legacyWorkflowTriggers).deprecated('Use --prepare-existing-triggers'),
 	'prepare-commands': flag.string().describe('Bash commands of the preparation job'),
 	'prepare-publication-steps': flag.string().describe('Advanced: preparation publicationSteps as JSON'),
 	'prepare-credentials': flag.string().describe('Advanced: preparation credentials as JSON'),
-	'prepare-tag-prefix': flag.string().describe('Version tag prefix of the preparation workflow'),
-	'prepare-binaries': flag.string().describe('Advanced: preparation binaries as JSON'),
-	'promote-file': flag.string().describe('Publishing workflow file'),
-	'promote-job': flag.string().describe('Job in the publishing workflow'),
-	'promote-existing-triggers': flag.enum(existingTriggerChoices).describe(
-		`Publishing workflow: ${existingTriggersQuestion}`,
+	'release-file': flag.string().describe('Release workflow file'),
+	'release-job': flag.string().describe('Job in the release workflow'),
+	'release-existing-triggers': flag.enum(existingTriggersChoices).describe(
+		`Release workflow: ${existingTriggersQuestion}`,
 	),
-	'promote-triggers': flag.enum(workflowTriggers).deprecated('Use --promote-existing-triggers'),
-	'promote-commands': flag.string().describe('Bash commands of the publishing job'),
-	'promote-publication-steps': flag.string().describe('Advanced: publicationSteps as JSON'),
-	'promote-credentials': flag.string().describe('Advanced: publishing credentials as JSON'),
-	'promote-tag-prefix': flag.string().describe('Version tag prefix of the publishing workflow'),
+	'release-triggers': flag.enum(legacyWorkflowTriggers).deprecated('Use --release-existing-triggers'),
+	'release-commands': flag.string().describe('Bash commands of the release job'),
+	'release-publication-steps': flag.string().describe('Advanced: publicationSteps as JSON'),
+	'release-credentials': flag.string().describe('Advanced: release credentials as JSON'),
+	'release-tag-prefix': flag.string().describe('Version tag prefix of the release workflow'),
+	'promote-file': flag.string().deprecated('Use --release-file'),
+	'promote-job': flag.string().deprecated('Use --release-job'),
+	'promote-existing-triggers': flag.enum(existingTriggersChoices).deprecated('Use --release-existing-triggers'),
+	'promote-triggers': flag.enum(legacyWorkflowTriggers).deprecated('Use --release-existing-triggers'),
+	'promote-commands': flag.string().deprecated('Use --release-commands'),
+	'promote-publication-steps': flag.string().deprecated('Use --release-publication-steps'),
+	'promote-credentials': flag.string().deprecated('Use --release-credentials'),
+	'promote-tag-prefix': flag.string().deprecated('Use --release-tag-prefix'),
 	binary: flag.array(flag.string()).complete(binaryCandidates).describe(
 		'Binary to build for the GitHub release; repeat it',
 	),
@@ -75,9 +85,16 @@ export const describedSetupFlags = {
 	'actions-revision': flag.string().describe('Advanced: Actions version tag or full commit'),
 };
 
+export const setupFlagsWithoutEffect = {
+	'prepare-tag-prefix': flag.string().deprecated(
+		'Only the release workflow takes a version tag prefix. Use --release-tag-prefix',
+	),
+	'prepare-binaries': flag.string().deprecated('Only the release workflow builds binaries. Use --binary and --target'),
+};
+
 export function setupFlagRecord(
 	paths: readonly SetupFlagPath[] = setupFlagPaths,
-	described: Readonly<Record<string, FlagBuilder<FlagConfig>>> = describedSetupFlags,
+	described: Readonly<Record<string, FlagBuilder<FlagConfig>>> = { ...describedSetupFlags, ...setupFlagsWithoutEffect },
 ): Record<string, FlagBuilder<FlagConfig>> {
 	const derived = paths.flatMap(({ path, kind, names }) =>
 		names.filter(name => !Object.hasOwn(described, name)).map((name): [string, FlagBuilder<FlagConfig>] => [

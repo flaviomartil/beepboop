@@ -48,7 +48,7 @@ publish_crate() {
 export function cratePublishCommands(names: string[]): string {
 	return [publishCrate, ...names.map(name => `publish_crate ${shellQuote(name)}`)].join('\n');
 }
-export function crateOutcome(commands: string, name: string): boolean {
+export function isCratePublishScript(commands: string, name: string): boolean {
 	return commands.startsWith(publishCrate) && commands.split('\n').includes(`publish_crate ${shellQuote(name)}`);
 }
 const plainCrateLine = /^cargo publish --locked --package '([^']+)'$/;

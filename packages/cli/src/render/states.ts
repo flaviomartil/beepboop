@@ -1,19 +1,16 @@
-import type { State } from '@/cli/render/look';
-import type { BinaryProgress, PackageTagView } from '@/contract/views';
+import type { State } from '@/cli/render/look.ts';
+import type { BinaryProgress, ExecutionState, PackageTagView, Tone } from '@/contract/views.ts';
+import { executionTone, publicationTone } from '@/contract/views.ts';
+import type { RegistryStateName } from '@/domain/destinations.ts';
 import type { GitHubJobKind } from '@/domain/github-run-state.ts';
 
 const stateTable = {
-	execution: { succeeded: 'published', failed: 'failed', cancelled: 'skipped' },
-	publication: {
-		succeeded: 'published',
-		failed: 'failed',
-		cancelled: 'skipped',
-		skipped: 'skipped',
-		pending: 'waiting',
-		uncertain: 'waiting',
-		'rate-limited': 'waiting',
-	},
-	inventory: { published: 'published', missing: 'waiting' },
+	inventory: {
+		published: 'published',
+		missing: 'waiting',
+		failed: 'skipped',
+		unchecked: 'skipped',
+	} satisfies Record<RegistryStateName, State>,
 	packageTag: {
 		exists: 'skipped',
 		conflict: 'failed',
@@ -37,15 +34,25 @@ const stateTable = {
 	} satisfies Record<Exclude<GitHubJobKind, 'unknown'>, State>,
 } as const satisfies Record<string, Readonly<Record<string, State>>>;
 
-const fallback = { execution: 'waiting', publication: 'waiting', inventory: 'skipped' } as const satisfies Record<
-	string,
-	State
->;
+export function inventoryState(status: RegistryStateName | undefined): State {
+	return stateTable.inventory[status ?? 'unchecked'];
+}
 
-export function stateOf(subject: keyof typeof fallback, outcome: string | undefined): State {
-	const states: Readonly<Record<string, State>> = stateTable[subject];
-	const state = outcome !== undefined && Object.hasOwn(states, outcome) ? states[outcome] : undefined;
-	return state ?? fallback[subject];
+const toneState = {
+	ok: 'published',
+	active: 'waiting',
+	waiting: 'waiting',
+	warn: 'attention',
+	error: 'failed',
+	neutral: 'skipped',
+} as const satisfies Record<Tone, State>;
+
+export function executionLookState(state: ExecutionState): State {
+	return toneState[executionTone[state]];
+}
+
+export function publicationLookState(outcome: keyof typeof publicationTone): State {
+	return toneState[publicationTone[outcome]];
 }
 
 export function packageTagState(outcome: PackageTagView['outcome']): State {

@@ -1,13 +1,14 @@
 import { arg, flag, group } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
-import { Client } from '@/cli/client/api';
-import { base, connected, runCommand } from '@/cli/command';
-import { lookOf, step } from '@/cli/render/look';
-import { emit, failure } from '@/cli/render/output';
-import { notificationTable } from '@/cli/render/views';
-import { routes } from '@/contract/routes';
-import { notificationKinds, watchedPackagePattern, watchedRegistries } from '@/domain/catalog.ts';
-import { credentialAliasPattern } from '@/kernel/schema/ids.ts';
+import { Client } from '@/cli/client/api.ts';
+import { base, connected, runCommand } from '@/cli/command.ts';
+import { lookOf, step } from '@/cli/render/look.ts';
+import { emit, failure } from '@/cli/render/output.ts';
+import { notificationTable } from '@/cli/render/views.ts';
+import { routes } from '@/contract/routes.ts';
+import { credentialAliasPattern } from '@/domain/credential-names.ts';
+import { notificationKinds } from '@/domain/notification-kinds.ts';
+import { parseWatchedPackage, watchedPackagePattern } from '@/domain/watched-registries.ts';
 
 export const notifications = group('notifications').description('Send package releases to Slack and HTTPS webhooks')
 	.command(
@@ -74,18 +75,17 @@ export const notifications = group('notifications').description('Send package re
 			)
 			.action(({ flags, args, out }) =>
 				runCommand(out)(Effect.gen(function*() {
-					const separator = args.package.indexOf(':');
-					const registry = watchedRegistries.find(candidate => candidate === args.package.slice(0, separator));
-					const name = args.package.slice(separator + 1);
-					if (!registry) {
+					const watched = parseWatchedPackage(args.package);
+					if (!watched) {
 						return yield* Effect.fail(failure('Name the package as npm:name or jsr:@scope/name', 'INVALID_PACKAGE'));
 					}
+					const { registry, name } = watched;
 					const client = yield* Client.at(flags.server);
 					const look = lookOf(out);
 					yield* step(
 						out,
 						`Subscribing ${look.id(args.destination)} to ${look.pkg(args.package)}`,
-						client.call(routes.packagesSubscription, {
+						client.call(routes.notificationsSubscription, {
 							destinationId: args.destination,
 							registry,
 							name,

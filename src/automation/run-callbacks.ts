@@ -3,27 +3,34 @@ import type { RunIdentity } from '@/auth/actions-oidc.ts';
 import { PreparationWriter } from '@/automation/preparation-writer.ts';
 import { ReleaseCommits } from '@/automation/release-commits.ts';
 import { Automation } from '@/automation/service.ts';
-import { repositorySnapshot } from '@/automation/snapshot.ts';
+import { repositorySnapshot } from '@/discovery/snapshot/repository-snapshot.ts';
+import { statesThatCanRegisterAWorkflowRun } from '@/domain/execution-state-groups.ts';
 import type { Edit } from '@/domain/inventory.ts';
 import { parseIdentity } from '@/domain/package-identity.ts';
-import { matchesRef } from '@/domain/ref-policy.ts';
-import { workflowRunSchema } from '@/github/resources.ts';
+import type { PreparationResult } from '@/domain/preparation-result.ts';
+import { toDomainError } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { matchesRef } from '@/domain/ref-pattern.ts';
+import { prepareOperation } from '@/domain/release-operation.ts';
+import { workflowPath } from '@/domain/workflow-path.ts';
 import { classifyRun } from '@/github/run-state.ts';
-import { toDomainError } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { readWorkflowRunById } from '@/github/workflow-run-resources.ts';
+import { structurallyEqual } from '@/kernel/collections/structural-equality.ts';
 import { sha256DigestPattern } from '@/kernel/schema/ids.ts';
 import { expiresAfter } from '@/kernel/schema/timestamp.ts';
-import type { Publication } from '@/publication/publication.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import {
 	dependenciesReady,
 	expectedRunTitle,
+	inState,
 	mergePublications,
+	preparationFinished,
 	settleRun,
 	validatePublicationIdentity,
 } from '@/release/domain/execution/execution.ts';
 import { mergeArtifacts, resolveInputs } from '@/release/domain/execution/outputs.ts';
-import type { Artifact, Execution, PreparationResult } from '@/release/domain/execution/types.ts';
+import type { Artifact, Execution } from '@/release/domain/execution/types.ts';
 import { preparationBody } from '@/release/domain/managed.ts';
 import { preparationRequest } from '@/release/domain/preparation-request.ts';
 import { Executions } from '@/release/services/coordinator/executions.ts';
@@ -60,17 +67,20 @@ export class RunCallbacks extends Context.Service<RunCallbacks, {
 					if (!dependenciesReady(execution, dependencies)) {
 						return yield* precondition('Execution dependencies have not succeeded');
 					}
-					if (execution.attempts === 0 && execution.eventId !== `observed:${identity.runId}`) {
+					if (
+						execution.attempts === 0
+						&& !(execution.trigger.kind === 'observed' && execution.trigger.runId === identity.runId)
+					) {
 						return yield* precondition('Execution has not been dispatched');
 					}
 					if (
 						execution.repositoryId !== identity.repositoryId
 						|| execution.repository !== identity.repository
-						|| !['pending', 'ready', 'dispatching', 'uncertain', 'running'].includes(execution.state)
+						|| !statesThatCanRegisterAWorkflowRun.includes(execution.state)
 					) {
 						return yield* precondition('Execution cannot register this run');
 					}
-					const expected = `${identity.repository}/.github/workflows/${workflow.file}@`;
+					const expected = `${identity.repository}/${workflowPath(workflow.file)}@`;
 					if (!identity.workflowRef.startsWith(expected)) return yield* precondition('Workflow binding mismatch');
 					if (execution.runId && execution.runId !== identity.runId) {
 						return yield* precondition('Execution is already bound to a run');
@@ -78,20 +88,16 @@ export class RunCallbacks extends Context.Service<RunCallbacks, {
 					if (execution.supersededRuns?.includes(identity.runId)) {
 						return yield* precondition('A newer run of this execution replaced this run');
 					}
-					if (execution.runAttempt && identity.attempt < execution.runAttempt) {
+					if (execution.runAttempt && identity.runAttempt < execution.runAttempt) {
 						return yield* precondition('Stale run attempt');
 					}
 					const token = yield* gateway.token(execution.repository, execution.repositoryId);
-					const run = yield* gateway.read(
-						workflowRunSchema,
-						`/repos/${execution.repository}/actions/runs/${identity.runId}`,
-						token,
-					);
+					const run = yield* readWorkflowRunById(gateway, execution.repository, identity.runId, token);
 					if (
 						run.repository.id !== execution.repositoryId
 						|| run.head_sha !== identity.sha
-						|| run.path !== `.github/workflows/${workflow.file}`
-						|| run.run_attempt !== identity.attempt
+						|| run.path !== workflowPath(workflow.file)
+						|| run.run_attempt !== identity.runAttempt
 					) {
 						return yield* precondition('Run identity mismatch');
 					}
@@ -107,17 +113,17 @@ export class RunCallbacks extends Context.Service<RunCallbacks, {
 						return yield* precondition('Dispatch correlation mismatch');
 					}
 					const resolvedInputs = yield* resolveInputs(execution, dependencies);
-					const next: Execution = {
+					const next: Execution = inState({
 						...settleRun(execution, classifyRun(run)),
 						resolvedInputs,
-						state: 'running',
+
 						runId: identity.runId,
-						runAttempt: identity.attempt,
+						runAttempt: identity.runAttempt,
 						workflowSha: identity.workflowSha,
 						helperShas: [
-							...new Set([...(execution.helperShas ?? []), identity.helperSha ?? identity.workflowSha]),
+							...new Set([...(execution.helperShas ?? []), identity.reusableWorkflowSha ?? identity.workflowSha]),
 						],
-					};
+					}, 'running');
 					yield* executions.put(next);
 					return next;
 				}),
@@ -126,17 +132,18 @@ export class RunCallbacks extends Context.Service<RunCallbacks, {
 						_tag: 'SameRun',
 						mismatch: 'Preparation run identity mismatch',
 					});
-					if (execution.operation !== 'prepare' || !execution.plan) {
+					const preparation = execution.preparation;
+					if (execution.operation !== prepareOperation || preparation?._tag !== 'Delegated') {
 						return yield* precondition('Preparation run identity mismatch');
 					}
 					const ordered = [...edits].sort((a, b) => a.path.localeCompare(b.path));
-					if (execution.prepared && JSON.stringify(execution.prepared.edits) !== JSON.stringify(ordered)) {
+					if (preparation.edits && !structurallyEqual(preparation.edits, ordered)) {
 						return yield* precondition('Submitted preparation changed; create a new preparation');
 					}
-					if (execution.prepared?.result) return execution.prepared.result;
-					const prepared = execution.prepared ?? { edits: ordered };
-					execution.prepared = prepared;
-					yield* executions.put(execution);
+					if (preparation.result) return preparation.result;
+					const edited = { ...preparation, edits: ordered };
+					const submitting: Execution = { ...execution, preparation: edited };
+					yield* executions.put(submitting);
 					const source = yield* repositorySnapshot(
 						gateway,
 						execution.repository,
@@ -144,17 +151,16 @@ export class RunCallbacks extends Context.Service<RunCallbacks, {
 						execution.sourceSha,
 						ordered.map(edit => edit.path),
 					);
-					const result = yield* writer.submit(preparationRequest(execution, prepared, source, {
+					const submitted = yield* writer.submit(preparationRequest(submitting, edited, source, {
 						branch: `release/${execution.stream}/${execution.id}`,
 						title: `chore(release): prepare ${execution.version ?? 'release set'}`,
 						body: `Source: ${execution.sourceSha}\nPreparation execution: ${execution.id}\n\n${
-							preparationBody(execution)
+							preparationBody(submitting)
 						}`,
 						edits: ordered,
 					}));
-					prepared.result = result;
-					yield* executions.put(execution);
-					return result;
+					yield* executions.put(preparationFinished(submitted.execution, submitted.result));
+					return submitted.result;
 				}),
 				report: Effect.fnUntraced(function*(
 					id: string,

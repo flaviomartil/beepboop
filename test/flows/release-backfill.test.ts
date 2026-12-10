@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { begin, runAction, runIdentity } from '@root/test/support/actions.ts';
+import { begin, configuredOperationNamed, runAction, runIdentity } from '@root/test/support/actions.ts';
 import { call, cliTransport } from '@root/test/support/client.ts';
 import { bearer } from '@root/test/support/http.ts';
 import { withIdentity, workflowCall } from '@root/test/support/ledger.ts';
@@ -7,10 +7,12 @@ import { npmManifest, publishWorkflow, widget } from '@root/test/support/reposit
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
-import { Automation } from '@/automation/service';
-import { routes } from '@/contract/routes';
-import { requireReady } from '@/domain/repository';
-import { createExecution } from '@/release/domain/execution/execution.ts';
+import { Automation } from '@/automation/service.ts';
+import { routes } from '@/contract/routes.ts';
+import { requireReady } from '@/domain/repository.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { createExecution, inState } from '@/release/domain/execution/execution.ts';
+import { executionTriggerKey, parseExecutionTrigger } from '@/release/domain/execution/trigger.ts';
 
 let world: World;
 eachWorld(created => {
@@ -24,13 +26,13 @@ test('an opted-in backfill dispatches current workflow code for a published hist
 	const current = world.github.push(repository, {
 		'package.json': JSON.stringify({ private: true, workspaces: ['packages/*'] }),
 		'packages/widget/package.json': npmManifest('widget', '1.1.0'),
-		'.github/workflows/backfill.yml': publishWorkflow.replace('operation: promote', 'operation: backfill'),
+		'.github/workflows/backfill.yml': publishWorkflow.replace('operation: release', 'operation: backfill'),
 		'.github/beepboop.json': JSON.stringify({
 			managers: ['npm', 'workflow'],
 			streams: {
 				main: {
 					packages: ['pkg:npm/widget'],
-					promote: { workflow: { file: 'publish.yml' } },
+					release: { workflow: { file: 'publish.yml' } },
 					workflows: {
 						backfill: { ...backfill, backfill: true },
 						recovery: { ...backfill, backfill: true },
@@ -47,27 +49,30 @@ test('an opted-in backfill dispatches current workflow code for a published hist
 		const service = yield* Automation;
 		const ready = yield* requireReady(yield* service.catalog.refresh(repository.name, repository.id));
 		const execution = yield* createExecution(ready, {
-			stream: 'main',
-			operation: 'promote',
-			eventId: 'promotion',
+			stream: defaultStreamName,
+			operation: 'release',
+			trigger: parseExecutionTrigger('release'),
 			sourceSha: commit,
 			version: '1.0.0',
 		});
-		return yield* service.coordinators.enqueue(repository.id, {
-			...execution,
-			state: 'failed',
-			release: {
-				id: 'github:published',
-				repository: { id: repository.id, name: repository.name },
-				stream: 'main',
-				commit,
-				version: '1.0.0',
-				tag: 'v1.0.0',
-				releaseId: 999,
-				artifacts: [],
-				publications: [],
-			},
-		});
+		return yield* service.coordinators.enqueue(
+			repository.id,
+			inState({
+				...execution,
+
+				release: {
+					id: 'github:published',
+					repository: { id: repository.id, name: repository.name },
+					stream: defaultStreamName,
+					commit,
+					version: '1.0.0',
+					tag: 'v1.0.0',
+					releaseId: 999,
+					artifacts: [],
+					publications: [],
+				},
+			}, 'failed'),
+		);
 	}));
 	repository.releases.push({
 		id: 999,
@@ -104,7 +109,7 @@ test('an opted-in backfill dispatches current workflow code for a published hist
 	expect(run.headSha).toBe(current.sha);
 	run.status = 'in_progress';
 	const identity = runIdentity(repository, run, 'backfill.yml');
-	const result = await begin(world, identity, started.id, 'main', 'backfill');
+	const result = await begin(world, identity, started.id, 'main', configuredOperationNamed('backfill'));
 	expect(JSON.parse(result.outputs.context ?? '{}')).toMatchObject({
 		sourceSha: commit,
 		upstreamRelease: { tag: 'v1.0.0', commit },

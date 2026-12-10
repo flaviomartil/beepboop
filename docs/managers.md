@@ -1,8 +1,8 @@
 # Ecosystem managers
 
 Discovery uses `DiscoveryRegistry` in
-`packages/discovery/src/managers/registry.ts`, and the built-in discoverers are
-registered in `packages/discovery/src/managers/builtins.ts`. Publication
+`packages/discovery/src/domain/managers/registry.ts`, and the built-in discoverers are
+registered in `packages/discovery/src/domain/managers/builtins.ts`. Publication
 verification uses `ManagerRegistry` in
 `packages/publication/src/registries/registry.ts`, which adds verification to
 discovery. Its adapters are registered in
@@ -13,7 +13,7 @@ A manager implements discovery and can supply these capabilities:
 - `ownsVersionSource` and `editVersion`: select and edit a version carrier.
 - `updateDependencies`: update consumers of selected packages, including
   unpublished consumers.
-- `verifyPublication`: confirm registry identity, version, digest, and channel.
+- `verifyPublication`: confirm registry identity, version, digest, and dist tag.
 - `latest` and `secondaryLatest`: read the latest published version from the
   manager's primary and secondary destinations.
 
@@ -23,7 +23,7 @@ one adapter must claim a version source. Verifiers support discovery, pre-upload
 checks, and recovery of unknown outcomes. Successful publication reports from
 authenticated producers are recorded directly.
 
-Each ecosystem's discoverer in `packages/discovery/src/managers` owns discovery
+Each ecosystem's discoverer in `packages/discovery/src/domain/managers` owns discovery
 and version editing. Its adapter in `packages/publication/src/registries` adds
 verification. OCI supplies publication verification. Workflow discovery identifies release and
 container capabilities; GoReleaser, manifest, and pre-commit adapters provide

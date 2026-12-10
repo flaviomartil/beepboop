@@ -4,15 +4,16 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect, Result } from 'effect';
-import type { Invalid } from '@/actions/protocol.ts';
 import { ActionFailure, attempt, refuse } from '@/actions/protocol.ts';
+import { decode } from '@/domain/parsing/schema-result.ts';
 import type { DistributionEvidence, RefChange, RefPlan, RefState } from '@/domain/refs.ts';
+import { refPlanSchema } from '@/domain/refs.ts';
 import { repositoryNamePattern } from '@/domain/repository-name.ts';
+import { githubWebOrigin } from '@/github/origins.ts';
 import { git } from '@/host/git.ts';
-import { writeOutputTo } from '@/host/github-output.ts';
+import { writeOutput } from '@/host/github-output.ts';
 import { runMain } from '@/host/main.ts';
 import { shaPattern } from '@/kernel/schema/ids.ts';
-import { array, boolean, record, text } from '@/kernel/schema/result.ts';
 
 interface Git {
 	read(...args: string[]): Effect.Effect<string, ActionFailure>;
@@ -24,7 +25,7 @@ function createGit(root: string, token?: string, keyring?: string): Git {
 	const env = { ...process.env };
 	if (token) {
 		env.GIT_CONFIG_COUNT = '1';
-		env.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader';
+		env.GIT_CONFIG_KEY_0 = `http.${githubWebOrigin}/.extraheader`;
 		env.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
 	}
 	if (keyring) env.GNUPGHOME = keyring;
@@ -254,65 +255,26 @@ export function publishRefs(
 	);
 }
 
-function parseChange(entry: unknown): Result.Result<RefChange, Invalid> {
-	return Result.gen(function*() {
-		const change = yield* record(entry);
-		return {
-			name: yield* text(change.name),
-			expected: change.expected === null ? null : yield* text(change.expected),
-			commit: yield* text(change.commit),
-			annotated: yield* boolean(change.annotated),
-			signed: yield* boolean(change.signed),
-			...(change.object === undefined ? {} : { object: yield* text(change.object) }),
-			...(change.replaces === undefined ? {} : { replaces: yield* boolean(change.replaces) }),
-		};
-	});
-}
-
-function parseDistribution(value: unknown): Result.Result<DistributionEvidence, Invalid> {
-	return Result.gen(function*() {
-		const evidence = yield* record(value);
-		return {
-			sourceSha: yield* text(evidence.sourceSha),
-			commit: yield* text(evidence.commit),
-			tree: yield* text(evidence.tree),
-			ancestryCommit: yield* text(evidence.ancestryCommit),
-			branch: yield* text(evidence.branch),
-			expected: yield* text(evidence.expected),
-		};
-	});
-}
-
-function parsePlan(value: unknown): Result.Result<RefPlan, Invalid> {
-	return Result.gen(function*() {
-		const plan = yield* record(value);
-		return {
-			repository: yield* text(plan.repository),
-			executionId: yield* text(plan.executionId),
-			version: yield* text(plan.version),
-			changes: yield* Result.all((yield* array(plan.changes)).map(parseChange)),
-			...(plan.distribution === undefined ? {} : { distribution: yield* parseDistribution(plan.distribution) }),
-			...(plan.publicKey === undefined ? {} : { publicKey: yield* text(plan.publicKey) }),
-		};
-	});
-}
-
 if (import.meta.main) {
 	await runMain(Effect.gen(function*() {
 		const { REF_PLAN, REF_TOKEN, GITHUB_WORKSPACE } = process.env;
 		if (!REF_PLAN) return yield* Effect.fromResult(refuse('Ref plan required'));
-		if (!REF_TOKEN) return yield* Effect.fromResult(refuse('Destination token required'));
+		if (!REF_TOKEN) return yield* Effect.fromResult(refuse('Repository token required'));
 		if (!GITHUB_WORKSPACE) return yield* Effect.fromResult(refuse('Checkout directory required'));
 		const plan = yield* Effect.fromResult(
-			attempt((): unknown => JSON.parse(REF_PLAN)).pipe(Result.flatMap(parsePlan)),
+			attempt((): unknown => JSON.parse(REF_PLAN)).pipe(
+				Result.flatMap(value => decode(refPlanSchema, value)),
+			),
 		);
-		if (!repositoryNamePattern.test(plan.repository)) return yield* Effect.fromResult(refuse('Invalid destination'));
+		if (!repositoryNamePattern.test(plan.repository)) {
+			return yield* Effect.fromResult(refuse('Invalid repository in the ref plan'));
+		}
 		const versionTag = yield* publishRefs(
 			plan,
 			GITHUB_WORKSPACE,
-			`https://github.com/${plan.repository}.git`,
+			`${githubWebOrigin}/${plan.repository}.git`,
 			REF_TOKEN,
 		);
-		if (versionTag) yield* writeOutputTo(process.env.GITHUB_OUTPUT, 'version-tag', JSON.stringify(versionTag));
+		if (versionTag) yield* writeOutput('version-tag', JSON.stringify(versionTag));
 	}));
 }

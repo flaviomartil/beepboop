@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       beepboop_execution_id:
-        description: Approved Beepboop promotion execution
+        description: Approved Beepboop release execution
         required: true
         type: string
       beepboop_title:
@@ -28,7 +28,7 @@ jobs:
         with:
           execution-id: ${{ inputs.beepboop_execution_id }}
           stream: cli
-          operation: promote
+          operation: release
       - name: Checkout approved source
         uses: actions/checkout@v7
         with: { ref: "${{ fromJSON(steps.release.outputs.context).sourceSha }}", persist-credentials: false }
@@ -36,7 +36,7 @@ jobs:
       - name: Validate release version
         id: metadata
         run: bun src/tooling/cli/release.ts metadata
-        env: { RELEASE_CONTEXT: "${{ steps.release.outputs.context }}" }
+        env: { EXECUTION_CONTEXT: "${{ steps.release.outputs.context }}" }
       - uses: kjanat/beepboop/actions/credentials@v1
         id: credentials
         with: { aliases: '["npm-token"]' }
@@ -44,19 +44,19 @@ jobs:
         id: npm
         run: bun src/tooling/cli/release.ts npm
         env:
-          RELEASE_CONTEXT: ${{ steps.release.outputs.context }}
+          EXECUTION_CONTEXT: ${{ steps.release.outputs.context }}
           NPM_TOKEN: ${{ fromJSON(steps.credentials.outputs.values || '{}')['npm-token'] }}
       - name: Publish JSR
         id: jsr
         if: ${{ !cancelled() && steps.metadata.outcome == 'success' }}
         run: bun src/tooling/cli/release.ts jsr
-        env: { RELEASE_CONTEXT: "${{ steps.release.outputs.context }}" }
+        env: { EXECUTION_CONTEXT: "${{ steps.release.outputs.context }}" }
       - name: Publication report
         id: report
         if: ${{ always() && steps.metadata.outcome == 'success' }}
         run: bun src/tooling/cli/release.ts report
         env:
-          RELEASE_CONTEXT: ${{ steps.release.outputs.context }}
+          EXECUTION_CONTEXT: ${{ steps.release.outputs.context }}
           JOB_STATUS: ${{ job.status }}
           NPM_OUTCOME: ${{ steps.npm.outcome }}
           NPM_INTEGRITY: ${{ steps.npm.outputs.integrity }}

@@ -1,0 +1,272 @@
+---
+import Arrow from '@/components/Arrow.astro';
+import Badge from '@/components/Badge.astro';
+import Commit from '@/components/Commit.astro';
+import Field from '@/components/Field.astro';
+import RecoverForm from '@/components/RecoverForm.astro';
+import Time from '@/components/Time.astro';
+import { routes } from '@/contract/routes.ts';
+import {
+	executionTone,
+	publicationTone,
+	recoveryActionLabels,
+} from '@/contract/views.ts';
+import { packageLabel } from '@/domain/package-label.ts';
+import { githubHref } from '@/publication/domain/links.ts';
+import type { Execution } from '@/release/domain/execution/types.ts';
+import { executionStateLabel } from '@/release/domain/summaries.ts';
+import { executionCard } from '@/server/views/executions.ts';
+import { executionLabel } from '@/server/views/tone.ts';
+
+interface Props {
+	execution: Execution;
+	now: number;
+	grouped?: boolean;
+}
+const { execution, now, grouped = false } = Astro.props;
+const card = executionCard(execution, now);
+---
+<article class="execution-card" id={execution.id}>
+	<div class="section-heading">
+		<div>
+			{!grouped && (
+				<p class="eyebrow">{execution.repository} / {execution.stream}</p>
+			)}
+			<h2>
+				{grouped
+					? executionLabel(execution.operation)
+					: execution.version
+					? `Version ${execution.version}`
+					: 'Workflow execution'}
+			</h2>
+		</div>
+		<Badge
+			tone={executionTone[execution.state]}
+			label={executionStateLabel(execution)}
+		/>
+	</div>
+	<p title={card.wait?.detail}>{card.note}</p>
+	{card.autoMerge && <p class="notice">{card.autoMerge}</p>}
+	{card.until && (
+		<p class="notice">
+			Publishes after {card.until} to stay within the registry's publish rate
+			limit.
+		</p>
+	)}
+	<dl class="fields metadata">
+		<Field label="Execution">{executionLabel(execution.operation)}</Field>
+		{execution.package && (
+			<Field label="Package">{packageLabel(execution.package.id)}</Field>
+		)}
+		<Field label="Commit">
+			<Commit
+				repository={execution.repository}
+				sha={execution.sourceSha}
+				label="Open commit on GitHub"
+			/>
+		</Field>
+		<Field label="Updated"><Time value={execution.updatedAt} /></Field>
+		{card.release && (
+			<Field label="Release">
+				<code>{card.release.tag}</code>
+				<Arrow href={card.release.href} label="Open release on GitHub" />
+			</Field>
+		)}
+		{execution.runId && (
+			<Field label="GitHub workflow run">
+				<code>{execution.runId}</code>
+				<Arrow
+					href={githubHref(execution.repository, 'actions', 'runs', String(execution.runId))}
+					label="Open the GitHub workflow run"
+				/>
+			</Field>
+		)}
+	</dl>
+	{card.preparationUrl && (
+		<a class="button" href={card.preparationUrl}>Review version PR ↗</a>
+	)}
+	{!!card.publications.length && (
+		<div class="table-scroll">
+			<table>
+				<thead>
+					<tr>
+						<th>Publication</th>
+						<th>Version</th>
+						<th>Result</th>
+					</tr>
+				</thead>
+				<tbody>
+					{card.publications.map(p => (
+						<tr>
+							<td>
+								{p.label}
+								{p.href && <Arrow href={p.href} label={`Open ${p.label}`} />}
+								<small>{p.required ? 'required' : 'optional'}</small>
+							</td>
+							<td>{p.version}</td>
+							<td>
+								<Badge tone={publicationTone[p.outcome]} label={p.outcome} />
+							</td>
+						</tr>
+					))}
+				</tbody>
+			</table>
+		</div>
+	)}
+	{!grouped && !!card.missing.length && (
+		<div class="notice">
+			<p>Still to publish</p>
+			<ul class="inline-list">
+				{card.missing.map(id => <li>{packageLabel(id)}</li>)}
+			</ul>
+		</div>
+	)}
+	{card.approving && (
+		<form
+			data-action="publish"
+			method="post"
+			action={routes.executionsPublish.path}
+			data-automatic={card.automatic ? 'true' : undefined}
+		>
+			<input type="hidden" name="id" value={execution.id}>
+			<input type="hidden" name="sourceSha" value={execution.sourceSha}>
+			<input type="hidden" name="force" value="false">
+			<p>
+				{card.automatic
+					? 'Checks on commit'
+					: 'Publish from commit'}
+				<code>{execution.sourceSha}</code>
+				<Arrow
+					href={githubHref(execution.repository, 'commit', execution.sourceSha)}
+					label="Open commit on GitHub"
+				/>
+			</p>
+			<ul class="approval-status" aria-live="polite">
+				<li>Checking the commit signature and checks…</li>
+			</ul>
+			<button class="primary" disabled hidden={card.automatic}>
+				{execution.version ? `Publish ${execution.version}` : 'Publish this commit'}
+			</button>
+		</form>
+	)}
+	{card.checksStop && (
+		<form
+			data-action="checks"
+			method="post"
+			action={routes.executionsChecks.path}
+			class="actions"
+		>
+			<input type="hidden" name="id" value={execution.id}>
+			{card.rerunnable && (
+				<button
+					class="primary"
+					name="choice"
+					value="rerun"
+					title="Rerun the failed jobs of each failing check and publish once they pass"
+				>
+					Rerun and wait
+				</button>
+			)}
+			<button
+				name="choice"
+				value="skip"
+				title="This release ignores the checks that stop it"
+			>
+				Release without the check
+			</button>
+			<button
+				name="choice"
+				value="always"
+				title="Every later release of this stream ignores these checks"
+			>
+				Always release without the check
+			</button>
+		</form>
+	)}
+	{card.retryable && (
+		<RecoverForm
+			id={execution.id}
+			recovery="retry"
+			label={`Retry ${card.name}`}
+		>
+			{recoveryActionLabels.retry}
+		</RecoverForm>
+	)}
+	{card.redispatchable && (
+		<RecoverForm
+			id={execution.id}
+			recovery="redispatch"
+			label={`Release ${card.name} with the current workflow`}
+		>
+			<p slot="detail">
+				Run the current workflow of the default branch for the tagged release
+				commit.
+			</p>
+			{recoveryActionLabels.redispatch}
+		</RecoverForm>
+	)}
+	{card.reconcilable && (
+		<RecoverForm
+			id={execution.id}
+			recovery="reconcile"
+			label={`Reconcile ${card.name} with GitHub`}
+		>
+			<p slot="detail">
+				Check whether GitHub accepted the earlier request before attempting
+				another dispatch.
+			</p>
+			{recoveryActionLabels.reconcile}
+		</RecoverForm>
+	)}
+	{card.cancellable && (
+		<form
+			data-action="cancel"
+			method="post"
+			action={routes.executionsCancel.path}
+		>
+			<input type="hidden" name="id" value={execution.id}>
+			<button aria-label={`Cancel ${card.name}`}>Cancel</button>
+		</form>
+	)}
+	<details data-fold={`execution-details:${execution.id}`}>
+		<summary aria-label={`Execution details for ${card.name}`}>
+			Execution details
+		</summary>
+		<dl>
+			<dt>Configuration commit</dt>
+			<dd>
+				<code>{execution.configurationSha}</code>
+				<Arrow
+					href={githubHref(execution.repository, 'commit', execution.configurationSha)}
+					label="Open configuration commit on GitHub"
+				/>
+			</dd>
+			<dt>Workflow commit</dt>
+			<dd>
+				{execution.workflowSha
+					? (
+					 <>
+						 <code>{execution.workflowSha}</code>
+						 <Arrow
+							 href={githubHref(execution.repository, 'commit', execution.workflowSha)}
+							 label="Open workflow commit on GitHub"
+						 />
+					 </>
+				 )
+					: card.workflowCommit}
+			</dd>
+			<dt>Run attempt</dt>
+			<dd>{execution.runAttempt ?? 'Not started'}</dd>
+		</dl>
+		{!!execution.artifacts.length && (
+			<ul class="artifact-list">
+				{execution.artifacts.map(a => (
+					<li>
+						{a.name}
+						<code>{a.digest}</code>
+					</li>
+				))}
+			</ul>
+		)}
+	</details>
+</article>

@@ -1,58 +1,69 @@
 import { Effect, Result } from 'effect';
-import { routes } from '@/contract/routes';
-import { approvalPolicies, configurableStarts, versionBumps } from '@/domain/release-start.ts';
+import { routes } from '@/contract/routes.ts';
+import { prepareOperation, releaseOperation } from '@/domain/release-operation.ts';
+import { configurableStarts } from '@/domain/release-start.ts';
+import type { SetupChoices } from '@/domain/setup-choices-and-requests.ts';
+import {
+	actionReleaseKind,
+	emptySetupStream,
+	setupChoicesReadableCodec,
+	setupStream,
+	unusedAddedSetupStreamName,
+} from '@/domain/setup-choices-and-requests.ts';
+import type { SetupPlan } from '@/domain/setup-plan.ts';
+import type { VersionScope } from '@/domain/setup-terms.ts';
 import {
 	alwaysStarted,
 	companionModulesSentence,
-	publishWhenNames,
+	publicationNeedsSentence,
 	publishWhenQuestion,
 	publishWhenSentences,
+	publishWhens,
 	startFromEffect,
 	startFromSentences,
-	versionLandsNames,
+	versionLandings,
 	versionLandsQuestion,
 	versionLandsSentences,
 	versionPrMergeQuestion,
 	versionPrMergeSentences,
 	versionPrMerges,
-	versionScopeNames,
 	versionScopeQuestion,
 	versionScopeSentences,
+	versionScopes,
 } from '@/domain/setup-terms.ts';
-import { safeDecode } from '@/kernel/schema/structs.ts';
-import { setupStream } from '@/setup/contract.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { encodeSync, safeDecode } from '@/kernel/schema/structs.ts';
 import type { StreamField } from '@/setup/editing/fields.ts';
 import { jsonFields, streamEditors, streamFields } from '@/setup/editing/fields.ts';
 import {
-	chosenApproval,
-	chosenBump,
 	chosenMerge,
+	chosenPublishWhen,
+	chosenVersionLanding,
 	packageCandidates,
-	versioningChoices,
+	versionScopeChoicesFor,
 } from '@/setup/editing/rules.ts';
-import { parseSetupPlan } from '@/setup/plan.ts';
-import type { SetupChoices, SetupPlan, Versioning } from '@/setup/types.ts';
-import { api } from '@/ui/browser/api';
-import { feedbackFor, find, Refused, refuse, show } from '@/ui/browser/dom';
-import { element, hint, issueText, jsonEditor, label, select, text, workflow } from '@/ui/browser/setup-fields';
+import { api } from '@/ui/browser/api.ts';
+import { feedbackFor, find, Refused, refuse, show } from '@/ui/browser/dom.ts';
+import { element, hint, issueText, jsonEditor, label, select, text, workflow } from '@/ui/browser/setup-fields.ts';
 
 const streamHelp: Record<StreamField, string> = {
 	name: '',
 	packages: '',
-	required: '',
-	versioning: '',
-	approval: '',
-	start: '',
-	bump: '',
+	mustPublish: '',
+	versionScope: '',
+	publishWhen: '',
+	startFrom: '',
+	versionLands: '',
 	versionPrMerge: '',
 	actionRelease: '',
 	observe: '',
 	prepare: '',
-	promote: '',
+	release: '',
 	versionSource: 'Read versions from tags, for example {"kind": "tags", "prefix": "v"}.',
 	versionFiles: 'Other files that carry the version, each with a path, a format and a key.',
 	companionModules: companionModulesSentence,
-	needs: 'Publications that must finish first, keyed by package reference.',
+	publicationNeeds: `${publicationNeedsSentence}.`,
 	operations: 'Workflows that run after other operations, each with a name, file, needs and publications.',
 };
 
@@ -80,20 +91,22 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 		advanced,
 		'Normally leave this empty. Generated workflows use the current compatible v1 Actions release. Override it only when deliberately testing another revision.',
 	);
+	const streamNames: StreamName[] = [];
 	const add = (value: SetupChoices['streams'][number]) => {
+		streamNames.push(value.name);
 		const box = element('fieldset');
 		box.append(
 			element(
 				'legend',
-				value.name === 'main' && plan.choices.streams.length === 1
+				value.name === defaultStreamName && plan.choices.streams.length === 1
 					? 'Packages to release'
-					: `Release group: ${value.name}`,
+					: `Release stream: ${value.name}`,
 			),
 		);
 		const enabled = element('input');
 		enabled.type = 'checkbox';
 		enabled.checked = true;
-		if (plan.choices.streams.length > 1 || readers.length > 0) label(box, 'Include this release group', enabled);
+		if (plan.choices.streams.length > 1 || readers.length > 0) label(box, 'Include this release stream', enabled);
 		const body = element('fieldset');
 		body.className = 'setup-group-body';
 		box.append(body);
@@ -104,17 +117,16 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 			label(body, `${pkg.name} (${pkg.manifest})`, input);
 			return { input, pkg };
 		});
-		body.dataset.field = 'packages required';
-		const action = plan.actionRelease
+		body.dataset.field = 'packages mustPublish';
+		const distributionChoice: [string, string] = [
+			'distribution',
+			'Publish generated files on version refs; keep the default branch source-only',
+		];
+		const action = plan.actionReleaseOffer
 			? select(body, 'GitHub Action release refs', [
 				['', 'Keep the current release setup'],
 				['source', 'Immutable patch GitHub Releases and mutable major/minor refs'],
-				...(plan.actionRelease.files.length
-					? [['distribution', 'Publish generated files on version refs; keep the default branch source-only']] as [
-						string,
-						string,
-					][]
-					: []),
+				...(plan.actionReleaseOffer.files.length ? [distributionChoice] : []),
 			], value.actionRelease?.kind ?? '')
 			: undefined;
 		if (action) action.dataset.field = 'actionRelease';
@@ -124,14 +136,14 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 				'Distribution files (comma-separated; review entry points and add every runtime asset, chunk and license)',
 				value.actionRelease?.kind === 'distribution'
 					? value.actionRelease.files.join(', ')
-					: plan.actionRelease?.files.join(', ') ?? '',
+					: plan.actionReleaseOffer?.files.join(', ') ?? '',
 			)
 			: undefined;
 		if (action) {
 			hint(
 				body,
 				`Detected ${
-					plan.actionRelease?.manifests.join(', ')
+					plan.actionReleaseOffer?.manifests.join(', ')
 				}. Enable immutable Releases in repository settings before publishing. Review build commands and tool setup for generated files; publication requires permission to update the default branch with an ours merge.`,
 			);
 		}
@@ -148,23 +160,20 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 			observing,
 		).hidden = !value.observe?.length;
 		const groupAdvanced = element('details');
-		groupAdvanced.append(element('summary', 'Versioning and group settings'));
-		const name = text(groupAdvanced, 'Release group name', value.name);
+		groupAdvanced.append(element('summary', 'Versioning and stream settings'));
+		const name = text(groupAdvanced, 'Release stream name', value.name);
 		name.dataset.field = 'name';
 		name.required = true;
 		name.pattern = '[a-z][a-z0-9\\-]{0,63}';
-		hint(groupAdvanced, 'A release group is a set of packages released together. Most repositories only need one.');
-		const scope = (entry: Versioning): [string, string] => [
-			entry,
-			`${versionScopeNames[entry]}: ${versionScopeSentences[entry]}`,
-		];
-		const versioning = select(
+		hint(groupAdvanced, 'A release stream is a set of packages released together. Most repositories only need one.');
+		const scope = (entry: VersionScope): [string, string] => [entry, `${entry}: ${versionScopeSentences[entry]}`];
+		const versionScope = select(
 			groupAdvanced,
 			`versionScope: ${versionScopeQuestion}`,
-			versioningChoices(value.versioning).map(scope),
-			value.versioning,
+			versionScopeChoicesFor(value.versionScope).map(scope),
+			value.versionScope,
 		);
-		versioning.dataset.field = 'versioning';
+		versionScope.dataset.field = 'versionScope';
 		hint(groupAdvanced, 'Choose the actual version when preparing a release. Setup does not change package versions.');
 		const releasing = element('fieldset');
 		releasing.append(element('legend', 'How a release starts and publishes'));
@@ -172,20 +181,17 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 			const input = element('input');
 			input.type = 'checkbox';
 			input.value = channel;
-			input.dataset.field = 'start';
-			input.checked = value.start?.includes(channel) ?? false;
+			input.dataset.field = 'startFrom';
+			input.checked = value.startFrom?.includes(channel) ?? false;
 			label(releasing, `startFrom ${channel}: ${startFromSentences[channel].replaceAll('`', '')}`, input);
 			return { channel, input };
 		});
 		hint(releasing, `${startFromEffect} ${alwaysStarted.replaceAll('`', '')}`);
-		const bump = select(releasing, `versionLands: ${versionLandsQuestion}`, [
+		const versionLands = select(releasing, `versionLands: ${versionLandsQuestion}`, [
 			['', 'Choose'],
-			...versionBumps.map((entry): [string, string] => [
-				entry,
-				`${versionLandsNames[entry]}: ${versionLandsSentences[entry]}`,
-			]),
-		], value.bump ?? '');
-		bump.dataset.field = 'bump';
+			...versionLandings.map((entry): [string, string] => [entry, `${entry}: ${versionLandsSentences[entry]}`]),
+		], value.versionLands ?? '');
+		versionLands.dataset.field = 'versionLands';
 		const merging = select(
 			releasing,
 			`versionPrMerge: ${versionPrMergeQuestion}`,
@@ -195,25 +201,21 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 			value.versionPrMerge ?? 'manual',
 		);
 		merging.dataset.field = 'versionPrMerge';
-		const approval = select(releasing, `publishWhen: ${publishWhenQuestion}`, [
+		const publishWhen = select(releasing, `publishWhen: ${publishWhenQuestion}`, [
 			['', 'Choose'],
-			...approvalPolicies.map((entry): [string, string] => [
+			...publishWhens.map((entry): [string, string] => [
 				entry,
-				`${publishWhenNames[entry]}: ${publishWhenSentences[entry].replaceAll('`', '')}`,
+				`${entry}: ${publishWhenSentences[entry].replaceAll('`', '')}`,
 			]),
-		], value.approval ?? '');
-		approval.dataset.field = 'approval';
+		], value.publishWhen ?? '');
+		publishWhen.dataset.field = 'publishWhen';
 		body.append(releasing);
 		const advancedFields = jsonFields(streamFields, streamEditors).map(field =>
 			[field, jsonEditor(groupAdvanced, field, value[field], streamHelp[field])] as const
 		);
 		const selection = () => ({
 			name: name.value,
-			actionRelease: action?.value === 'distribution'
-				? 'distribution' as const
-				: action?.value === 'source'
-				? 'source' as const
-				: undefined,
+			actionRelease: safeDecode(actionReleaseKind, action?.value).data,
 			packages: selected.filter(entry => entry.input.checked).map(entry => entry.pkg),
 		});
 		const published = () => {
@@ -224,7 +226,7 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 				packages: chosen.packages.filter(pkg => !observed.some(entry => entry.publications.includes(pkg.id))),
 			};
 		};
-		const publishing = workflow(body, 'promote', plan, published, value.promote);
+		const publishing = workflow(body, 'release', plan, published, value.release);
 		const preparing = workflow(body, 'prepare', plan, selection, value.prepare, publishing);
 		action?.addEventListener('change', () => {
 			publishing.refresh();
@@ -242,7 +244,8 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 			preparing.refresh();
 		});
 		const kept = (role: string | undefined) =>
-			!observing.checked || role === 'prepare' && !!value.prepare || role === 'promote' && !!value.promote;
+			!observing.checked || role === prepareOperation && !!value.prepare
+			|| role === releaseOperation && !!value.release;
 		const pickers = () => [...body.querySelectorAll<HTMLFieldSetElement>('fieldset[data-workflow-role]')];
 		const showPickers = () => {
 			for (const picker of pickers()) {
@@ -269,13 +272,9 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 					...value.packages.filter(id => ticked.includes(id)),
 					...ticked.filter(id => !value.packages.includes(id)),
 				];
-				const policy: Versioning = versioning.value === 'independent'
-					? 'independent'
-					: versioning.value === 'none'
-					? 'none'
-					: 'workspace';
-				const publishWhen = chosenApproval(approval.value);
-				const landing = chosenBump(bump.value);
+				const scoped = versionScopes.find(entry => entry === versionScope.value) ?? 'one-for-stream';
+				const publishWhenChosen = chosenPublishWhen(publishWhen.value);
+				const landing = chosenVersionLanding(versionLands.value);
 				const merge = chosenMerge(merging.value, value.versionPrMerge);
 				const started = starts.filter(entry => entry.input.checked).map(entry => entry.channel);
 				const extra: Record<string, unknown> = {
@@ -289,10 +288,10 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 							},
 						}
 						: {}),
-					...(publishWhen ? { approval: publishWhen } : {}),
-					...(landing ? { bump: landing } : {}),
+					...(publishWhenChosen ? { publishWhen: publishWhenChosen } : {}),
+					...(landing ? { versionLands: landing } : {}),
 					...(merge ? { versionPrMerge: merge } : {}),
-					...(started.length || value.start ? { start: started } : {}),
+					...(started.length || value.startFrom ? { startFrom: started } : {}),
 				};
 				for (const [field, editor] of advancedFields) {
 					const entered = yield* editor.read();
@@ -312,7 +311,7 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 						),
 					}));
 				const observed = observing.checked && value.observe?.length ? value.observe : undefined;
-				if (observed && !value.promote) {
+				if (observed && !value.release) {
 					const unchecked = observed.every(entry => entry.publications.length === 0);
 					const unobserved = packages.filter(id =>
 						!observed.some(entry => entry.publications.includes(id)) && !(unchecked && value.packages.includes(id))
@@ -333,29 +332,29 @@ function editor(form: HTMLFormElement, plan: SetupPlan) {
 					return yield* Result.fail(new Refused({ message: 'Select at least one package to release.' }));
 				}
 				const prepare = kept('prepare') ? yield* preparing.read() : undefined;
-				const promote = kept('promote') ? yield* publishing.read() : undefined;
+				const releaseWorkflow = kept('release') ? yield* publishing.read() : undefined;
 				return yield* checked({
 					name: name.value,
 					packages,
-					required: observed
+					mustPublish: observed
 						? [
-							...value.required.filter(id => packages.includes(id)),
-							...packages.filter(id => !value.packages.includes(id) && !value.required.includes(id)),
+							...value.mustPublish.filter(id => packages.includes(id)),
+							...packages.filter(id => !value.packages.includes(id) && !value.mustPublish.includes(id)),
 						]
 						: packages,
-					versioning: policy,
+					versionScope: scoped,
 					...(prepare ? { prepare } : {}),
-					...(promote ? { promote } : {}),
+					...(releaseWorkflow ? { release: releaseWorkflow } : {}),
 					...(observed ? { observe: watched(observed) } : {}),
 				});
 			})
 		);
 	};
 	plan.choices.streams.forEach(add);
-	const addButton = element('button', 'Add another release group');
+	const addButton = element('button', 'Add another release stream');
 	addButton.type = 'button';
 	addButton.addEventListener('click', () => {
-		add({ name: `release-${readers.length + 1}`, versioning: 'workspace', packages: [], required: [] });
+		add(emptySetupStream(unusedAddedSetupStreamName(streamNames)));
 		invalidate();
 	});
 	advanced.append(addButton);
@@ -444,25 +443,23 @@ function review(form: HTMLFormElement, plan: SetupPlan) {
 function takeOverAllowed(plan: SetupPlan): boolean {
 	return plan.branchConflict && plan.blockers.length === 1 && plan.edits.length > 0;
 }
-function parsePlan(value: unknown): Effect.Effect<SetupPlan, Refused> {
-	return parseSetupPlan(value).pipe(Effect.mapError(error => new Refused({ message: error.message })));
-}
 export function setup(form: HTMLFormElement, action: string) {
 	return Effect.gen(function*() {
 		const repository = form.dataset.repository;
 		if (!repository) return yield* refuse('Repository missing');
 		const session = sessions.get(form);
 		if (!session) {
-			const plan = yield* parsePlan(yield* api(routes.setupPreview, { repository }));
+			const plan = yield* api(routes.setupPreview, { repository });
 			editor(form, plan);
 			const apply = find(form, 'button[value="apply"]', HTMLButtonElement);
 			if (apply) apply.disabled = true;
 			return;
 		}
-		const choices = yield* Effect.fromResult(session.choices()), identity = JSON.stringify(choices);
+		const choices = encodeSync(setupChoicesReadableCodec, yield* Effect.fromResult(session.choices()));
+		const identity = JSON.stringify(choices);
 		if (action !== 'apply' && action !== 'takeover') {
 			delete session.reviewed;
-			const plan = yield* parsePlan(yield* api(routes.setupPreview, { repository, choices }));
+			const plan = yield* api(routes.setupPreview, { repository, choices });
 			session.plan = plan;
 			if (!plan.blockers.length) session.reviewed = identity;
 			if (takeOverAllowed(plan)) session.takeOver = identity;

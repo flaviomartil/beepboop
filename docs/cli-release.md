@@ -15,7 +15,7 @@ release:
   environment. Until npm trusts the workflow, the `cli` stream's granted
   `npm-token` credential authenticates the publication.
 - Store a JSR access token as `jsr-token`. Beepboop creates `@kjanat/beepboop`
-  on JSR and links it to `kjanat/beepboop` when a promotion starts. GitHub OIDC
+  on JSR and links it to `kjanat/beepboop` when a release starts. GitHub OIDC
   supplies publishing credentials.
 - Deploy this revision through the existing Cloudflare Builds path, then refresh
   the enrolled repository's inspection so it reads the `cli` stream and JSR
@@ -46,14 +46,14 @@ files. The dashboard flow below remains available.
 
 1. Open **Prepare a release**, select `kjanat/beepboop` and stream `cli`, and
    preview an explicit first version such as `0.1.0`. `0.0.0` is an unpublished
-   baseline and the publishing workflow rejects it.
+   baseline and the release workflow rejects it.
 2. Prepare the reviewed plan. Beepboop dispatches `prepare-cli.yml`, which applies
    both manifest edits, installs dependencies, runs checks and package smoke
    tests, and submits the resulting files through `actions/prepare` for a PR.
 3. Review and merge the PR. Beepboop detects the prepared package versions on
-   the default-branch push and creates the promotion. Inspect it with
-   `beepboop runs list` (or `bun run beepboop runs list` without linking), then
-   publish that promotion in Beepboop. Publishing checks the exact merged
+   the default-branch push and creates the release. Inspect it with
+   `beepboop executions list` (or `bun run beepboop executions list` without linking), then
+   publish that release in Beepboop. Publishing checks the exact merged
    commit's signature and CI results.
 4. Beepboop dispatches `publish-cli.yml`. `actions/begin` authenticates the
    execution, then the workflow checks out its reviewed source SHA and checks
@@ -64,7 +64,7 @@ files. The dashboard flow below remains available.
 5. npm publishes with provenance and its trusted-publisher transport. Stable
    versions use `latest`; prereleases use `next`. JSR publishes via OIDC. Both
    results are reported even if one publisher fails. Beepboop independently
-   checks npm's exact version/integrity/channel and JSR's exact unyanked version
+   checks npm's exact version, integrity and dist tag, and JSR's exact unyanked version
    and immutable file metadata. Both are required for release completion.
 
 The workflow uses Bun for the CLI, build and tests. Only npm's supported

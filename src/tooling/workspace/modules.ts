@@ -1,8 +1,8 @@
 import { dirname, join, normalize, posix, relative } from 'node:path';
 import { Effect, Schema } from 'effect';
 import { parse as parseJsonc } from 'jsonc-parser';
-import type { ToolFailure } from '@/tooling/runtime';
-import { attemptPromise, capture, parse } from '@/tooling/runtime';
+import type { ToolFailure } from '@/tooling/runtime.ts';
+import { attemptPromise, capture, parse } from '@/tooling/runtime.ts';
 
 const codeExtensions = ['.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs', '.js', '.jsx', '.astro'];
 const runtimeExtensions = ['.tsx', '.jsx', '.mts', '.ts', '.mjs', '.js', '.cts', '.cjs'];

@@ -86,7 +86,8 @@ its turn. Beepboop issues the publication token to a run whose revision is
 behind `master` when the publish workflow, the local actions and reusable
 workflows it uses, and the code the publish job runs or bundles are identical,
 with the same file modes, at the head of `master`. That code is listed in
-`publishCode` in `packages/auth/src/workflow-token.ts`. A run whose token
+`actionsPublicationSourcePaths` in
+`packages/domain/src/beepboop-repository-layout.ts`. A run whose token
 request fails ends as superseded when `.github/` or that code changed after its
 revision, and fails otherwise.
 

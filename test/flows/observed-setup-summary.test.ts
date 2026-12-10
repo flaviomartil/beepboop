@@ -1,10 +1,16 @@
 import { expect, test } from 'bun:test';
+import { resolvedRepositoryConfiguration } from '@root/test/support/setup.ts';
 import { Effect } from 'effect';
-import { discover } from '@/discovery/discover.ts';
+import { discover } from '@/discovery/domain/discover.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
+import { initialSetupBranch } from '@/domain/setup-branches.ts';
+import { setupChoicesLegacyCodec } from '@/domain/setup-choices-and-requests.ts';
+import { parseSetupPlan } from '@/domain/setup-plan.ts';
+import { streamNameSchema } from '@/domain/stream-name.ts';
+import { githubActionsSettings } from '@/github/actions-settings.ts';
+import { decodeSync } from '@/kernel/schema/structs.ts';
 import { setupBody } from '@/setup/body.ts';
 import { previewSetup } from '@/setup/draft.ts';
-import { parseSetupPlan } from '@/setup/plan.ts';
 import type { PublishingAccess } from '@/setup/publishing.ts';
 import { checkPublishing } from '@/setup/publishing.ts';
 import { streamSummary } from '@/setup/summary.ts';
@@ -24,7 +30,7 @@ test('observed release publishing is described without inventing tag triggers or
 	const plan = await Effect.runPromise(previewSetup(
 		snapshot,
 		discover(snapshot),
-		{
+		decodeSync(setupChoicesLegacyCodec, {
 			streams: [{
 				name: 'main',
 				packages: ['pkg:npm/example'],
@@ -32,19 +38,20 @@ test('observed release publishing is described without inventing tag triggers or
 				versioning: 'workspace',
 				observe: [{ name: 'publish', file: 'publish.yml', ref: 'refs/tags/*', publications: ['pkg:npm/example'] }],
 			}],
-		},
+		}),
 		{ head: null },
+		await resolvedRepositoryConfiguration(snapshot),
 	));
 	const stream = plan.choices.streams[0];
-	if (!stream) throw new Error('Missing release group');
+	if (!stream) throw new Error('Missing release stream');
 	const summary = streamSummary(stream, plan).join('\n');
 	expect(summary).toContain('publishes example to npm');
 	expect(summary).not.toContain('Tags matching');
 	expect(summary).not.toContain('opens the version PR');
-	const body = setupBody(plan, { branch: 'automation/onboarding', defaultBranch: 'main' });
-	expect(body).toContain('observes the existing publishing workflows');
+	const body = setupBody(plan, { branch: initialSetupBranch, defaultBranch: 'main' });
+	expect(body).toContain('observes the existing release workflows');
 	expect(body).toContain('Publication: observes `publish.yml`');
-	expect(body).not.toContain('has no publishing workflow');
+	expect(body).not.toContain('has no release workflow');
 });
 
 function cargoSnapshot(): Snapshot {
@@ -100,7 +107,13 @@ test('observed Cargo adoption distinguishes warnings, readiness, and tag filters
 	const snapshot = cargoSnapshot();
 	const inventory = discover(snapshot);
 	const draft = await Effect.runPromise(
-		previewSetup(snapshot, inventory, undefined, { head: null, publishing: missingCrates() }),
+		previewSetup(
+			snapshot,
+			inventory,
+			undefined,
+			{ head: null, publishing: missingCrates() },
+			await resolvedRepositoryConfiguration(snapshot),
+		),
 	);
 	const plan = await Effect.runPromise(parseSetupPlan(JSON.parse(JSON.stringify(draft))));
 	const stream = plan.choices.streams[0];
@@ -109,12 +122,12 @@ test('observed Cargo adoption distinguishes warnings, readiness, and tag filters
 	expect([...stream.packages].sort()).toEqual(
 		['tool-error', 'tool-core', 'tool-output', 'tool-complete', 'tool'].map(name => `pkg:cargo/${name}`).sort(),
 	);
-	expect(stream.required).toEqual(stream.packages);
-	expect(stream.versioning).toBe('workspace');
-	expect(stream.promote).toEqual({
+	expect(stream.mustPublish).toEqual(stream.packages);
+	expect(stream.versionScope).toBe('one-for-stream');
+	expect(stream.release).toEqual({
 		file: 'release-main.yml',
-		job: 'promote',
-		triggers: 'review',
+		job: 'release',
+		existingTriggers: 'keep-and-report',
 		commands: '',
 		publicationSteps: {},
 		tagPrefix: 'v',
@@ -125,7 +138,7 @@ test('observed Cargo adoption distinguishes warnings, readiness, and tag filters
 		file: 'publish.yml',
 		ref: 'refs/tags/v*',
 		publications: stream.packages,
-		needs: ['promote'],
+		needs: ['release'],
 	}]);
 	expect(plan.edits.map(edit => edit.path)).toEqual([
 		'.github/beepboop.json',
@@ -140,7 +153,7 @@ test('observed Cargo adoption distinguishes warnings, readiness, and tag filters
 	expect(summary).toContain('observation filter for publish.yml is refs/tags/v*');
 	expect(summary).toContain('crates.io returned 404 for tool-core');
 	expect(summary).toContain('Publish its first version with a crates.io API token before using Trusted Publishing');
-	const body = setupBody(plan, { branch: 'automation/onboarding', defaultBranch: 'main' });
+	const body = setupBody(plan, { branch: initialSetupBranch, defaultBranch: 'main' });
 	expect(body).toContain(summary.split('\n')[0] ?? 'missing summary');
 	expect(body).toContain('crates.io returned 404 for tool-core');
 	expect(body).not.toContain('unverified');
@@ -152,7 +165,15 @@ test('observed Cargo adoption distinguishes warnings, readiness, and tag filters
 
 test('saved plans without workflow tag evidence do not infer triggers from observation filters', async () => {
 	const snapshot = cargoSnapshot();
-	const draft = await Effect.runPromise(previewSetup(snapshot, discover(snapshot), undefined, { head: null }));
+	const draft = await Effect.runPromise(
+		previewSetup(
+			snapshot,
+			discover(snapshot),
+			undefined,
+			{ head: null },
+			await resolvedRepositoryConfiguration(snapshot),
+		),
+	);
 	for (const workflow of draft.workflows) delete workflow.tagPatterns;
 	const plan = await Effect.runPromise(parseSetupPlan(JSON.parse(JSON.stringify(draft))));
 	const stream = plan.choices.streams[0];
@@ -170,27 +191,28 @@ test('metadata remains advisory when no publishing workflow is selected', async 
 		previewSetup(
 			snapshot,
 			discover(snapshot),
-			{
+			decodeSync(setupChoicesLegacyCodec, {
 				streams: [{
 					name: 'main',
 					packages: ['pkg:cargo/tool'],
 					required: ['pkg:cargo/tool'],
 					versioning: 'workspace',
 				}],
-			},
+			}),
 			{ head: null },
+			await resolvedRepositoryConfiguration(snapshot),
 		),
 	);
 	const notes = plan.notes.join('\n');
 	expect(notes).toContain('Advisory: address this metadata before publishing.');
 	expect(notes).not.toContain('Beepboop holds its release');
-	expect(notes).not.toContain('the existing publishing workflow controls publication');
+	expect(notes).not.toContain('the existing release workflow controls publication');
 });
 
 function missingCrates(): PublishingAccess {
 	return {
 		request: async () => new Response(null, { status: 404 }),
-		github: () => Effect.succeed(null),
+		newActionsSettingsReader: () => githubActionsSettings(() => Effect.succeed(null), 'example/tool'),
 		cargoToken: () => Effect.undefined,
 	};
 }
@@ -206,7 +228,15 @@ function registeredCrates(configs: unknown[] = [], status = 200): PublishingAcce
 }
 
 async function checkedCargo(access: PublishingAccess, snapshot = cargoSnapshot()) {
-	return Effect.runPromise(previewSetup(snapshot, discover(snapshot), undefined, { head: null, publishing: access }));
+	return Effect.runPromise(
+		previewSetup(
+			snapshot,
+			discover(snapshot),
+			undefined,
+			{ head: null, publishing: access },
+			await resolvedRepositoryConfiguration(snapshot),
+		),
+	);
 }
 
 test('adoption checks existing crates and the exact trusted publisher using the Worker credential', async () => {
@@ -278,13 +308,14 @@ jobs:
 `;
 	const paths: string[] = [];
 	const access = missingCrates();
-	access.github = path => {
-		paths.push(path);
-		if (path.endsWith('/variables/RELEASE_ENV')) return Effect.succeed({ name: 'RELEASE_ENV', value: 'release' });
-		if (path.endsWith('/environments/release')) return Effect.succeed({ name: 'release' });
-		if (path.endsWith('/environments/release/secrets/CARGO_TOKEN')) return Effect.succeed({ name: 'CARGO_TOKEN' });
-		return Effect.succeed(null);
-	};
+	access.newActionsSettingsReader = () =>
+		githubActionsSettings(path => {
+			paths.push(path);
+			if (path.endsWith('/variables/RELEASE_ENV')) return Effect.succeed({ name: 'RELEASE_ENV', value: 'release' });
+			if (path.endsWith('/environments/release')) return Effect.succeed({ name: 'release' });
+			if (path.endsWith('/environments/release/secrets/CARGO_TOKEN')) return Effect.succeed({ name: 'CARGO_TOKEN' });
+			return Effect.succeed(null);
+		}, 'example/tool');
 	const plan = await checkedCargo(access, snapshot);
 	expect(paths).toContain('/repos/example/tool/environments/release/secrets/CARGO_TOKEN');
 	expect(
@@ -297,7 +328,7 @@ jobs:
 			check.status === 'action-required' && check.message.includes('needs id-token: write')
 		),
 	).toBe(true);
-	access.github = () => Effect.succeed(null);
+	access.newActionsSettingsReader = () => githubActionsSettings(() => Effect.succeed(null), 'example/tool');
 	delete snapshot.files['.github/workflows/publish.yml'];
 	snapshot.files['.github/workflows/publish.yml'] = `on: { push: { tags: ['v[0-9]*'] } }
 jobs:
@@ -347,16 +378,17 @@ jobs:
 `;
 	const access = missingCrates();
 	const paths: string[] = [];
-	access.github = path => {
-		paths.push(path);
-		if (path.includes('organization-secrets') && path.endsWith('page=1')) {
-			return Effect.succeed({ secrets: Array.from({ length: 100 }, (_, index) => ({ name: `OTHER_${index}` })) });
-		}
-		if (path.includes('organization-secrets') && path.endsWith('page=2')) {
-			return Effect.succeed({ secrets: [{ name: 'CARGO_TOKEN' }] });
-		}
-		return Effect.succeed(null);
-	};
+	access.newActionsSettingsReader = () =>
+		githubActionsSettings(path => {
+			paths.push(path);
+			if (path.includes('organization-secrets') && path.endsWith('page=1')) {
+				return Effect.succeed({ secrets: Array.from({ length: 100 }, (_, index) => ({ name: `OTHER_${index}` })) });
+			}
+			if (path.includes('organization-secrets') && path.endsWith('page=2')) {
+				return Effect.succeed({ secrets: [{ name: 'CARGO_TOKEN' }] });
+			}
+			return Effect.succeed(null);
+		}, 'example/tool');
 	const plan = await checkedCargo(access, snapshot);
 	expect(paths).toContain('/repos/example/tool/actions/organization-secrets?per_page=100&page=2');
 	expect(
@@ -406,7 +438,8 @@ jobs:
 		if (url.pathname.includes('/trusted_publishing/')) requested.push(url.searchParams.get('crate') ?? '');
 		return request(input, init);
 	};
-	access.github = () => Effect.succeed({ name: 'environment' });
+	access.newActionsSettingsReader = () =>
+		githubActionsSettings(() => Effect.succeed({ name: 'environment' }), 'example/tool');
 	const plan = await checkedCargo(access, snapshot);
 	expect(requested.sort()).toEqual(['tool', 'tool-core']);
 	expect(plan.publishingChecks?.filter(check => check.status !== 'passed')).toEqual([]);
@@ -487,12 +520,13 @@ test('nested reusable publishers preserve matrix inputs, secret aliases, permiss
 			environment: 'cli',
 		},
 	]);
-	access.github = path => {
-		paths.push(path);
-		return Effect.succeed(
-			/\/environments\/(core|cli)$|\/actions\/secrets\/OWNER_TOKEN$/.test(path) ? { name: 'available' } : null,
-		);
-	};
+	access.newActionsSettingsReader = () =>
+		githubActionsSettings(path => {
+			paths.push(path);
+			return Effect.succeed(
+				/\/environments\/(core|cli)$|\/actions\/secrets\/OWNER_TOKEN$/.test(path) ? { name: 'available' } : null,
+			);
+		}, 'example/tool');
 	access.cargoToken = (file, names) => {
 		credentials.push({ file, names });
 		return Effect.undefined;
@@ -523,12 +557,13 @@ test('nested reusable publishers preserve matrix inputs, secret aliases, permiss
 test('reusable environment secrets require forwarding before taking precedence', async () => {
 	const access = missingCrates();
 	const paths: string[] = [];
-	access.github = path => {
-		paths.push(path);
-		return Effect.succeed(
-			/\/environments\/(core|cli)(\/secrets\/REGISTRY_TOKEN)?$/.test(path) ? { name: 'available' } : null,
-		);
-	};
+	access.newActionsSettingsReader = () =>
+		githubActionsSettings(path => {
+			paths.push(path);
+			return Effect.succeed(
+				/\/environments\/(core|cli)(\/secrets\/REGISTRY_TOKEN)?$/.test(path) ? { name: 'available' } : null,
+			);
+		}, 'example/tool');
 	for (const forwarding of ['missing', 'explicit', 'inherit']) {
 		const snapshot = reusableCargoSnapshot();
 		if (forwarding === 'missing') {
@@ -557,13 +592,21 @@ test('reusable environment secrets require forwarding before taking precedence',
 test('customized setup exposes publishing prerequisites in notes and its PR body without inferred adoption text', async () => {
 	const snapshot = cargoSnapshot();
 	const inferred = await checkedCargo(missingCrates(), snapshot);
-	const choices = { streams: inferred.choices.streams.map(stream => ({ ...stream, name: 'custom' })) };
+	const choices = {
+		streams: inferred.choices.streams.map(stream => ({ ...stream, name: decodeSync(streamNameSchema, 'custom') })),
+	};
 	const plan = await Effect.runPromise(
-		previewSetup(snapshot, discover(snapshot), choices, { head: null, publishing: missingCrates() }),
+		previewSetup(
+			snapshot,
+			discover(snapshot),
+			choices,
+			{ head: null, publishing: missingCrates() },
+			await resolvedRepositoryConfiguration(snapshot),
+		),
 	);
-	expect(plan.adoption).toBeUndefined();
+	expect(plan.releasePlanMarkdownLines).toBeUndefined();
 	expect(plan.notes.some(note => note.includes('crates.io returned 404 for tool-core'))).toBe(true);
-	const body = setupBody(plan, { branch: 'automation/onboarding', defaultBranch: 'main' });
+	const body = setupBody(plan, { branch: initialSetupBranch, defaultBranch: 'main' });
 	expect(body).toContain('crates.io returned 404 for tool-core');
 	expect(body).toContain('Publish its first version with a crates.io API token');
 });
@@ -622,10 +665,11 @@ jobs:
 		if (url.pathname.includes('/trusted_publishing/')) requested.push(url.searchParams.get('crate') ?? '');
 		return request(input, init);
 	};
-	access.github = path => {
-		paths.push(path);
-		return Effect.succeed({ name: 'environment' });
-	};
+	access.newActionsSettingsReader = () =>
+		githubActionsSettings(path => {
+			paths.push(path);
+			return Effect.succeed({ name: 'environment' });
+		}, 'example/tool');
 	const plan = await checkedCargo(access, snapshot);
 	expect(requested.sort()).toEqual(['tool', 'tool-core']);
 	expect(plan.publishingChecks?.filter(check => check.status !== 'passed')).toEqual([]);
@@ -675,10 +719,11 @@ jobs:
 `;
 	const access = registeredCrates();
 	const paths: string[] = [];
-	access.github = path => {
-		paths.push(path);
-		return Effect.succeed({ name: 'available' });
-	};
+	access.newActionsSettingsReader = () =>
+		githubActionsSettings(path => {
+			paths.push(path);
+			return Effect.succeed({ name: 'available' });
+		}, 'example/tool');
 	const checks = await Effect.runPromise(checkPublishing(snapshot, inventory, original.choices, access));
 	expect(paths.some(path => path.endsWith('/secrets/CARGO_TOKEN'))).toBe(active);
 	expect(checks.filter(check => check.message.includes('id-token: write'))).toHaveLength(active ? 1 : 0);
@@ -694,7 +739,8 @@ test.each(['false', '0'])('reusable guards keep string input %s truthy', async v
 		.replace('      - uses:', '      - if: ${{ inputs.enabled }}\n        uses:')
 		.replace('      - run:', '      - if: ${{ inputs.enabled }}\n        run:') ?? '';
 	const access = registeredCrates();
-	access.github = () => Effect.succeed({ name: 'available' });
+	access.newActionsSettingsReader = () =>
+		githubActionsSettings(() => Effect.succeed({ name: 'available' }), 'example/tool');
 	const plan = await checkedCargo(access, snapshot);
 	expect(plan.publishingChecks?.filter(check => check.message.includes('secret registry_token is available')))
 		.toHaveLength(2);

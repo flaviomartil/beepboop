@@ -1,22 +1,21 @@
 import { Context, Effect, Layer } from 'effect';
-import { fromPromise, fromSync } from '@/kernel/errors/classify.ts';
-import { decodeError, isDecodingFailure } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { fromPromise, fromSync } from '@/domain/problems/classify.ts';
+import type { Readable } from '@/domain/problems/decoding.ts';
+import { readOne } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import type { Singleton, Write } from '@/persistence/durable/keyspace.ts';
 import { Keyspace } from '@/persistence/durable/keyspace.ts';
 
-export type Stored<A> =
-	| { readonly kind: 'readable'; readonly value: A }
-	| { readonly kind: 'unreadable'; readonly value: unknown; readonly error: string };
+export interface Unreadable {
+	readonly kind: 'unreadable';
+	readonly value: unknown;
+	readonly error: string;
+}
+export type Stored<A> = Readable<A> | Unreadable;
 export type Entry<A> = Stored<A> & { readonly key: string; readonly id: string };
 
 function stored<A>(decode: (value: unknown) => A, value: unknown): Stored<A> {
-	try {
-		return { kind: 'readable', value: decode(value) };
-	} catch (error) {
-		if (!isDecodingFailure(error)) throw error;
-		return { kind: 'unreadable', value, error: decodeError(error) };
-	}
+	return readOne(value, decode, (raw, error): Unreadable => ({ kind: 'unreadable', value: raw, error }));
 }
 
 function record(writes: readonly Write[]): Record<string, unknown> {

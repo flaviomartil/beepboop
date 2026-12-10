@@ -3,11 +3,11 @@
 The dashboard's Releases tab offers release-set preview, preparation, and start
 controls. Paste a plan containing `groups` and `operations`, review the returned
 edits, and prepare that reviewed plan. Changing the request requires another
-preview. Once the preparation PR is merged, enter its merge revision to start.
+preview. Once the version PR is merged, enter its merge revision to start.
 
 `POST /api/releases/plan-set` previews multiple version groups against one repository
 revision. It uses the administrator authentication required by the release API.
-Select a stream configured with `versioning: "independent"`.
+Select a stream configured with `versionScope: "per-package"`.
 
 ```json
 {
@@ -55,7 +55,7 @@ mismatch is rejected. The fingerprint covers the resolved versions, edits,
 operation graph, configuration, and preset revisions. Single-release preparation
 also requires its preview's `sourceSha` and `planId`; the dashboard supplies them.
 `POST /api/releases/prepare` takes `"start"`. With `"start": false` it
-prepares the release, and `promote.publishWhen` decides when it publishes.
+prepares the release, and `release.publishWhen` decides when it publishes.
 `"force": true` overrides `"start": false`.
 `"start": true` or `"force": true` starts the release, and is refused when the
 preview answered `"starts": false`. Without `start` or `force` the release
@@ -65,8 +65,8 @@ version whose preparation failed or was cancelled restarts it.
 The response is a preparation execution. Its immutable plan includes all groups
 and the operation graph. With `prepare.workflow`, the repository workflow applies
 the plan and regenerates lockfiles. Otherwise, Beepboop prepares the PR directly.
-The PR URL and commit appear in `prepared.result` for workflow preparation or
-`managed.result` for direct preparation.
+`preparationResult` carries the `url` of the PR or commit, its `head` commit,
+and a `kind` of `via-version-pr` or `via-direct-commit`.
 
 Managed preparation journals the proposed commit before publishing its branch.
 After interruption it resumes that exact commit. A changed branch or closed PR
@@ -98,10 +98,10 @@ operation graph with `POST /api/releases/start-set`:
 Each planned operation ID must match a configured operation in the stream.
 Operations receive their group's version and the merged source SHA. Configured
 workflow dependencies are combined with the plan's dependencies; the plan cannot
-remove a promotion gate. Include every configured dependency in the plan, including
-`promote` where required. Promotion stays blocked until `publishWhen` publishes it.
+remove a release gate. Include every configured dependency in the plan, including
+`release` where required. Release stays blocked until `publishWhen` publishes it.
 
-Beepboop verifies the preparation PR's merged status, head, target branch, and
+Beepboop verifies the version PR's merged status, head, target branch, and
 merge commit. The target must contain every planned file edit and package version.
 It then journals the complete operation graph atomically before dispatch. Repeating
 `start-set` returns the same execution IDs; a different target is rejected.
@@ -202,9 +202,9 @@ have a following suffix.
 
 Add `{ "path": "CHANGELOG.md", "format": "keep-a-changelog" }` to rotate a
 Keep a Changelog file. The file needs a top-level `## [Unreleased]` section with
-notes, a previous dated release heading, and an `[Unreleased]` reference linking from the
-previous version tag to `HEAD` on GitHub. The rule moves the notes into a new
-release section dated on the UTC planning day, leaves an empty Unreleased
+notes, a previous dated release heading, and an `[Unreleased]` reference linking
+from the previous version tag to `HEAD` on GitHub. The rule moves the notes into
+a new release section dated on the UTC planning day, leaves an empty Unreleased
 section, and adds a comparison for the new version. It derives the repository
 URL and tag prefix from the existing comparison.
 
@@ -246,7 +246,7 @@ publishing; Cloudflare Workflows waits for operation progress and publishing.
 Independent operations in the same release set may run together. Dependencies
 still require successful producer operations, and another release cannot take
 over a stream with an active run.
-The Release runs page groups all operations, versions, and results under the
+The Executions page groups all operations, versions, and results under the
 monorepo release, with links to individual operations and GitHub runs.
 
 The existing Durable Object journal owns dispatch intent, repository concurrency,

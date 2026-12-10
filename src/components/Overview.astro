@@ -2,10 +2,12 @@
 import Arrow from '@/components/Arrow.astro';
 import Badge from '@/components/Badge.astro';
 import ReleaseSummary from '@/components/ReleaseSummary.astro';
-import { runStateLabel } from '@/release/domain/summaries.ts';
+import { executionTone } from '@/contract/views.ts';
+import { executionStateLabel } from '@/release/domain/summaries.ts';
 import type { ViewOf } from '@/server/loaders.ts';
+import { sectionPages } from '@/server/sections.ts';
 import { overview } from '@/server/views/overview.ts';
-import { executionTone, runLabel } from '@/server/views/tone.ts';
+import { executionLabel } from '@/server/views/tone.ts';
 
 interface Props {
 	data: ViewOf<'overview'>;
@@ -14,7 +16,7 @@ const {
 	attention,
 	waiting,
 	unreadable,
-	running,
+	active,
 	setup,
 	unconnected,
 	releases,
@@ -27,15 +29,15 @@ const {
 	<li>Verify publications</li>
 </ol>
 <div class="overview-grid">
-	<a class="metric" href="/runs">
+	<a class="metric" href={sectionPages.executions.path}>
 		<strong>{attention}</strong>
-		<span>runs need attention</span>
+		<span>executions need attention</span>
 	</a>
-	<a class="metric" href="/runs">
-		<strong>{running}</strong>
-		<span>runs in progress</span>
+	<a class="metric" href={sectionPages.executions.path}>
+		<strong>{active}</strong>
+		<span>executions in progress</span>
 	</a>
-	<a class="metric" href="/repositories">
+	<a class="metric" href={sectionPages.repositories.path}>
 		<strong>{setup}</strong>
 		<span>repositories need setup</span>
 	</a>
@@ -48,33 +50,38 @@ const {
 			will review the packages and release workflows before opening its setup
 			pull request.
 		</p>
-		<a class="button primary" href="/repositories">Connect a repository</a>
+		<a class="button primary" href={sectionPages.repositories.path}
+		>Connect a repository</a>
 	</article>
 ) : (
 	 <>
 		 {attention > 0 && (
 			 <section class="attention" aria-labelledby="attention-heading">
 				 <h2 id="attention-heading">Needs your attention</h2>
-				 <ul class="run-links">
-					 {waiting.map(run => (
-						 <li class="run-link">
-							 {run.repository} / {run.stream}
-							 {run.version ? ` ${run.version}` : ''}: {runLabel(run.operation)}
+				 <ul class="execution-links">
+					 {waiting.map(execution => (
+						 <li class="execution-link">
+							 {execution.repository} / {execution.stream}
+							 {execution.version ? ` ${execution.version}` : ''}:
+							 {executionLabel(execution.operation)}
 							 <Badge
-								 tone={executionTone[run.state]}
-								 label={runStateLabel(run)}
+								 tone={executionTone[execution.state]}
+								 label={executionStateLabel(execution)}
 							 />
 							 <Arrow
-								 href={`/runs#${run.id}`}
-								 label={`Show the ${runLabel(run.operation).toLowerCase()}`}
+								 href={`${sectionPages.executions.path}#${execution.id}`}
+								 label={`Show the ${executionLabel(execution.operation).toLowerCase()}`}
 							 />
 						 </li>
 					 ))}
 					 {unreadable > 0 && (
-						 <li class="run-link">
-							 {unreadable} stored {unreadable === 1 ? 'run' : 'runs'} could not
-							 be read
-							 <Arrow href="/runs" label="Show release runs" />
+						 <li class="execution-link">
+							 {unreadable} stored
+							 {unreadable === 1 ? 'execution' : 'executions'} could not be read
+							 <Arrow
+								 href={sectionPages.executions.path}
+								 label="Show executions"
+							 />
 						 </li>
 					 )}
 				 </ul>
@@ -82,7 +89,8 @@ const {
 		 )}
 		 <div class="section-heading">
 			 <h2>Recent releases</h2>
-			 <a class="button primary" href="/releases">Prepare a release</a>
+			 <a class="button primary" href={sectionPages.releases.path}
+			 >Prepare a release</a>
 		 </div>
 		 <ReleaseSummary releases={releases} />
 	 </>

@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { SigningIdentity, TagSigner } from '@/domain/refs.ts';
+import type { SigningIdentity, TagSignerBinding } from '@/domain/refs.ts';
 
 function gpg(home: string, args: string[], input?: string): string {
 	const result = spawnSync('gpg', ['--batch', '--no-tty', ...args], {
@@ -57,7 +57,7 @@ export function signingKey(uid: string): SigningKey {
 	return { ...key, dispose: () => {} };
 }
 
-export interface FakeSigner extends TagSigner {
+export interface FakeSigner extends TagSignerBinding {
 	readonly calls: { data: string; caller: string }[];
 }
 

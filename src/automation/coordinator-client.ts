@@ -1,66 +1,69 @@
 import { Context, Effect, Layer, Schema } from 'effect';
 import type { RunIdentity } from '@/auth/actions-oidc.ts';
-import type { BinaryProgress, ExecutionStateView, PackageTagPage, StreamGates } from '@/contract/views';
-import { approvalReadiness, binaryProgress, executionStates, packageTagPage, streamGates } from '@/contract/views';
+import type { BinaryProgress, PackageTagPage, StreamGates } from '@/contract/views.ts';
+import { binaryProgress, packageTagPage, streamGates } from '@/contract/views.ts';
+import type { ApprovalReadiness } from '@/domain/approval-readiness.ts';
+import { approvalReadinessSchema } from '@/domain/approval-readiness.ts';
+import type { Actor } from '@/domain/audit.ts';
+import type { ManagerName } from '@/domain/catalog.ts';
+import type { ExecutionId } from '@/domain/execution-id.ts';
+import type { ExecutionState } from '@/domain/execution-states.ts';
+import { executionStates } from '@/domain/execution-states.ts';
 import type { Edit } from '@/domain/inventory.ts';
+import type { PreparationResult } from '@/domain/preparation-result.ts';
+import { fromPromise, fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { ClaimStep, NextStep, PublishReport, ReportStep } from '@/domain/publication-ledger-protocol.ts';
+import { claimStep, nextStep, reportStep } from '@/domain/publication-ledger-protocol.ts';
+import type { RecoveryAction } from '@/domain/recovery-actions.ts';
 import type { RefPlan, RefState } from '@/domain/refs.ts';
 import type { CheckChoice } from '@/domain/release-gates.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
 import type { InboxEvent } from '@/github/webhooks.ts';
-import { fromPromise, fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import type { Decoded } from '@/kernel/schema/structs.ts';
 import { decodeSync, mutableArray } from '@/kernel/schema/structs.ts';
-import type { ClaimStep, NextStep, PublishReport, ReportStep } from '@/publication/contract.ts';
-import { claimStep, nextStep, reportStep } from '@/publication/contract.ts';
-import type { Publication } from '@/publication/publication.ts';
-import type { DistributionArtifact } from '@/release/distribution/artifact.ts';
-import type { DistributionFile } from '@/release/distribution/validation.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import {
 	automationEventSchema,
 	executionSchema,
+	preparationOutcomeSchema,
 	preparationResultSchema,
-	preparedReleaseSchema,
 	refPlanSchema,
 	refStatesSchema,
-} from '@/release/domain/execution/codec-v1.ts';
-import type {
-	Artifact,
-	AutomationEvent,
-	Execution,
-	PreparationResult,
-	PreparedRelease,
-} from '@/release/domain/execution/types.ts';
-import type { ReleaseOperation } from '@/release/domain/release-set.ts';
-import { releaseOperationsSchema } from '@/release/domain/release-set.ts';
+} from '@/release/adapters/codecs/execution-v1.ts';
+import type { DistributionArtifact, DistributionFile } from '@/release/domain/distribution-files.ts';
+import type { ApprovalMode } from '@/release/domain/execution/approval-mode.ts';
+import type { Artifact, AutomationEvent, Execution, PreparationOutcome } from '@/release/domain/execution/types.ts';
+import type { ReleaseSetMember } from '@/release/domain/release-set.ts';
+import { releaseSetMembersSchema } from '@/release/domain/release-set.ts';
 import type { SetupEdit } from '@/setup/types.ts';
 
 export interface CoordinatorRpc {
-	execution(id: string): Promise<unknown>;
+	execution(id: ExecutionId): Promise<unknown>;
 	enqueue(execution: Execution): Promise<unknown>;
-	register(id: string, identity: RunIdentity): Promise<unknown>;
-	prepared(id: string, identity: RunIdentity, edits: Edit[]): Promise<unknown>;
-	report(id: string, identity: RunIdentity, publications: Publication[], artifacts: Artifact[]): Promise<unknown>;
+	register(id: ExecutionId, identity: RunIdentity): Promise<unknown>;
+	prepared(id: ExecutionId, identity: RunIdentity, edits: Edit[]): Promise<unknown>;
+	report(id: ExecutionId, identity: RunIdentity, publications: Publication[], artifacts: Artifact[]): Promise<unknown>;
 	refs(
-		id: string,
+		id: ExecutionId,
 		identity: RunIdentity,
 		complete?: boolean,
 		suppliedFiles?: DistributionFile[],
 		artifact?: DistributionArtifact,
 		versionTag?: RefState,
 	): Promise<unknown>;
-	publishRelease(id: string, identity: RunIdentity): Promise<unknown>;
+	publishRelease(id: ExecutionId, identity: RunIdentity): Promise<unknown>;
 	releasePublished(tag: string): Promise<unknown>;
-	packagePublished(manager: string, name: string, version: string): Promise<unknown>;
-	publishNext(id: string, identity: RunIdentity): Promise<unknown>;
-	publishClaim(id: string, identity: RunIdentity, purl: string, digest: string): Promise<unknown>;
-	publishReport(id: string, identity: RunIdentity, report: PublishReport): Promise<unknown>;
-	approve(id: string, commitSha: string, actor: string, force?: boolean, queue?: boolean): Promise<unknown>;
-	binaryProgress(id: string): Promise<unknown>;
-	approvalReadiness(id: string): Promise<unknown>;
-	gates(repositoryId: number, stream: string): Promise<unknown>;
-	resolveChecks(id: string, choice: CheckChoice, actor: string): Promise<unknown>;
-	recover(id: string, action: 'reconcile' | 'retry' | 'redispatch', actor: string): Promise<unknown>;
-	cancel(id: string, actor: string): Promise<unknown>;
+	packagePublished(manager: ManagerName, name: string, version: string): Promise<unknown>;
+	publishNext(id: ExecutionId, identity: RunIdentity): Promise<unknown>;
+	publishClaim(id: ExecutionId, identity: RunIdentity, purl: string, digest: string): Promise<unknown>;
+	publishReport(id: ExecutionId, identity: RunIdentity, report: PublishReport): Promise<unknown>;
+	approve(id: ExecutionId, commitSha: string, actor: Actor, mode: ApprovalMode): Promise<unknown>;
+	binaryProgress(id: ExecutionId): Promise<unknown>;
+	approvalReadiness(id: ExecutionId): Promise<unknown>;
+	gates(repositoryId: number, stream: StreamName): Promise<unknown>;
+	resolveChecks(id: ExecutionId, choice: CheckChoice, actor: Actor): Promise<unknown>;
+	recover(id: ExecutionId, action: RecoveryAction, actor: Actor): Promise<unknown>;
+	cancel(id: ExecutionId, actor: Actor): Promise<unknown>;
 	wake(): Promise<unknown>;
 	receive(delivery: string, repositoryId: number, event: InboxEvent): Promise<unknown>;
 	observeRun(repositoryId: number, runId: number): Promise<unknown>;
@@ -72,34 +75,34 @@ export interface CoordinatorRpc {
 		id: string,
 		issue: { title: string; body: string },
 	): Promise<unknown>;
-	preparationVersions(stream: string): Promise<unknown>;
-	preparationResults(stream: string, version: string): Promise<unknown>;
-	promotions(stream: string, version: string): Promise<unknown>;
+	preparationVersions(stream: StreamName): Promise<unknown>;
+	preparationResults(stream: StreamName, version: string): Promise<unknown>;
+	releaseExecutions(stream: StreamName, version: string): Promise<unknown>;
 	reclaimable(
 		repositoryId: number,
-		stream: string,
+		stream: StreamName,
 		version: string,
 		primary: string,
 		conflicts: RefState[],
-		restartId?: string,
+		restartId?: ExecutionId,
 	): Promise<unknown>;
 	packageTags(
 		repositoryId: number,
-		stream: string,
+		stream: StreamName,
 		apply: boolean,
 		after: string | undefined,
-		actor: string,
+		actor: Actor,
 	): Promise<unknown>;
 	reindex(repositoryId: number): Promise<unknown>;
 	releaseEvents(): Promise<unknown>;
 	acknowledgeReleaseEvent(id: string): Promise<unknown>;
-	startReleaseSet(preparationId: string, target: string): Promise<unknown>;
-	releaseOperations(preparationId: string, workflowId: string): Promise<unknown>;
-	reservePublication(preparationId: string, workflowId: string, id: string): Promise<unknown>;
-	operationDelay(preparationId: string, workflowId: string, id: string): Promise<unknown>;
-	advanceReleaseOperation(preparationId: string, workflowId: string, id: string): Promise<unknown>;
-	releaseWorkflowInterrupted(preparationId: string, workflowId: string): Promise<unknown>;
-	completeReleaseWorkflow(preparationId: string, workflowId: string): Promise<unknown>;
+	startReleaseSet(preparationId: ExecutionId, target: string): Promise<unknown>;
+	releaseOperations(preparationId: ExecutionId, workflowId: string): Promise<unknown>;
+	reservePublishSlot(preparationId: ExecutionId, workflowId: string, id: ExecutionId): Promise<unknown>;
+	operationDelay(preparationId: ExecutionId, workflowId: string, id: ExecutionId): Promise<unknown>;
+	advanceReleaseOperation(preparationId: ExecutionId, workflowId: string, id: ExecutionId): Promise<unknown>;
+	releaseWorkflowInterrupted(preparationId: ExecutionId, workflowId: string): Promise<unknown>;
+	completeReleaseWorkflow(preparationId: ExecutionId, workflowId: string): Promise<unknown>;
 }
 
 const strings = mutableArray(Schema.String);
@@ -107,29 +110,29 @@ const executionState = Schema.Literals(executionStates);
 const executions = mutableArray(executionSchema);
 
 export class CoordinatorClient extends Context.Service<CoordinatorClient, {
-	readonly execution: (repositoryId: number, id: string) => Effect.Effect<Execution | undefined, DomainError>;
+	readonly execution: (repositoryId: number, id: ExecutionId) => Effect.Effect<Execution | undefined, DomainError>;
 	readonly enqueue: (repositoryId: number, execution: Execution) => Effect.Effect<Execution, DomainError>;
 	readonly register: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		identity: RunIdentity,
 	) => Effect.Effect<Execution, DomainError>;
 	readonly prepared: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		identity: RunIdentity,
 		edits: Edit[],
 	) => Effect.Effect<PreparationResult, DomainError>;
 	readonly report: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		identity: RunIdentity,
 		publications: Publication[],
 		artifacts: Artifact[],
 	) => Effect.Effect<Execution, DomainError>;
 	readonly refs: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		identity: RunIdentity,
 		complete: boolean,
 		suppliedFiles?: DistributionFile[],
@@ -138,61 +141,60 @@ export class CoordinatorClient extends Context.Service<CoordinatorClient, {
 	) => Effect.Effect<RefPlan, DomainError>;
 	readonly publishRelease: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		identity: RunIdentity,
 	) => Effect.Effect<Execution, DomainError>;
 	readonly releasePublished: (repositoryId: number, tag: string) => Effect.Effect<void, DomainError>;
 	readonly packagePublished: (
 		repositoryId: number,
-		manager: string,
+		manager: ManagerName,
 		name: string,
 		version: string,
 	) => Effect.Effect<void, DomainError>;
 	readonly publishNext: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		identity: RunIdentity,
 	) => Effect.Effect<NextStep, DomainError>;
 	readonly publishClaim: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		identity: RunIdentity,
 		purl: string,
 		digest: string,
 	) => Effect.Effect<ClaimStep, DomainError>;
 	readonly publishReport: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		identity: RunIdentity,
 		report: PublishReport,
 	) => Effect.Effect<ReportStep, DomainError>;
 	readonly approve: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		commitSha: string,
-		actor: string,
-		force: boolean,
-		queue: boolean,
+		actor: Actor,
+		mode: ApprovalMode,
 	) => Effect.Effect<Execution, DomainError>;
-	readonly binaryProgress: (repositoryId: number, id: string) => Effect.Effect<BinaryProgress, DomainError>;
+	readonly binaryProgress: (repositoryId: number, id: ExecutionId) => Effect.Effect<BinaryProgress, DomainError>;
 	readonly approvalReadiness: (
 		repositoryId: number,
-		id: string,
-	) => Effect.Effect<Decoded<typeof approvalReadiness>, DomainError>;
-	readonly gates: (repositoryId: number, stream: string) => Effect.Effect<StreamGates, DomainError>;
+		id: ExecutionId,
+	) => Effect.Effect<ApprovalReadiness, DomainError>;
+	readonly gates: (repositoryId: number, stream: StreamName) => Effect.Effect<StreamGates, DomainError>;
 	readonly resolveChecks: (
 		repositoryId: number,
-		id: string,
+		id: ExecutionId,
 		choice: CheckChoice,
-		actor: string,
+		actor: Actor,
 	) => Effect.Effect<Execution, DomainError>;
 	readonly recover: (
 		repositoryId: number,
-		id: string,
-		action: 'reconcile' | 'retry' | 'redispatch',
-		actor: string,
+		id: ExecutionId,
+		action: RecoveryAction,
+		actor: Actor,
 	) => Effect.Effect<Execution, DomainError>;
-	readonly cancel: (repositoryId: number, id: string, actor: string) => Effect.Effect<Execution, DomainError>;
+	readonly cancel: (repositoryId: number, id: ExecutionId, actor: Actor) => Effect.Effect<Execution, DomainError>;
 	readonly wake: (repositoryId: number) => Effect.Effect<void, DomainError>;
 	readonly receive: (repositoryId: number, delivery: string, event: InboxEvent) => Effect.Effect<void, DomainError>;
 	readonly observeRun: (repositoryId: number, runId: number) => Effect.Effect<void, DomainError>;
@@ -208,71 +210,71 @@ export class CoordinatorClient extends Context.Service<CoordinatorClient, {
 		id: string,
 		issue: { title: string; body: string },
 	) => Effect.Effect<void, DomainError>;
-	readonly preparationVersions: (repositoryId: number, stream: string) => Effect.Effect<string[], DomainError>;
+	readonly preparationVersions: (repositoryId: number, stream: StreamName) => Effect.Effect<string[], DomainError>;
 	readonly preparationResults: (
 		repositoryId: number,
-		stream: string,
+		stream: StreamName,
 		version: string,
-	) => Effect.Effect<PreparedRelease[], DomainError>;
-	readonly promotions: (
+	) => Effect.Effect<PreparationOutcome[], DomainError>;
+	readonly releaseExecutions: (
 		repositoryId: number,
-		stream: string,
+		stream: StreamName,
 		version: string,
 	) => Effect.Effect<Execution[], DomainError>;
 	readonly reclaimable: (
 		repositoryId: number,
-		stream: string,
+		stream: StreamName,
 		version: string,
 		primary: string,
 		conflicts: RefState[],
-		restartId?: string,
+		restartId?: ExecutionId,
 	) => Effect.Effect<RefState[], DomainError>;
 	readonly packageTags: (
 		repositoryId: number,
-		stream: string,
+		stream: StreamName,
 		apply: boolean,
 		after: string | undefined,
-		actor: string,
+		actor: Actor,
 	) => Effect.Effect<PackageTagPage, DomainError>;
 	readonly reindex: (repositoryId: number) => Effect.Effect<number, DomainError>;
 	readonly releaseEvents: (repositoryId: number) => Effect.Effect<AutomationEvent[], DomainError>;
 	readonly acknowledgeReleaseEvent: (repositoryId: number, id: string) => Effect.Effect<void, DomainError>;
 	readonly startReleaseSet: (
 		repositoryId: number,
-		preparationId: string,
+		preparationId: ExecutionId,
 		target: string,
 	) => Effect.Effect<Execution[], DomainError>;
 	readonly releaseOperations: (
 		repositoryId: number,
-		preparationId: string,
+		preparationId: ExecutionId,
 		workflowId: string,
-	) => Effect.Effect<ReleaseOperation[], DomainError>;
-	readonly reservePublication: (
+	) => Effect.Effect<ReleaseSetMember[], DomainError>;
+	readonly reservePublishSlot: (
 		repositoryId: number,
-		preparationId: string,
+		preparationId: ExecutionId,
 		workflowId: string,
-		id: string,
+		id: ExecutionId,
 	) => Effect.Effect<number, DomainError>;
 	readonly operationDelay: (
 		repositoryId: number,
-		preparationId: string,
+		preparationId: ExecutionId,
 		workflowId: string,
-		id: string,
+		id: ExecutionId,
 	) => Effect.Effect<number, DomainError>;
 	readonly advanceReleaseOperation: (
 		repositoryId: number,
-		preparationId: string,
+		preparationId: ExecutionId,
 		workflowId: string,
-		id: string,
-	) => Effect.Effect<ExecutionStateView, DomainError>;
+		id: ExecutionId,
+	) => Effect.Effect<ExecutionState, DomainError>;
 	readonly releaseWorkflowInterrupted: (
 		repositoryId: number,
-		preparationId: string,
+		preparationId: ExecutionId,
 		workflowId: string,
 	) => Effect.Effect<void, DomainError>;
 	readonly completeReleaseWorkflow: (
 		repositoryId: number,
-		preparationId: string,
+		preparationId: ExecutionId,
 		workflowId: string,
 	) => Effect.Effect<void, DomainError>;
 }>()('beepboop/automation/CoordinatorClient') {
@@ -283,14 +285,12 @@ export class CoordinatorClient extends Context.Service<CoordinatorClient, {
 			rpc: (stub: CoordinatorRpc) => Promise<unknown>,
 		): Effect.Effect<S['Type'], DomainError> =>
 			fromPromise(() => rpc(coordinator(repositoryId))).pipe(
-				Effect.flatMap(value =>
-					Schema.is(schema)(value) ? Effect.succeed(value) : fromSync(() => decodeSync(schema, value))
-				),
+				Effect.filterOrElse(Schema.is(schema), value => fromSync(() => decodeSync(schema, value))),
 			);
 		const send = (
 			repositoryId: number,
 			rpc: (stub: CoordinatorRpc) => Promise<unknown>,
-		): Effect.Effect<void, DomainError> => fromPromise(() => rpc(coordinator(repositoryId))).pipe(Effect.asVoid);
+		): Effect.Effect<void, DomainError> => call(Schema.Undefined, repositoryId, rpc);
 		return Layer.succeed(CoordinatorClient, {
 			execution: (repositoryId, id) =>
 				call(Schema.UndefinedOr(executionSchema), repositoryId, rpc => rpc.execution(id)),
@@ -312,10 +312,11 @@ export class CoordinatorClient extends Context.Service<CoordinatorClient, {
 				call(claimStep, repositoryId, rpc => rpc.publishClaim(id, identity, purl, digest)),
 			publishReport: (repositoryId, id, identity, report) =>
 				call(reportStep, repositoryId, rpc => rpc.publishReport(id, identity, report)),
-			approve: (repositoryId, id, commitSha, actor, force, queue) =>
-				call(executionSchema, repositoryId, rpc => rpc.approve(id, commitSha, actor, force, queue)),
+			approve: (repositoryId, id, commitSha, actor, mode) =>
+				call(executionSchema, repositoryId, rpc => rpc.approve(id, commitSha, actor, mode)),
 			binaryProgress: (repositoryId, id) => call(binaryProgress, repositoryId, rpc => rpc.binaryProgress(id)),
-			approvalReadiness: (repositoryId, id) => call(approvalReadiness, repositoryId, rpc => rpc.approvalReadiness(id)),
+			approvalReadiness: (repositoryId, id) =>
+				call(approvalReadinessSchema, repositoryId, rpc => rpc.approvalReadiness(id)),
 			gates: (repositoryId, stream) => call(streamGates, repositoryId, rpc => rpc.gates(repositoryId, stream)),
 			resolveChecks: (repositoryId, id, choice, actor) =>
 				call(executionSchema, repositoryId, rpc => rpc.resolveChecks(id, choice, actor)),
@@ -333,9 +334,9 @@ export class CoordinatorClient extends Context.Service<CoordinatorClient, {
 			preparationVersions: (repositoryId, stream) =>
 				call(strings, repositoryId, rpc => rpc.preparationVersions(stream)),
 			preparationResults: (repositoryId, stream, version) =>
-				call(mutableArray(preparedReleaseSchema), repositoryId, rpc => rpc.preparationResults(stream, version)),
-			promotions: (repositoryId, stream, version) =>
-				call(executions, repositoryId, rpc => rpc.promotions(stream, version)),
+				call(mutableArray(preparationOutcomeSchema), repositoryId, rpc => rpc.preparationResults(stream, version)),
+			releaseExecutions: (repositoryId, stream, version) =>
+				call(executions, repositoryId, rpc => rpc.releaseExecutions(stream, version)),
 			reclaimable: (repositoryId, stream, version, primary, conflicts, restartId) =>
 				call(
 					refStatesSchema,
@@ -343,7 +344,11 @@ export class CoordinatorClient extends Context.Service<CoordinatorClient, {
 					rpc => rpc.reclaimable(repositoryId, stream, version, primary, conflicts, restartId),
 				),
 			packageTags: (repositoryId, stream, apply, after, actor) =>
-				call(packageTagPage, repositoryId, rpc => rpc.packageTags(repositoryId, stream, apply, after, actor)),
+				call(
+					packageTagPage,
+					repositoryId,
+					rpc => rpc.packageTags(repositoryId, stream, apply, after, actor),
+				),
 			reindex: repositoryId => call(Schema.Finite, repositoryId, rpc => rpc.reindex(repositoryId)),
 			releaseEvents: repositoryId =>
 				call(mutableArray(automationEventSchema), repositoryId, rpc => rpc.releaseEvents()),
@@ -351,9 +356,9 @@ export class CoordinatorClient extends Context.Service<CoordinatorClient, {
 			startReleaseSet: (repositoryId, preparationId, target) =>
 				call(executions, repositoryId, rpc => rpc.startReleaseSet(preparationId, target)),
 			releaseOperations: (repositoryId, preparationId, workflowId) =>
-				call(releaseOperationsSchema, repositoryId, rpc => rpc.releaseOperations(preparationId, workflowId)),
-			reservePublication: (repositoryId, preparationId, workflowId, id) =>
-				call(Schema.Finite, repositoryId, rpc => rpc.reservePublication(preparationId, workflowId, id)),
+				call(releaseSetMembersSchema, repositoryId, rpc => rpc.releaseOperations(preparationId, workflowId)),
+			reservePublishSlot: (repositoryId, preparationId, workflowId, id) =>
+				call(Schema.Finite, repositoryId, rpc => rpc.reservePublishSlot(preparationId, workflowId, id)),
 			operationDelay: (repositoryId, preparationId, workflowId, id) =>
 				call(Schema.Finite, repositoryId, rpc => rpc.operationDelay(preparationId, workflowId, id)),
 			advanceReleaseOperation: (repositoryId, preparationId, workflowId, id) =>

@@ -1,16 +1,14 @@
-import { Effect, Result, Schema } from 'effect';
+import { Result, Schema } from 'effect';
 import { RE2JS, RE2JSSyntaxException } from 're2js';
-import { unsafeRelativePath } from '@/kernel/path/relative-path.ts';
+import { maximumTextVersionPatternLength, versionFileRulesWithPattern } from '@/domain/version-file-rules.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
-import { matchesPattern, mutableArray, refined, strictStruct } from '@/kernel/schema/structs.ts';
 
-export function safeVersionPath(path: string): boolean {
-	return !path.includes('\\') && !unsafeRelativePath(path, ['', '.', '..', '.git']);
-}
-export function textVersionPattern(pattern: string) {
+function compiledTextVersionPattern(pattern: string) {
 	return Result.try({
 		try: () => {
-			if (pattern.length > 4096) throw new SyntaxError('Text version pattern exceeds 4096 characters');
+			if (pattern.length > maximumTextVersionPatternLength) {
+				throw new SyntaxError(`Text version pattern exceeds ${maximumTextVersionPatternLength} characters`);
+			}
 			return RE2JS.compile(RE2JS.translateRegExp(pattern), RE2JS.MULTILINE);
 		},
 		catch: error => {
@@ -19,55 +17,20 @@ export function textVersionPattern(pattern: string) {
 		},
 	});
 }
-const location = {
-	path: refined(Schema.String, safeVersionPath, 'Expected a repository-relative path'),
-	group: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
-};
-const common = {
-	...location,
-	template: Schema.String.check(Schema.isMaxLength(1000)).pipe(Schema.withDecodingDefault(Effect.succeed('{version}'))),
-};
-export const versionFileSchema = Schema.Union([
-	strictStruct({ ...location, format: Schema.Literal('keep-a-changelog') }),
-	strictStruct({
-		...common,
-		format: Schema.Literal('json'),
-		key: mutableArray(
-			Schema.Union([
-				Schema.String.check(Schema.isMinLength(1)),
-				Schema.Finite.check(Schema.isInt()).check(Schema.isGreaterThanOrEqualTo(0)),
-			]),
-		).check(Schema.isMinLength(1)),
-	}),
-	strictStruct({
-		...common,
-		format: Schema.Literal('yaml'),
-		key: mutableArray(
-			Schema.Union([
-				Schema.String.check(Schema.isMinLength(1)),
-				Schema.Finite.check(Schema.isInt()).check(Schema.isGreaterThanOrEqualTo(0)),
-			]),
-		).check(Schema.isMinLength(1)),
-	}),
-	strictStruct({
-		...common,
-		format: Schema.Literal('toml'),
-		key: mutableArray(Schema.String.check(matchesPattern(/^[A-Za-z0-9_-]+$/))).check(Schema.isMinLength(1)),
-	}),
-	strictStruct({
-		...common,
-		format: Schema.Literal('text'),
-		prefix: Schema.String.check(Schema.isMinLength(1)),
-		suffix: Schema.String.check(Schema.isMinLength(1)),
-	}),
-	strictStruct({
-		...common,
-		format: Schema.Literal('text'),
-		pattern: refined(
-			Schema.String.check(Schema.isMinLength(1)),
-			pattern => Result.isSuccess(textVersionPattern(pattern)),
-			'Expected an RE2-compatible regular expression of at most 4096 characters',
-		),
-	}),
-]);
+
+export const re2Pattern = Schema.String.check(Schema.isMinLength(1)).check(
+	Schema.makeFilter<string>(pattern =>
+		Result.match(compiledTextVersionPattern(pattern), {
+			onSuccess: () => true,
+			onFailure: error => `Expected an RE2-compatible regular expression: ${error.message}`,
+		})
+	),
+).pipe(Schema.brand('Re2Pattern'));
+export type Re2Pattern = typeof re2Pattern.Type;
+
+export function textVersionPattern(pattern: Re2Pattern) {
+	return compiledTextVersionPattern(pattern);
+}
+
+export const versionFileSchema = versionFileRulesWithPattern(re2Pattern);
 export type VersionFile = Decoded<typeof versionFileSchema>;

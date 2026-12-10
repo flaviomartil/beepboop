@@ -1,13 +1,15 @@
 # Deploy Beepboop
 
-Beepboop runs on Cloudflare Workers with D1 and SQLite Durable Objects. The
+Beepboop runs on Cloudflare Workers with D1, SQLite Durable Objects and Queues. The
 repository includes the configuration for `beepboop.kjanat.dev` and the
 **Beepboop by kjanat** GitHub App (App ID `5399528`).
 
 ## Configure Cloudflare and login
 
 1. Install dependencies with `bun install --frozen-lockfile`.
-2. Create a D1 database and enter its ID in `wrangler.toml`.
+2. Create a D1 database and enter its ID in `wrangler.toml`. Create the
+   notification queues with `bunx wrangler queues create beepboop-notifications`
+   and `bunx wrangler queues create beepboop-notifications-dead-letters`.
 3. Set the account, domain, owner ID, OpenAuth issuer/client, and exact
    `ADMIN_SUBJECT` for your deployment.
 4. Register the OpenAuth callback URL: `<APPLICATION_ORIGIN>/auth/callback`.
@@ -19,7 +21,7 @@ repository includes the configuration for `beepboop.kjanat.dev` and the
 
 Run `bun run dev` (or `bun run start`) and open `http://localhost:4321`. Startup applies the D1
 migrations and projection backfill locally; it never migrates the deployed database. If you start Astro
-directly, first run `bun run db:local`. A missing `sessions` table means these
+directly, first run `bun run db:local`. A missing `ephemeral_documents` table means these
 migrations have not run against the local database. To prepare an isolated persistence
 directory, run `bun run db:local -- --persist-to /absolute/path/to/state` and use the
 same persistence directory for the local Worker. The default is `.wrangler/state`

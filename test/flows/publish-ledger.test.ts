@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { begin, runIdentity } from '@root/test/support/actions.ts';
 import { eachDirectory } from '@root/test/support/directories.ts';
+import { executionIdOf } from '@root/test/support/execution-ids.ts';
 import type { Repository, Run } from '@root/test/support/github.ts';
 import type { Reply } from '@root/test/support/http.ts';
 import { bearer } from '@root/test/support/http.ts';
@@ -22,7 +23,7 @@ import {
 } from '@root/test/support/ledger.ts';
 import { silenced } from '@root/test/support/process.ts';
 import { crateResponse, npmIntegrity, pypiResponse } from '@root/test/support/registries.ts';
-import { promotions } from '@root/test/support/releases.ts';
+import { releaseExecutions } from '@root/test/support/releases.ts';
 import {
 	crateMetadata,
 	dispatchedPublishWorkflow,
@@ -32,10 +33,13 @@ import {
 	passChecks,
 	pythonMetadata,
 } from '@root/test/support/repositories.ts';
-import type { RunIdentity, World } from '@root/test/support/world.ts';
+import type { FakeWorkflowRunIdentity, World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect, Schema, Struct } from 'effect';
 import { main } from '@/actions/publish.ts';
+import type { ExecutionId } from '@/domain/execution-id.ts';
+import { publishWaitMinutes } from '@/domain/publication-ledger-protocol.ts';
+import { isRecord } from '@/kernel/collections/records.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,
@@ -49,9 +53,8 @@ import {
 	strictStruct,
 	withValidation,
 } from '@/kernel/schema/structs.ts';
-import { publishWaitMinutes } from '@/publication/contract.ts';
 import { ledgerSchema } from '@/publication/ledger.ts';
-import { distributionLicensed, pythonMissing } from '@/publication/runner/metadata.ts';
+import { pythonArchiveLicensed, pythonMissing } from '@/publication/runner/metadata.ts';
 import type { Command, Runner } from '@/publication/runner/publish.ts';
 import { command, publicRepository, publishPackages, requireAll } from '@/publication/runner/publish.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
@@ -126,7 +129,7 @@ function stream(name: string, packages: string[], layout: Layout, tagged: boolea
 		required: packages,
 		credentials: Object.keys(layout.secrets),
 		prepare: { strategy: 'managed' },
-		promote: {
+		release: {
 			approval,
 			workflow: {
 				file: `publish-${name}.yml`,
@@ -265,7 +268,11 @@ esac
 	chmodSync(join(bin, 'cargo'), 0o755);
 }
 
-function publishing(identity: RunIdentity, executionId: string, options: Cargo | Omit<Publishing, 'scratch'>) {
+function publishing(
+	identity: FakeWorkflowRunIdentity,
+	executionId: string,
+	options: Cargo | Omit<Publishing, 'scratch'>,
+) {
 	return publishWith(
 		world,
 		identity,
@@ -291,7 +298,7 @@ async function grant(
 			expect(
 				(await api('/api/credentials/grant', {
 					proof: 'proof',
-					selection: { alias, repositoryId: repository.id, stream: name, operation: 'promote', delivery: 'runtime' },
+					selection: { alias, repositoryId: repository.id, stream: name, operation: 'release', delivery: 'runtime' },
 				})).status,
 			).toBe(200);
 		}
@@ -308,14 +315,18 @@ async function released(streams: Record<string, string[]>, layout = cargoLayout,
 	passChecks(repository, merged.sha);
 	expect((await world.push(repository)).status).toBe(202);
 	await world.wait(60_000);
-	const begun = new Map<string, { execution: Execution; identity: RunIdentity }>();
-	for (const promotion of await promotions(api)) {
-		const run = repository.runs.find(entry => entry.inputs.beepboop_execution_id === promotion.id);
-		if (!run) throw new Error(`No run for ${promotion.stream}: ${promotion.state} ${promotion.reason ?? ''}`);
+	const begun = new Map<string, { execution: Execution; identity: FakeWorkflowRunIdentity }>();
+	for (const releaseExecution of await releaseExecutions(api)) {
+		const run = repository.runs.find(entry => entry.inputs.beepboop_execution_id === releaseExecution.id);
+		if (!run) {
+			throw new Error(
+				`No run for ${releaseExecution.stream}: ${releaseExecution.state} ${releaseExecution.reason ?? ''}`,
+			);
+		}
 		run.status = 'in_progress';
-		const identity = runIdentity(repository, run, `publish-${promotion.stream}.yml`);
-		await begin(world, identity, promotion.id, promotion.stream, 'promote');
-		begun.set(promotion.stream, { execution: promotion, identity });
+		const identity = runIdentity(repository, run, `publish-${releaseExecution.stream}.yml`);
+		await begin(world, identity, releaseExecution.id, releaseExecution.stream, 'release');
+		begun.set(releaseExecution.stream, { execution: releaseExecution, identity });
 	}
 	return { repository, api, begun };
 }
@@ -330,23 +341,23 @@ async function forcedRelease() {
 	passChecks(repository, merged.sha);
 	expect((await world.push(repository)).status).toBe(202);
 	await world.wait(60_000);
-	const [waiting] = await promotions(api);
-	if (waiting?.state !== 'awaiting-approval') throw new Error(`Promotion is ${waiting?.state}`);
+	const [waiting] = await releaseExecutions(api);
+	if (waiting?.state !== 'awaiting-approval') throw new Error(`Release is ${waiting?.state}`);
 	await world.coordinator(repository).enqueue({
 		...waiting,
 		approvedBy: 'start',
-		started: { via: 'cli', actor: 'owner', force: true },
+		started: { via: 'cli', actor: { kind: 'admin', subject: 'owner' }, force: true },
 	});
 	await world.wait(60_000);
 	const run = repository.runs.find(entry => entry.inputs.beepboop_execution_id === waiting.id);
 	if (!run) throw new Error('The forced release dispatched no run');
 	run.status = 'in_progress';
 	const identity = runIdentity(repository, run, 'publish-main.yml');
-	await begin(world, identity, waiting.id, 'main', 'promote');
+	await begin(world, identity, waiting.id, 'main', 'release');
 	return { execution: waiting, identity };
 }
 
-function started(begun: Map<string, { execution: Execution; identity: RunIdentity }>, name: string) {
+function started(begun: Map<string, { execution: Execution; identity: FakeWorkflowRunIdentity }>, name: string) {
 	const entry = begun.get(name);
 	if (!entry) throw new Error(`No ${name} run`);
 	return entry;
@@ -357,7 +368,7 @@ async function ledgerOf(repository: Repository, executionId: string) {
 	const value = journal.find(entry => entry.key === `ledger:${executionId}`)?.value;
 	return decodeSync(ledgerSchema, value);
 }
-async function executionOf(repository: Repository, executionId: string) {
+async function executionOf(repository: Repository, executionId: ExecutionId) {
 	const execution = await world.coordinator(repository).execution(executionId);
 	if (!execution) throw new Error('Missing execution');
 	return execution;
@@ -392,7 +403,7 @@ test('the ledger publishes crates in dependency order and hands the token only t
 		[cli, '1.1.0', 'succeeded', checksum('lint', '1.1.0')],
 	]);
 	const ledger = await ledgerOf(repository, execution.id);
-	expect(ledger.records.map(record => [record.purl, record.dependencies, record.reservation])).toEqual([
+	expect(ledger.records.map(record => [record.purl, record.dependencies, record.publishKind])).toEqual([
 		['pkg:cargo/lint-core@1.1.0', [], 'update'],
 		['pkg:cargo/lint@1.1.0', [core], 'update'],
 	]);
@@ -502,7 +513,7 @@ test('a failed publish stays retryable and the next run attempt publishes it', a
 	if (!run) throw new Error('Missing run');
 	run.attempt = 2;
 	const retried = { ...identity, attempt: 2 };
-	await begin(world, retried, execution.id, 'main', 'promote');
+	await begin(world, retried, execution.id, 'main', 'release');
 	const second = await publishing(retried, execution.id, state);
 	if (second.result._tag === 'Failure') throw new Error(second.result.failure.message);
 	expect(states(second.result.success)).toEqual([
@@ -521,8 +532,8 @@ const publishFailed = [
 ];
 async function failRun(
 	repository: Repository,
-	identity: RunIdentity,
-	executionId: string,
+	identity: FakeWorkflowRunIdentity,
+	executionId: ExecutionId,
 	jobs: Run['jobs'] = publishFailed,
 ) {
 	const run = repository.runs.find(entry => entry.id === identity.runId);
@@ -543,7 +554,7 @@ test('Beepboop re-runs the failed jobs while the ledger retries a package, for t
 	const seen: unknown[] = [];
 	for (let attempt = 1; attempt <= 4; attempt++) {
 		const current = { ...identity, attempt };
-		if (attempt > 1) await begin(world, current, execution.id, 'main', 'promote');
+		if (attempt > 1) await begin(world, current, execution.id, 'main', 'release');
 		await publishing(current, execution.id, state);
 		seen.push(await failRun(repository, current, execution.id));
 	}
@@ -694,7 +705,7 @@ test('a run waiting on GitHub resumes without retaining its intervention reason'
 		run.status = status;
 		run.conclusion = null;
 		if (status === 'in_progress') {
-			await begin(world, identity, execution.id, 'main', 'promote');
+			await begin(world, identity, execution.id, 'main', 'release');
 			expect((await executionOf(repository, execution.id)).reason).toBeUndefined();
 		}
 		await world.wait(61_000);
@@ -735,12 +746,12 @@ test('a retry after the branch moved finishes a published release whose run left
 	expect((await failRun(repository, identity, execution.id, jobs)).slice(0, 2)).toEqual([1, 'failed']);
 
 	world.github.push(repository, { 'README.md': '# lint\n\nMoved on.\n' }, 'Move the branch');
-	expect((await api('/api/executions/recover', { id: execution.id, action: 'retry' })).status).toBe(200);
+	expect((await api('/api/executions/recover', { id: execution.id, recovery: 'retry' })).status).toBe(200);
 	await world.wait(2_000);
 	const reopened = await executionOf(repository, execution.id);
 	expect([reopened.state, reopened.runId, reopened.runAttempt, run.attempt]).toEqual(['running', run.id, 2, 2]);
 	expect(reopened.publications.map(p => [p.id, p.outcome])).toEqual([
-		['refs:promote', 'succeeded'],
+		['refs:release', 'succeeded'],
 		['pkg:github/octo/lint', 'succeeded'],
 		[core, 'succeeded'],
 		[cli, 'pending'],
@@ -756,7 +767,7 @@ test('a retry after the branch moved finishes a published release whose run left
 
 	run.status = 'in_progress';
 	const retried = { ...identity, attempt: 2 };
-	await begin(world, retried, execution.id, 'main', 'promote');
+	await begin(world, retried, execution.id, 'main', 'release');
 	const second = await publishing(retried, execution.id, state);
 	if (second.result._tag === 'Failure') throw new Error(second.result.failure.message);
 	expect(states(second.result.success)).toEqual([
@@ -782,7 +793,7 @@ test('a retry after the branch moved finishes a published release whose run left
 	expect([finished.state, finished.publications.map(p => [p.id, p.outcome])]).toEqual([
 		'succeeded',
 		[
-			['refs:promote', 'succeeded'],
+			['refs:release', 'succeeded'],
 			['pkg:github/octo/lint', 'succeeded'],
 			[core, 'succeeded'],
 			[cli, 'succeeded'],
@@ -1117,6 +1128,38 @@ test('an npm prerelease publishes under the stream prerelease channel without pr
 	expect(world.npm.packages.get(npm)?.tags).toEqual({ latest: '1.0.0', next: '1.1.0-rc.1' });
 }, 60_000);
 
+test('the runner reads a dist tag sent as the deprecated channel and warns', async () => {
+	servePypi();
+	world.npm.publish(npm, '1.0.0');
+	const { begun } = await released({ main: [npmId] }, bindingsLayout, '1.1.0-rc.1');
+	const { execution, identity } = started(begun, 'main');
+	const state: Bindings = { commands: [] };
+	const sent: unknown[] = [];
+	const asChannel = (value: unknown): unknown => {
+		if (!isRecord(value) || !isRecord(value.package)) return value;
+		const { distTag, ...pkg } = value.package;
+		return { ...value, package: distTag === undefined ? pkg : { ...pkg, channel: distTag } };
+	};
+	const { result, logs } = await publishing(identity, execution.id, {
+		run: bindings(state, '1.1.0-rc.1'),
+		credentials: { NPM_TOKEN: 'npm-token' },
+		answer: (_path, value) => {
+			sent.push(value);
+			return asChannel(value);
+		},
+	});
+	if (result._tag === 'Failure') throw new Error(result.failure.message);
+	expect(state.commands.find(entry => entry.command.startsWith('npm publish'))?.command).toBe(
+		'npm publish --access public --tag next',
+	);
+	expect(logs).toContain(
+		'::warning::Beepboop sent the dist tag of pkg:npm/%40octo/lint@1.1.0-rc.1 as the deprecated channel field. Update the Beepboop server.',
+	);
+	const packages = sent.flatMap(value => isRecord(value) && isRecord(value.package) ? [value.package] : []);
+	expect(packages.length).toBeGreaterThan(0);
+	expect(packages.map(pkg => [pkg.distTag, 'channel' in pkg])).toEqual(packages.map(() => ['next', false]));
+}, 60_000);
+
 const tool = 'pkg:npm/%40octo/tool', toolLinux = 'pkg:npm/%40octo/tool-linux-x64';
 const generatedLayout: Layout = {
 	managers: ['npm', 'workflow'],
@@ -1376,17 +1419,17 @@ test('Python core metadata needs a long description, a license, a license file a
 });
 
 test('a Python distribution ships a license file at the sdist root, in LICENSES/ or in the wheel dist-info', () => {
-	expect(distributionLicensed('lint_py-1.1.0.tar.gz', ['lint_py-1.1.0/PKG-INFO', 'lint_py-1.1.0/LICENSE.txt'])).toBe(
+	expect(pythonArchiveLicensed('lint_py-1.1.0.tar.gz', ['lint_py-1.1.0/PKG-INFO', 'lint_py-1.1.0/LICENSE.txt'])).toBe(
 		true,
 	);
-	expect(distributionLicensed('lint_py-1.1.0.tar.gz', ['lint_py-1.1.0/LICENSES/MIT.txt'])).toBe(true);
-	expect(distributionLicensed('lint_py-1.1.0.tar.gz', ['lint_py-1.1.0/src/lint_py/LICENSE'])).toBe(false);
-	expect(distributionLicensed('lint_py-1.1.0-py3-none-any.whl', ['lint_py-1.1.0.dist-info/licenses/LICENSE'])).toBe(
+	expect(pythonArchiveLicensed('lint_py-1.1.0.tar.gz', ['lint_py-1.1.0/LICENSES/MIT.txt'])).toBe(true);
+	expect(pythonArchiveLicensed('lint_py-1.1.0.tar.gz', ['lint_py-1.1.0/src/lint_py/LICENSE'])).toBe(false);
+	expect(pythonArchiveLicensed('lint_py-1.1.0-py3-none-any.whl', ['lint_py-1.1.0.dist-info/licenses/LICENSE'])).toBe(
 		true,
 	);
-	expect(distributionLicensed('lint_py-1.1.0-py3-none-any.whl', ['lint_py-1.1.0.dist-info/COPYING'])).toBe(true);
+	expect(pythonArchiveLicensed('lint_py-1.1.0-py3-none-any.whl', ['lint_py-1.1.0.dist-info/COPYING'])).toBe(true);
 	expect(
-		distributionLicensed('lint_py-1.1.0-py3-none-any.whl', ['lint_py/LICENSE', 'lint_py-1.1.0.dist-info/METADATA']),
+		pythonArchiveLicensed('lint_py-1.1.0-py3-none-any.whl', ['lint_py/LICENSE', 'lint_py-1.1.0.dist-info/METADATA']),
 	)
 		.toBe(false);
 });
@@ -2018,7 +2061,7 @@ test('an accepted upload stays settled on a later run without another upload', a
 	if (!run) throw new Error('Missing run');
 	run.attempt = 2;
 	const retried = { ...identity, attempt: 2 };
-	await begin(world, retried, execution.id, 'main', 'promote');
+	await begin(world, retried, execution.id, 'main', 'release');
 	const second = await publishing(retried, execution.id, state);
 	if (second.result._tag === 'Failure') throw new Error(second.result.failure.message);
 	expect(states(second.result.success)).toEqual([
@@ -2296,7 +2339,7 @@ test('each crate claims a crates.io slot, and a 429 defers both crates.io budget
 	]);
 	expect(await arrivals()).toEqual([until + 4 * 600_000, until + 30 * 60_000]);
 	const ledger = await ledgerOf(repository, execution.id);
-	expect(ledger.records.map(record => [record.reservation, record.notBefore])).toEqual([
+	expect(ledger.records.map(record => [record.publishKind, record.notBefore])).toEqual([
 		['update', until],
 		['update', until],
 	]);
@@ -2319,29 +2362,30 @@ test('a paced crate operation in a release set reserves its crates.io slot once'
 	const { execution } = started(begun, 'main');
 	const storage = world.coordinators.instance(String(repository.id)).storage;
 	const coordinator = world.coordinator(repository);
+	const preparation = executionIdOf('preparation');
 	await storage.put('release-set:preparation', { target: 'main', ids: [execution.id], workflowId: 'workflow' });
 	const stored = await executionOf(repository, execution.id);
 	await storage.put(`execution:${execution.id}`, { ...stored, package: { id: core, manager: 'npm' } });
-	expect((await coordinator.releaseOperations('preparation', 'workflow')).map(operation => operation.paced)).toEqual([
+	expect((await coordinator.releaseOperations(preparation, 'workflow')).map(operation => operation.paced)).toEqual([
 		false,
 	]);
-	await expect(coordinator.reservePublication('preparation', 'workflow', execution.id)).rejects.toThrow(
+	await expect(coordinator.reservePublishSlot(preparation, 'workflow', execution.id)).rejects.toThrow(
 		'Operation is not a paced publication in this release',
 	);
 	await storage.put(`execution:${execution.id}`, { ...stored, package: { id: core, manager: 'cargo' } });
-	expect((await coordinator.releaseOperations('preparation', 'workflow')).map(operation => operation.paced)).toEqual([
+	expect((await coordinator.releaseOperations(preparation, 'workflow')).map(operation => operation.paced)).toEqual([
 		true,
 	]);
 	const now = Date.now();
 	await world.budgets.instance('crates-io').storage.put('arrival:update', now + 40 * 60_000);
 	const from = world.budgets.calls.length;
-	expect(await coordinator.reservePublication('preparation', 'workflow', execution.id)).toBe(11 * 60_000);
+	expect(await coordinator.reservePublishSlot(preparation, 'workflow', execution.id)).toBe(11 * 60_000);
 	world.advance(60_000);
-	expect(await coordinator.reservePublication('preparation', 'workflow', execution.id)).toBe(10 * 60_000);
+	expect(await coordinator.reservePublishSlot(preparation, 'workflow', execution.id)).toBe(10 * 60_000);
 	expect(budgetCalls(from)).toEqual([['PublishBudget:crates-io', 'reserve'], ['PublishBudget:crates-io', 'reserve']]);
 	expect(await arrivals()).toEqual([undefined, now + 41 * 60_000]);
 	const reserved = await executionOf(repository, execution.id);
-	expect([reserved.reservation, reserved.notBefore]).toEqual(['update', now + 11 * 60_000]);
+	expect([reserved.publishKind, reserved.notBefore]).toEqual(['update', now + 11 * 60_000]);
 }, 60_000);
 
 test('a Retry-After deferral from another repository holds a crate that already reserved its slot', async () => {
@@ -2380,7 +2424,7 @@ test('a crate whose reservation was not stored locally takes back its remote slo
 		const ledger = await ledgerOf(repository, execution.id);
 		const [record, ...rest] = ledger.records;
 		if (!record) throw new Error('Missing record');
-		const { reservation: _reservation, notBefore: _notBefore, ...unreserved } = record;
+		const { publishKind: _publishKind, notBefore: _notBefore, ...unreserved } = record;
 		await world.coordinators.instance(String(repository.id)).storage.put(`ledger:${execution.id}`, {
 			...ledger,
 			records: [unreserved, ...rest],

@@ -1,6 +1,6 @@
 import { Effect } from 'effect';
-import { object } from '@/discovery/managers/manifest-editing.ts';
-import { normalizedProject, projectName, pypiDiscoverer } from '@/discovery/managers/pypi.ts';
+import { object } from '@/discovery/domain/managers/manifest-editing.ts';
+import { normalizedProject, projectNamePattern, pypiDiscoverer } from '@/discovery/domain/managers/pypi.ts';
 import { responseJson } from '@/kernel/http/body.ts';
 import type { Adapter } from '@/publication/registries/registry.ts';
 import {
@@ -26,7 +26,7 @@ export const pypiManager: Adapter<'pypi'> = {
 			encodeURIComponent(publication.version)
 		}/json`;
 		const result = checkOutcomes(publication, url);
-		if (!projectName.test(publication.name) || !projectVersion.test(publication.version)) {
+		if (!projectNamePattern.test(publication.name) || !projectVersion.test(publication.version)) {
 			return Effect.succeed(result.rejected());
 		}
 		return Effect.gen(function*() {

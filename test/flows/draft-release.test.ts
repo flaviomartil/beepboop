@@ -30,8 +30,8 @@ function getDraft(release = draft, id = '42') {
 			PATH: `${directory}:${process.env.PATH}`,
 			GITHUB_REPOSITORY: 'test/demo',
 			GITHUB_OUTPUT: join(directory, 'output'),
-			DRAFT_ID: id,
-			DRAFT_TAG: 'v1.2.3',
+			DRAFT_RELEASE_ID: id,
+			DRAFT_RELEASE_TAG: 'v1.2.3',
 		},
 	});
 }

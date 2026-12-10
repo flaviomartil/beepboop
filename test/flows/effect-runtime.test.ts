@@ -2,39 +2,40 @@ import { expect, test } from 'bun:test';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Cause, Clock, Deferred, Effect, Exit, Fiber, Layer, Result } from 'effect';
+import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Result } from 'effect';
 import { TestClock } from 'effect/testing';
-import { SessionStore } from '@/auth/adapters/d1/sessions.ts';
+import { EphemeralDocumentStore } from '@/auth/adapters/d1/ephemeral-documents.ts';
 import { CoordinatorClient } from '@/automation/coordinator-client.ts';
 import {
 	ApplicationConfiguration,
-	ApplicationSecrets,
+	ApplicationVault,
 	Automation,
 	authenticationLayer,
 	automationLayer,
 	HttpTransport,
-} from '@/automation/service';
-import { Store } from '@/automation/store';
-import { call, send } from '@/contract/client';
-import { routes } from '@/contract/routes';
+} from '@/automation/service.ts';
+import { Store } from '@/automation/store.ts';
+import { call, send } from '@/contract/client.ts';
+import { routes } from '@/contract/routes.ts';
 import { CredentialStore } from '@/credentials/adapters/d1/credentials.ts';
 import { GrantStore } from '@/credentials/adapters/d1/grants.ts';
 import { SecretDeliveryStore } from '@/credentials/adapters/d1/secret-deliveries.ts';
+import { webCryptoCipher } from '@/credentials/adapters/webcrypto/cipher.ts';
 import { Vault } from '@/credentials/vault.ts';
-import { applyVersionFiles } from '@/discovery/editing/version-files.ts';
+import { applyVersionFiles } from '@/discovery/domain/editing/version-files.ts';
+import { classify, fromSync, recover } from '@/domain/problems/classify.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import { GitHubApp, makeGitHubApp } from '@/github/app.ts';
-import { GitHubTransport, gitHubRequest } from '@/github/transport.ts';
-import { classify, fromSync, recover } from '@/kernel/errors/classify.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { GitHubTransport, githubRequest, readGitHubResource } from '@/github/transport.ts';
 import { retryTransient } from '@/kernel/http/retry.ts';
-import { AuditStore } from '@/persistence/d1/audit';
-import type { Sql } from '@/persistence/d1/database';
-import { Database } from '@/persistence/d1/database';
+import { AuditStore } from '@/persistence/d1/audit.ts';
+import type { Sql } from '@/persistence/d1/database.ts';
+import { Database } from '@/persistence/d1/database.ts';
 import { https } from '@/publication/distribution/assets.ts';
 import { VerificationOutcome } from '@/publication/registries/outcome.ts';
 import { latestVersion, registryRequest } from '@/publication/registries/verification.ts';
-import { capture } from '@/tooling/runtime';
-import { readBody } from '@/webhook';
+import { requestBody } from '@/server/request-body.ts';
+import { capture } from '@/tooling/runtime.ts';
 
 test('recovery handles typed failures and preserves defects and interruption', async () => {
 	const recovered = recover(() => Effect.succeed('recovered'));
@@ -174,7 +175,7 @@ test('interruption aborts client, GitHub and registry transports', async () => {
 			const work = adapter === 'client'
 				? send(signal => transport('https://test', { signal }))
 				: adapter === 'github'
-				? gitHubRequest(transport, '/test', '')
+				? githubRequest(transport, '/test', '')
 				: registryRequest(transport, 'https://test').pipe(Effect.scoped);
 			const fiber = yield* Effect.forkChild(work);
 			yield* Deferred.await(started);
@@ -199,7 +200,12 @@ test('session expiry reads the supplied clock when the operation runs', async ()
 			}),
 		batch: () => Effect.succeed([]),
 	};
-	const open = new SessionStore(sql).open('login-flow', 'id', {}, 5000);
+	const open = new EphemeralDocumentStore(sql).open('login-flow', 'id', {
+		state: 'state',
+		verifier: 'verifier',
+		cliChallenge: null,
+		return: '/',
+	}, Duration.seconds(5));
 	await Effect.runPromise(
 		Effect.gen(function*() {
 			yield* TestClock.setTime(1000);
@@ -253,23 +259,25 @@ test('the application layer uses explicitly supplied database, GitHub, HTTP and 
 	const vault = new Vault(
 		new AuditStore(sql),
 		{ credentials: new CredentialStore(sql), grants: new GrantStore(sql), deliveries: new SecretDeliveryStore(sql) },
-		{},
-		'test',
+		webCryptoCipher({ keys: new Map(), activeKeyId: 'test' }),
 	);
 	const http = () => Promise.resolve(Response.json({ injected: 'http' }));
 	const calls: string[] = [];
+	const injectedGitHubCall = (path: string) =>
+		Effect.sync(() => {
+			calls.push(path);
+			return { injected: 'github' };
+		});
 	const supplied = Layer.mergeAll(
 		Layer.succeed(Database, sql),
 		Layer.succeed(GitHubTransport, {
-			call: path =>
-				Effect.sync(() => {
-					calls.push(path);
-					return { injected: 'github' };
-				}),
+			call: injectedGitHubCall,
+			read: (schema, path, token, method, body) =>
+				readGitHubResource(injectedGitHubCall, schema, path, token, method, body),
 		}),
 		Layer.succeed(HttpTransport, { fetch: http }),
 		Layer.effect(GitHubApp, makeGitHubApp({ GITHUB_APP_ID: 'test', GITHUB_APP_PRIVATE_KEY: '' }, 1)),
-		Layer.succeed(ApplicationSecrets, vault),
+		Layer.succeed(ApplicationVault, vault),
 		CoordinatorClient.layer(() => {
 			throw new Error('Unused durable binding');
 		}),
@@ -281,7 +289,12 @@ test('the application layer uses explicitly supplied database, GitHub, HTTP and 
 				get AUTOMATION(): never {
 					throw new Error('Unused durable binding');
 				},
+				get NOTIFICATION_QUEUE(): never {
+					throw new Error('Unused queue binding');
+				},
 				OWNER_ID: '1',
+				ownerId: 1,
+				vaultKeyring: { keys: new Map(), activeKeyId: '' },
 				GITHUB_APP_ID: 'test',
 				GITHUB_APP_PRIVATE_KEY: '',
 				GITHUB_WEBHOOK_SECRET: '',
@@ -298,7 +311,12 @@ test('the application layer uses explicitly supplied database, GitHub, HTTP and 
 		Effect.gen(function*() {
 			const service = yield* Automation;
 			expect(yield* service.gateway.call('/injected', 'token')).toEqual({ injected: 'github' });
-			yield* service.sessions.open('login-flow', 'id', {}, 1000);
+			yield* service.authentication.ephemeralDocuments.open(
+				'login-flow',
+				'id',
+				{ state: 'state', verifier: 'verifier', cliChallenge: null, return: '/' },
+				Duration.seconds(1),
+			);
 			expect(service.dependencies.transport).toBe(http);
 			expect(service.vault()).toBe(vault);
 		}).pipe(
@@ -348,7 +366,7 @@ test('request interruption cancels and releases a body reader', async () => {
 	});
 	const request = new Request('https://test/webhooks/github', { method: 'POST', body });
 	await Effect.runPromise(Effect.gen(function*() {
-		const fiber = yield* Effect.forkChild(readBody(request));
+		const fiber = yield* Effect.forkChild(requestBody(request));
 		yield* Effect.yieldNow;
 		yield* Fiber.interrupt(fiber);
 	}));

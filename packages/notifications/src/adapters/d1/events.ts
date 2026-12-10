@@ -1,20 +1,28 @@
 import { Clock, Effect, Schema } from 'effect';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import { decodeDeliveryV1 } from '@/notifications/codecs.ts';
-import type { Sql } from '@/persistence/d1/database';
-import { parse } from '@/persistence/d1/database';
-import { documentRow, rowDocument } from '@/persistence/d1/document-row';
-import { decodeEventV1 } from '@/release/domain/execution/codec-v1.ts';
-import type { AutomationEvent, SubscriptionDelivery } from '@/release/domain/execution/types.ts';
+import type { Sql } from '@/persistence/d1/database.ts';
+import { parse } from '@/persistence/d1/database.ts';
+import { documentRow, rowDocument } from '@/persistence/d1/document-row.ts';
+import type { AutomationEvent, Execution, SubscriptionDelivery } from '@/release/domain/execution/types.ts';
+
+export interface ReleaseRecordDecoders {
+	readonly decodeEvent: (value: unknown) => AutomationEvent;
+	readonly decodeExecution: (value: unknown) => Execution;
+}
 
 export class ReleaseEvents {
-	constructor(private readonly sql: Sql) {}
+	constructor(private readonly sql: Sql, private readonly decoders: ReleaseRecordDecoders) {}
 
 	event(id: string): Effect.Effect<AutomationEvent | undefined, DomainError> {
 		return this.sql.first('SELECT document FROM release_events WHERE id=?', id).pipe(
-			Effect.flatMap(row => row ? fromSync(() => decodeEventV1(rowDocument(row))) : Effect.undefined),
+			Effect.flatMap(row =>
+				row
+					? rowDocument(row).pipe(Effect.flatMap(document => fromSync(() => this.decoders.decodeEvent(document))))
+					: Effect.undefined
+			),
 		);
 	}
 
@@ -54,7 +62,12 @@ export class ReleaseEvents {
 	pending(): Effect.Effect<SubscriptionDelivery[], DomainError> {
 		return this.sql.all(
 			"SELECT document FROM subscription_deliveries WHERE state='pending' ORDER BY updated_at,id LIMIT 100",
-		).pipe(Effect.flatMap(rows => fromSync(() => rows.map(row => decodeDeliveryV1(rowDocument(row))))));
+		).pipe(
+			Effect.flatMap(rows => Effect.forEach(rows, rowDocument)),
+			Effect.flatMap(documents =>
+				fromSync(() => documents.map(document => decodeDeliveryV1(document, this.decoders.decodeExecution)))
+			),
+		);
 	}
 
 	settle(id: string, succeeded: boolean): Effect.Effect<void, DomainError> {

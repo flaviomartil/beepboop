@@ -1,17 +1,18 @@
 import { Schema } from 'effect';
-import { countSchema, looseSchema, shaSchema, textSchema } from '@/kernel/schema/result.ts';
+import { countSchema, shaSchema, textSchema } from '@/domain/parsing/schema-result.ts';
+import { githubRunConclusion, githubRunEvent, githubRunStatus } from '@/github/run-values.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
 import { mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
 
 const identified = mutableStruct({ id: Schema.Finite });
-const verification = mutableStruct({ verified: looseSchema });
+const verification = mutableStruct({ verified: Schema.Boolean });
 
 export const appSchema = mutableStruct({ slug: textSchema });
-export const userSchema = mutableStruct({ login: looseSchema, type: looseSchema, id: countSchema });
+export const userSchema = mutableStruct({ login: Schema.String, type: Schema.String, id: countSchema });
 export const installationSchema = mutableStruct({
 	id: countSchema,
 	account: mutableStruct({ id: countSchema, login: textSchema }),
-	suspended_at: looseSchema,
+	suspended_at: Schema.NullOr(Schema.String),
 	permissions: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
 export const accessTokenSchema = mutableStruct({ token: textSchema, expires_at: Schema.optional(Schema.String) });
@@ -32,49 +33,60 @@ export type GitObject = Decoded<typeof gitObjectSchema>;
 export const gitRefSchema = mutableStruct({ object: gitObjectSchema });
 export const gitTagSchema = mutableStruct({
 	object: gitObjectSchema,
-	tag: looseSchema,
+	tag: Schema.String,
 	verification: Schema.optional(verification),
 });
 export const gitCommitSchema = mutableStruct({
 	tree: mutableStruct({ sha: shaSchema }),
-	parents: mutableArray(mutableStruct({ sha: looseSchema })),
+	parents: mutableArray(mutableStruct({ sha: shaSchema })),
 	verification,
 });
 export const createdSchema = mutableStruct({ sha: shaSchema });
+export const repositoryNodeSchema = mutableStruct({ node_id: textSchema });
+export const gitCommitMessageSchema = mutableStruct({
+	message: Schema.String,
+	tree: mutableStruct({ sha: shaSchema }),
+	parents: mutableArray(mutableStruct({ sha: shaSchema })),
+});
 export const createdTagSchema = mutableStruct({
 	sha: shaSchema,
 	verification: mutableStruct({ verified: Schema.Boolean, reason: Schema.optional(Schema.String) }),
 });
 export const treeSchema = mutableStruct({
-	truncated: looseSchema,
+	truncated: Schema.Boolean,
 	tree: mutableArray(mutableStruct({ path: textSchema, type: textSchema, mode: textSchema })),
 });
 export const blobTreeSchema = mutableStruct({
-	truncated: looseSchema,
+	truncated: Schema.Boolean,
 	tree: mutableArray(mutableStruct({ path: textSchema, type: textSchema, mode: textSchema, sha: textSchema })),
 });
-export const contentSchema = mutableStruct({ encoding: looseSchema, content: looseSchema, size: looseSchema });
+export const githubContentEncodings = ['base64', 'none'] as const;
+export const contentSchema = mutableStruct({
+	encoding: Schema.Literals(githubContentEncodings),
+	content: Schema.String,
+	size: Schema.Finite,
+});
 export const namedSchema = mutableStruct({ name: textSchema });
 export const matchingRefSchema = mutableStruct({ ref: textSchema });
-export const ruleSchema = mutableStruct({ type: looseSchema });
+export const ruleSchema = mutableStruct({ type: Schema.String });
 export const comparisonSchema = mutableStruct({
-	status: looseSchema,
-	ahead_by: looseSchema,
+	status: Schema.String,
+	ahead_by: Schema.Finite,
 	merge_base_commit: mutableStruct({ sha: shaSchema }),
 	commits: mutableArray(
-		mutableStruct({ sha: looseSchema, author: identified, commit: mutableStruct({ verification }) }),
+		mutableStruct({ sha: shaSchema, author: Schema.NullOr(identified), commit: mutableStruct({ verification }) }),
 	),
-	files: mutableArray(mutableStruct({ filename: looseSchema })),
+	files: mutableArray(mutableStruct({ filename: Schema.String })),
 });
 export const pullSchema = mutableStruct({
 	number: countSchema,
 	node_id: textSchema,
 	html_url: textSchema,
-	state: looseSchema,
-	merged: looseSchema,
-	merged_at: looseSchema,
-	title: looseSchema,
-	body: looseSchema,
+	state: Schema.Literals(['open', 'closed']),
+	merged: Schema.optional(Schema.Boolean),
+	merged_at: Schema.NullOr(Schema.String),
+	title: Schema.String,
+	body: Schema.NullOr(Schema.String),
 	assignees: Schema.optional(Schema.NullOr(mutableArray(mutableStruct({ login: Schema.String })))),
 	requested_reviewers: Schema.optional(Schema.NullOr(mutableArray(mutableStruct({ login: Schema.String })))),
 	head: mutableStruct({ ref: Schema.String, sha: shaSchema, repo: identified }),
@@ -82,28 +94,31 @@ export const pullSchema = mutableStruct({
 		Schema.NullOr(mutableStruct({ enabled_by: Schema.NullOr(mutableStruct({ login: Schema.String })) })),
 	),
 	base: mutableStruct({ ref: textSchema, repo: mutableStruct({ id: Schema.Finite, default_branch: textSchema }) }),
+	labels: Schema.optional(Schema.NullOr(mutableArray(mutableStruct({ name: Schema.String })))),
 });
-export const issueEventSchema = mutableStruct({ event: looseSchema, commit_id: looseSchema });
+export type GitHubPull = Decoded<typeof pullSchema>;
+export const issueEventSchema = mutableStruct({ event: Schema.String, commit_id: Schema.NullOr(Schema.String) });
 export const workflowRunSchema = mutableStruct({
 	id: countSchema,
 	repository: identified,
+	head_repository: Schema.optional(Schema.NullOr(identified)),
 	display_title: textSchema,
 	path: textSchema,
-	event: looseSchema,
-	status: looseSchema,
-	conclusion: looseSchema,
+	event: githubRunEvent,
+	status: Schema.NullOr(githubRunStatus),
+	conclusion: Schema.NullOr(githubRunConclusion),
 	head_sha: shaSchema,
-	head_branch: looseSchema,
+	head_branch: Schema.NullOr(Schema.String),
 	run_attempt: countSchema,
 });
-export type WorkflowRun = Decoded<typeof workflowRunSchema>;
+export type GitHubWorkflowRun = Decoded<typeof workflowRunSchema>;
 export const workflowRunsSchema = mutableStruct({ workflow_runs: mutableArray(workflowRunSchema) });
 export const workflowJobsSchema = mutableStruct({
 	total_count: Schema.Finite.check(Schema.isInt()).check(Schema.isGreaterThanOrEqualTo(0)),
 	jobs: mutableArray(mutableStruct({
 		name: Schema.String,
-		status: Schema.String,
-		conclusion: Schema.NullOr(Schema.String),
+		status: githubRunStatus,
+		conclusion: Schema.NullOr(githubRunConclusion),
 		started_at: Schema.optional(Schema.NullOr(Schema.String)),
 		completed_at: Schema.optional(Schema.NullOr(Schema.String)),
 		runner_id: Schema.optional(Schema.NullOr(Schema.Finite)),
@@ -111,31 +126,61 @@ export const workflowJobsSchema = mutableStruct({
 	})),
 });
 export const dispatchSchema = Schema.NullOr(mutableStruct({ workflow_run_id: Schema.optional(countSchema) }));
-const assetSchema = mutableStruct({ id: countSchema, name: textSchema, state: looseSchema, content_type: textSchema });
+export const githubReleaseAssetStates = ['uploaded', 'open', 'starter'] as const;
+export const releaseAssetSchema = mutableStruct({
+	id: countSchema,
+	name: textSchema,
+	state: Schema.Literals(githubReleaseAssetStates),
+	content_type: textSchema,
+});
+export const uploadedReleaseAssetSchema = mutableStruct({
+	id: Schema.Finite.check(Schema.isInt()),
+	name: Schema.String,
+	label: Schema.NullOr(Schema.String),
+	digest: Schema.NullOr(Schema.String),
+	size: Schema.Finite.check(Schema.isInt()).check(Schema.isGreaterThanOrEqualTo(0)),
+	state: Schema.Literals(githubReleaseAssetStates),
+});
+export type UploadedReleaseAsset = Decoded<typeof uploadedReleaseAssetSchema>;
+export const draftReleaseUploadSchema = mutableStruct({
+	id: Schema.Finite.check(Schema.isInt()),
+	draft: Schema.Boolean,
+	tag_name: Schema.String,
+	upload_url: Schema.String,
+});
 export const releaseSchema = mutableStruct({
 	immutable: Schema.optional(Schema.Boolean),
 	id: countSchema,
-	tag_name: looseSchema,
-	target_commitish: looseSchema,
-	draft: looseSchema,
-	prerelease: looseSchema,
-	html_url: looseSchema,
+	tag_name: Schema.String,
+	target_commitish: Schema.String,
+	draft: Schema.Boolean,
+	prerelease: Schema.Boolean,
+	html_url: Schema.String,
 	author: identified,
-	assets: mutableArray(assetSchema),
+	assets: mutableArray(releaseAssetSchema),
 });
 export type GitHubRelease = Decoded<typeof releaseSchema>;
 export const releaseNotesSchema = mutableStruct({ body: Schema.String });
 export const artifactSchema = mutableStruct({
 	workflow_run: identified,
-	expired: looseSchema,
-	name: looseSchema,
-	digest: looseSchema,
-	expires_at: looseSchema,
+	expired: Schema.Boolean,
+	name: Schema.String,
+	digest: Schema.optional(Schema.NullOr(Schema.String)),
+	expires_at: Schema.NullOr(Schema.String),
 });
 export const checkRunsSchema = mutableStruct({
-	total_count: looseSchema,
+	total_count: Schema.Finite,
 	check_runs: mutableArray(
-		mutableStruct({ name: looseSchema, status: looseSchema, conclusion: looseSchema, details_url: looseSchema }),
+		mutableStruct({
+			name: Schema.String,
+			status: githubRunStatus,
+			conclusion: Schema.NullOr(githubRunConclusion),
+			details_url: Schema.NullOr(Schema.String),
+		}),
 	),
 });
-export const commitStatusSchema = mutableStruct({ state: looseSchema, total_count: looseSchema });
+export const githubCombinedCommitStatusStates = ['error', 'failure', 'pending', 'success'] as const;
+export const commitStatusSchema = mutableStruct({
+	state: Schema.Literals(githubCombinedCommitStatusStates),
+	total_count: Schema.Finite,
+});

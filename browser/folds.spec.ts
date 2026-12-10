@@ -1,4 +1,4 @@
-import { expect, test } from './fixtures';
+import { expect, test } from './fixtures.ts';
 
 test('native mouse and keyboard choices survive navigation without initialization writes', async ({ folds }) => {
 	await folds.seed({ 'release:1': { initial: false, open: true } });

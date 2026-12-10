@@ -1,33 +1,49 @@
 import { expect, test } from 'bun:test';
-import { rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Validator } from '@cfworker/json-schema';
+import { configuredOperationNamed } from '@root/test/support/actions.ts';
 import { discoveredWidget } from '@root/test/support/client.ts';
+import { executionIdOf } from '@root/test/support/execution-ids.ts';
 import type { Reply } from '@root/test/support/http.ts';
 import { bearer, field } from '@root/test/support/http.ts';
 import { jsonFile, passChecks, widget, widgetConfiguration } from '@root/test/support/repositories.ts';
 import type { World } from '@root/test/support/world.ts';
-import { eachWorld } from '@root/test/support/world.ts';
+import { adminSubject, eachWorld, origin } from '@root/test/support/world.ts';
+import { experimental_AstroContainer } from 'astro/container';
 import { Effect, Result, Schema, Struct } from 'effect';
-import { decodeRepositoryV1 } from '@/discovery/repositories/codec-v1.ts';
+import { decodeRepositoryV1 } from '@/discovery/adapters/d1/codec-v1.ts';
 import { validateAgainst } from '@/discovery/validation/validate.ts';
 import type { ManagerName } from '@/domain/catalog.ts';
-import { parseRepositoryConfiguration } from '@/domain/configuration/presets.ts';
-import { configurationSchema, issueMessage, refPolicyValue } from '@/domain/configuration/schema.ts';
+import { deprecatedKeys } from '@/domain/configuration/names.ts';
+import {
+	deprecatedKeyDiagnostics,
+	parseRepositoryConfiguration,
+	resolveConfiguration,
+} from '@/domain/configuration/presets.ts';
+import { configurationSchema, issueMessage, operations } from '@/domain/configuration/schema.ts';
 import {
 	identityOf,
 	identityPackageName,
 	parseIdentity,
-	parseReleaseIdentity,
+	parseIdentityUpgradingLegacyTypes,
 	releaseIdentity,
 } from '@/domain/package-identity.ts';
+import { registry } from '@/domain/package-publication.ts';
+import { record } from '@/domain/parsing/schema-result.ts';
 import { packageIdentity, parsePackageIdentity, purlDefinitions } from '@/domain/purl/index.ts';
+import { refPolicyValue } from '@/domain/refs.ts';
+import { prepareOperation } from '@/domain/release-operation.ts';
+import type { ReleaseStart } from '@/domain/release-start.ts';
+import { storedReleaseStarts } from '@/domain/release-start.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { fileSource, tagSource } from '@/domain/version-tags.ts';
 import { workflowSetup } from '@/domain/workflow-setup.ts';
-import { record } from '@/kernel/schema/result.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,
+	encodeSync,
 	looseStruct,
 	mapped,
 	mutableArray,
@@ -38,9 +54,17 @@ import {
 	strictStruct,
 	withValidation,
 } from '@/kernel/schema/structs.ts';
-import { storedConfiguration } from '@/persistence/codecs/configuration';
+import { storedConfiguration } from '@/persistence/codecs/configuration.ts';
+import { executionTriggerKey, parseExecutionTrigger } from '@/release/domain/execution/trigger.ts';
+import type { ReleasePlan } from '@/release/domain/execution/types.ts';
 import { executionId, planIdentity, releaseEventId } from '@/release/domain/identity-keys.ts';
-import { assertCurrent, schemaPath } from '@/tooling/schema/render';
+import { loaders } from '@/server/loaders.ts';
+import { assertCurrent, renderedConfigurationSchema, schemaPath } from '@/tooling/schema/render.ts';
+
+type Component = Parameters<experimental_AstroContainer['renderToString']>[0];
+const componentModule = mutableStruct({
+	default: Schema.declare<Component>((value): value is Component => typeof value === 'function'),
+});
 
 let world: World;
 eachWorld(created => {
@@ -120,7 +144,7 @@ function jsonBlocks(markdown: string): unknown[] {
 const widgetSchema = looseStruct({
 	streams: looseStruct({
 		main: looseStruct({
-			promote: looseStruct({ publishWhen: Schema.String, workflow: looseStruct({ file: Schema.String }) }),
+			release: looseStruct({ publishWhen: Schema.String, workflow: looseStruct({ file: Schema.String }) }),
 		}),
 	}),
 });
@@ -135,7 +159,7 @@ async function shippedConfigurations(): Promise<unknown[]> {
 	const presets = await Promise.all(
 		['default', 'github-action', 'maintenance', 'npm', 'rust-workspace'].map(name => read(`presets/${name}.json`)),
 	);
-	return [await read('.github/beepboop.json'), ...presets, JSON.parse(widgetConfiguration('merge')), {}];
+	return [await read('.github/beepboop.json'), ...presets, JSON.parse(widgetConfiguration('version-pr-merged')), {}];
 }
 async function documentedFragments(): Promise<unknown[]> {
 	return jsonBlocks(await Bun.file(new URL('docs/automation.md', root)).text());
@@ -188,7 +212,7 @@ const storedRepository = {
 					'strategy': 'managed',
 					'version': 'manual',
 				},
-				'promote': {
+				'release': {
 					'approval': 'merge',
 					'workflow': {
 						'outputs': [
@@ -218,7 +242,7 @@ const storedRepository = {
 					'mirror': {
 						'artifactInputs': [
 							{
-								'operation': 'promote',
+								'operation': 'release',
 								'output': 'bin',
 							},
 						],
@@ -227,7 +251,7 @@ const storedRepository = {
 							'arch': 'x64',
 						},
 						'needs': [
-							'promote',
+							'release',
 						],
 						'schedule': '0 6 * * 1',
 						'file': 'mirror.yml',
@@ -272,9 +296,112 @@ const storedRepository = {
 	'updatedAt': 0,
 };
 
+test('shared-version plans hash package version sources as their original text', async () => {
+	const plan: ReleasePlan = {
+		_tag: 'Release',
+		version: '1.1.0',
+		sourceSha: storedRepository.sha,
+		edits: [],
+		packages: [
+			{
+				manager: 'npm',
+				name: 'widget',
+				manifest: 'package.json',
+				versionSource: fileSource('package.json', 'version'),
+				publication: registry,
+				dependencies: [],
+			},
+			{
+				manager: 'go',
+				name: 'cli',
+				manifest: 'cmd/cli/go.mod',
+				versionSource: tagSource('cmd/cli/'),
+				publication: registry,
+				dependencies: [],
+			},
+		],
+		diagnostics: [],
+		requiresPreparation: true,
+	};
+	expect(await Effect.runPromise(planIdentity(plan))).toBe(
+		'1ea2bd9ad6c9bbfb1e420a41a9574742dc16f6d753c08c2fe95f0802b8949334',
+	);
+});
+
+test('plan identities hash job dependencies under their historical operation names', async () => {
+	const observer = { file: 'ci.yml', mode: 'observe' };
+	const { configuration } = await Effect.runPromise(resolveConfiguration({
+		streams: {
+			main: {
+				workflows: {
+					release: observer,
+					lint: { ...observer, file: 'lint.yml' },
+					publish: {
+						file: 'publish.yml',
+						needs: ['release', 'lint'],
+						needsJobs: { release: ['plan'], lint: ['check'] },
+						inputs: { operation: 'release' },
+					},
+				},
+			},
+		},
+	}, () => Effect.undefined));
+	expect(configuration.streams[defaultStreamName]?.workflows.publish?.needsJobs).toEqual({
+		'observe-release': ['plan'],
+		lint: ['check'],
+	});
+	const plan: ReleasePlan = {
+		_tag: 'Release',
+		version: '1.1.0',
+		sourceSha: storedRepository.sha,
+		edits: [],
+		packages: [],
+		diagnostics: [],
+		requiresPreparation: true,
+	};
+
+	// Produced by the historical encoder on master for the configuration above.
+	expect(await Effect.runPromise(planIdentity(plan, { configuration, presetShas: {} }))).toBe(
+		'1368d803661378ba926f8511edbe555aacd045da57fd42d07e50bcc91d83dc9a',
+	);
+});
+
+test('plan identities hash publication dependencies under their historical reference names', async () => {
+	const { configuration } = await Effect.runPromise(resolveConfiguration({
+		streams: {
+			main: {
+				workflows: { release: { file: 'ci.yml', mode: 'observe' } },
+				needs: {
+					'refs:promote': ['pkg:npm/widget'],
+					'pkg:npm/widget': ['refs:release', 'pkg:npm/core'],
+				},
+			},
+		},
+	}, () => Effect.undefined));
+	expect(configuration.streams[defaultStreamName]?.publicationNeeds).toEqual({
+		'refs:release': ['pkg:npm/widget'],
+		'pkg:npm/widget': ['refs:observe-release', 'pkg:npm/core'],
+	});
+	const plan: ReleasePlan = {
+		_tag: 'Release',
+		version: '1.1.0',
+		sourceSha: storedRepository.sha,
+		edits: [],
+		packages: [],
+		diagnostics: [],
+		requiresPreparation: true,
+	};
+
+	// Produced by the historical encoder on master for the configuration above.
+	expect(await Effect.runPromise(planIdentity(plan, { configuration, presetShas: {} }))).toBe(
+		'9997fa5be6c6ab742c346b29c2754488feb27418fbfbf959402d6e6ff8a26a75',
+	);
+});
+
 test('stored repositories keep their plan identity and decode under the configuration shape', async () => {
 	const repository = decodeRepositoryV1(structuredClone(storedRepository));
 	const plan = {
+		_tag: 'Release' as const,
 		version: '1.1.0',
 		sourceSha: storedRepository.sha,
 		edits: [],
@@ -284,19 +411,78 @@ test('stored repositories keep their plan identity and decode under the configur
 	};
 	const planId = await Effect.runPromise(planIdentity(plan, repository));
 	expect(planId).toBe('4e4698a1d2eeabb327fb101c304d1bae874a2636ac09a4e43ce0071925e9fa25');
-	expect(await Effect.runPromise(executionId(repository.id, 'main', 'promote', `plan:${planId}`))).toBe(
-		'f9274d828597fbfa4356186d1739f66ed39439b301b9e632e6705f83bd7de9c1',
-	);
+	expect(await Effect.runPromise(executionId(repository.id, defaultStreamName, 'release', { kind: 'plan', planId })))
+		.toBe<string>(
+			'f9274d828597fbfa4356186d1739f66ed39439b301b9e632e6705f83bd7de9c1',
+		);
 	expect(releaseEventId({
 		repositoryId: repository.id,
-		stream: 'main',
+		stream: defaultStreamName,
 		configurationSha: repository.sha,
 		sourceSha: '89abcdef0123456789abcdef0123456789abcdef',
 		version: '1.1.0',
-		releaseSet: { preparationId: 'p1', group: 'g1', required: [] },
+		releaseSet: { preparationId: executionIdOf('p1'), group: 'g1', mustPublish: [] },
 	})).toBe(
 		'release:42:main:0123456789abcdef0123456789abcdef01234567:89abcdef0123456789abcdef0123456789abcdef:1.1.0:p1:g1',
 	);
+
+	const renamed = structuredClone(storedRepository);
+	const main = renamed.configuration.streams.main;
+	const legacyMain = {
+		...main,
+		versioning: 'independent',
+		prepare: { ...main.prepare, bump: 'commit', versionPrMerge: 'squash' },
+		release: { ...main.release, approval: 'push' },
+		needs: { 'pkg:npm/widget': ['pkg:npm/core'] },
+		channels: { stable: 'stable', prerelease: 'beta' },
+	};
+	const legacyStreams = { ...renamed, configuration: { ...renamed.configuration, streams: { main: legacyMain } } };
+	expect(await Effect.runPromise(planIdentity(plan, decodeRepositoryV1(legacyStreams)))).toBe(
+		'4c60229d6f7df5e1f3511c3f22c0febde17a26b5dab80e89d617ef645f1e1b17',
+	);
+	const actionStart = { via: 'action', workflow: 'start-release.yml' } as const;
+	const startedStreams = (start: Record<string, unknown>) => ({
+		...renamed,
+		configuration: { ...renamed.configuration, streams: { main: { ...legacyMain, ...start } } },
+	});
+	for (const started of [startedStreams({ start: [actionStart] }), startedStreams({ startFrom: [actionStart] })]) {
+		const decoded = decodeRepositoryV1(started);
+		expect(decoded.configuration?.streams[defaultStreamName]?.startFrom).toEqual([actionStart]);
+		expect(await Effect.runPromise(planIdentity(plan, decoded))).toBe(
+			'7b248084915426834a555e547156b1b7ffd7b3692ae6252876c220a2a5a47b6d',
+		);
+	}
+	const withSetup = (setup: Record<string, unknown>) => {
+		const stored = structuredClone(storedRepository);
+		const release = stored.configuration.streams.main.release;
+		return {
+			...stored,
+			configuration: {
+				...stored.configuration,
+				streams: {
+					main: {
+						...stored.configuration.streams.main,
+						release: { ...release, workflow: { ...release.workflow, setup } },
+					},
+				},
+			},
+		};
+	};
+	const setupFields = { commands: 'npm publish', publicationSteps: {} };
+	for (
+		const setup of [
+			{ ...setupFields, triggers: 'dispatchOnly' },
+			{ ...setupFields, existingTriggers: 'replace-with-dispatch' },
+		]
+	) {
+		const decoded = decodeRepositoryV1(withSetup(setup));
+		expect(decoded.configuration?.streams[defaultStreamName]?.release.workflow?.setup?.existingTriggers).toBe(
+			'replace-with-dispatch',
+		);
+		expect(await Effect.runPromise(planIdentity(plan, decoded))).toBe(
+			'28bb53c32f44146c48d6450858bcf7db5431c43a4ec8c9c9577cda66f18d3251',
+		);
+	}
 
 	const { configuration } = storedRepository;
 	const legacy = {
@@ -346,7 +532,7 @@ test('editors validate with the published schema and refuse what refresh refuses
 		const value of [
 			{ streams: { main: { workflows: { publish: { file: 'nested/publish.yml' } } } } },
 			{ extends: ['owner/presets'] },
-			{ streams: { main: { promote: { approval: 'sometimes' } } } },
+			{ streams: { main: { release: { approval: 'sometimes' } } } },
 			{ subscriptions: [{ id: 'hook', source: 'octo/tool', event: 'workflow_run', stream: 'main', operation: 'x' }] },
 		]
 	) {
@@ -358,7 +544,7 @@ test('editors validate with the published schema and refuse what refresh refuses
 test('workflow setup rejects unknown keys before normalization in runtime and published schemas', async () => {
 	const published = new Validator(Result.getOrThrow(record(await Bun.file(schemaPath).json())), '2020-12', false);
 	for (const setup of [{ comands: 'npm publish' }, { file: 'other.yml' }, { existingTrigers: 'preserve' }]) {
-		const document = { streams: { main: { promote: { workflow: { file: 'publish.yml', setup } } } } };
+		const document = { streams: { main: { release: { workflow: { file: 'publish.yml', setup } } } } };
 		expect(safeDecode(workflowSetup, setup).success).toBe(false);
 		expect(safeDecode(configurationSchema, document).success).toBe(false);
 		expect(Result.isFailure(parseRepositoryConfiguration(document))).toBe(true);
@@ -367,33 +553,46 @@ test('workflow setup rejects unknown keys before normalization in runtime and pu
 	expect(decodeSync(workflowSetup, { commands: 'npm publish', triggers: 'dispatchOnly' })).toEqual({
 		commands: 'npm publish',
 		publicationSteps: {},
-		triggers: 'dispatchOnly',
+		existingTriggers: 'replace-with-dispatch',
 	});
-	expect(decodeSync(workflowSetup, {})).toEqual({ commands: '', publicationSteps: {}, triggers: 'review' });
+	expect(decodeSync(workflowSetup, {})).toEqual({
+		commands: '',
+		publicationSteps: {},
+		existingTriggers: 'keep-and-report',
+	});
 	expect(decodeSync(workflowSetup, { existingTriggers: 'replace-with-dispatch', triggers: 'preserve' })).toEqual({
 		commands: '',
 		publicationSteps: {},
-		triggers: 'dispatchOnly',
+		existingTriggers: 'replace-with-dispatch',
+	});
+	expect(encodeSync(workflowSetup, decodeSync(workflowSetup, { triggers: 'preserve' }))).toEqual({
+		commands: '',
+		publicationSteps: {},
+		existingTriggers: 'keep-and-block-conflicts',
 	});
 });
 
 test('schema:check refuses a hand-edited schema file', async () => {
-	await Effect.runPromise(assertCurrent(schemaPath));
-	const edited = join(tmpdir(), `beepboop-schema-${crypto.randomUUID()}.json`);
-	const published = decodeSync(
-		looseStruct({
-			properties: looseStruct({
-				managers: looseStruct({ items: looseStruct({ enum: mutableArray(Schema.String) }) }),
-			}),
-		}),
-		await Bun.file(schemaPath).json(),
-	);
-	published.properties.managers.items.enum.push('homebrew');
-	await Bun.write(edited, jsonFile(published, '\t'));
+	const directory = await mkdtemp(join(tmpdir(), 'beepboop-schema-'));
+	const current = join(directory, 'current.json');
+	const edited = join(directory, 'edited.json');
 	try {
+		const rendered = await Effect.runPromise(renderedConfigurationSchema);
+		await Bun.write(current, rendered);
+		await Effect.runPromise(assertCurrent(current));
+		const published = decodeSync(
+			looseStruct({
+				properties: looseStruct({
+					managers: looseStruct({ items: looseStruct({ enum: mutableArray(Schema.String) }) }),
+				}),
+			}),
+			JSON.parse(rendered),
+		);
+		published.properties.managers.items.enum.push('homebrew');
+		await Bun.write(edited, jsonFile(published, '\t'));
 		await expect(Effect.runPromise(assertCurrent(edited))).rejects.toThrow('The configuration schema is stale');
 	} finally {
-		await rm(edited);
+		await rm(directory, { recursive: true, force: true });
 	}
 }, 30_000);
 
@@ -419,32 +618,32 @@ const lateFailures: Finding[] = [
 		},
 	},
 	{
-		name: 'a promotion whose workflow file is missing',
+		name: 'a release whose workflow file is missing',
 		codes: ['binding-missing'],
 		edit: stream => {
-			stream.promote.workflow.file = 'release.yml';
+			stream.release.workflow.file = 'release.yml';
 		},
 	},
 	{
-		name: 'a promotion dependency whose workflow cannot be dispatched',
+		name: 'a release dependency whose workflow cannot be dispatched',
 		codes: ['binding-not-dispatchable'],
 		edit: stream => {
-			stream.promote.workflow.needs = ['lint'];
+			stream.release.workflow.needs = ['lint'];
 			stream.workflows = { lint: { file: 'ci.yml' } };
 		},
 	},
 	{
-		name: 'a promotion with a wildcard ref',
+		name: 'a release with a wildcard ref',
 		codes: ['wildcard-ref'],
 		edit: stream => {
-			stream.promote.workflow.ref = 'release/*';
+			stream.release.workflow.ref = 'release/*';
 		},
 	},
 	{
 		name: 'a per-package workflow without a package input',
 		codes: ['each-package-input'],
 		edit: stream => {
-			stream.workflows = { mirror: { file: 'publish.yml', each: 'package', needs: ['promote'] } };
+			stream.workflows = { mirror: { file: 'publish.yml', each: 'package', needs: ['release'] } };
 		},
 	},
 	{
@@ -500,9 +699,17 @@ const workingConfigurations: Finding[] = [
 		},
 	},
 	{
-		name: 'a required publication only the promotion run reports',
+		name: 'a required publication only the release run reports',
 		codes: ['required-uncovered'],
 		edit: stream => {
+			stream.mustPublish = ['pkg:npm/widget', 'pkg:github/octo/widget'];
+		},
+	},
+	{
+		name: 'required publications a release stage without listed publications covers',
+		codes: [],
+		edit: stream => {
+			stream.release.workflow = { file: stream.release.workflow.file };
 			stream.mustPublish = ['pkg:npm/widget', 'pkg:github/octo/widget'];
 		},
 	},
@@ -575,7 +782,7 @@ test('setup preview blocks a proposal that refresh would refuse', async () => {
 test('setup preview names each schema problem in an invalid configuration', async () => {
 	const repository = widget(world.github);
 	const configuration = widgetDocument();
-	configuration.streams.main.promote.publishWhen = 'sometimes';
+	configuration.streams.main.release.publishWhen = 'sometimes';
 	world.github.push(repository, { '.github/beepboop.json': JSON.stringify(configuration) }, 'Bad approval');
 	const api = bearer(world, await world.cliSession());
 
@@ -587,13 +794,13 @@ test('setup preview names each schema problem in an invalid configuration', asyn
 			subject: { kind: 'file', path: '.github/beepboop.json' },
 		}),
 	]);
-	expect(field(preview.body, 'error')).toContain('streams.main.promote.approval');
+	expect(field(preview.body, 'error')).toContain('streams.main.release.publishWhen');
 });
 
 const retiredKeys = looseStruct({
 	configuration: looseStruct({
 		streams: looseStruct({
-			main: looseStruct({ promote: looseStruct({ workflow: looseStruct({}) }) }),
+			main: looseStruct({ release: looseStruct({ workflow: looseStruct({}) }) }),
 		}),
 	}),
 });
@@ -601,7 +808,7 @@ function withRetiredKeys(document: unknown): Decoded<typeof retiredKeys> {
 	const parsed = decodeSync(retiredKeys, document);
 	parsed.configuration.retired = true;
 	parsed.configuration.streams.main.retired = true;
-	parsed.configuration.streams.main.promote.workflow.retired = true;
+	parsed.configuration.streams.main.release.workflow.retired = true;
 	parsed.findings = [{ code: 'retired-check', severity: 'warning', message: 'A check this version removed' }];
 	return parsed;
 }
@@ -621,7 +828,7 @@ test('stored rows and journal entries with keys this version does not know still
 			alias: 'npm-token',
 			repositoryId: repository.id,
 			repository: repository.name,
-			operation: 'promote',
+			operation: 'release',
 			workflow: 'publish.yml',
 			ref: 'refs/heads/main',
 			delivery: 'runtime',
@@ -678,7 +885,7 @@ test('stored identities crash and outside package input stays a Result', () => {
 	expect(() => releaseIdentity(broken)).toThrow();
 	expect(() => packageIdentity(broken)).toThrow();
 	expect(Result.isFailure(parseIdentity({ manager: 'jsr', name: 'widget', version: '1.0.0' }))).toBe(true);
-	expect(Result.isFailure(parseReleaseIdentity('pkg:npm/'))).toBe(true);
+	expect(Result.isFailure(parseIdentityUpgradingLegacyTypes('pkg:npm/'))).toBe(true);
 	expect(Result.isFailure(parsePackageIdentity(broken))).toBe(true);
 
 	const raw: unknown = JSON.parse(widgetConfiguration());
@@ -693,7 +900,7 @@ test('stored identities crash and outside package input stays a Result', () => {
 	expect(Result.isFailure(parseRepositoryConfiguration(edited))).toBe(true);
 
 	const configuration = decodeSync(configurationSchema, JSON.parse(widgetConfiguration()));
-	const main = configuration.streams.main;
+	const main = configuration.streams[defaultStreamName];
 	if (main === undefined) throw new Error('Missing main stream');
 	main.packages = ['pkg:npm/', 'pkg:npm/widget@1.2.3'];
 	const diagnostics = validateAgainst(
@@ -712,7 +919,7 @@ test('the parser and schema agree on tag prefixes with directories', () => {
 		streams: {
 			main: {
 				versionSource: { kind: 'tags', prefix },
-				promote: { workflow: { file: 'publish.yml', refs: { phase: 'version', prefix } } },
+				release: { workflow: { file: 'publish.yml', refs: { phase: 'version', prefix } } },
 			},
 		},
 	});
@@ -747,7 +954,7 @@ test('distribution refs require signed immutable version publication in every co
 			...(immutable === undefined ? {} : { immutable }),
 			distribution: { files: ['dist/main.mjs'], ancestry: 'ours' },
 		};
-		const document = { streams: { main: { promote: { workflow: { file: 'publish.yml', refs: policy } } } } };
+		const document = { streams: { main: { release: { workflow: { file: 'publish.yml', refs: policy } } } } };
 		expect(Result.isSuccess(parseRepositoryConfiguration(document))).toBe(valid);
 		expect(safeDecode(configurationSchema, document).success).toBe(valid);
 		expect(safeDecode(refPolicyValue, { ...policy, prefix: 'v', aliases: [] }).success).toBe(valid);
@@ -759,10 +966,10 @@ test('distribution refs require signed immutable version publication in every co
 		immutable: true,
 		distribution: { files: ['dist/main.mjs', 'dist/main.mjs'], ancestry: 'ours' },
 	};
-	const document = { streams: { main: { promote: { workflow: { file: 'publish.yml', refs: repeated } } } } };
+	const document = { streams: { main: { release: { workflow: { file: 'publish.yml', refs: repeated } } } } };
 	const decoded = safeDecode(configurationSchema, document);
 	expect(decoded.success ? [] : schemaIssues(decoded.error).map(issueMessage)).toContain(
-		'streams.main.promote.workflow.refs.distribution.files: Use distinct, non-overlapping repository-relative distribution file paths outside Git and workflows',
+		'streams.main.release.workflow.refs.distribution.files: Use distinct, non-overlapping repository-relative distribution file paths outside Git and workflows',
 	);
 });
 
@@ -777,47 +984,81 @@ test('a subscription that names an Object.prototype member as its stream is refu
 	]);
 });
 
+test('a subscription names an operation that the stream configures, prepare and release included', () => {
+	const subscribed = (operation: string, release?: { workflow: { file: string } }) =>
+		safeDecode(configurationSchema, {
+			streams: { main: { workflows: { build: { file: 'build.yml' } }, ...(release ? { release } : {}) } },
+			subscriptions: [{ id: 's', source: 'octo/tool', event: 'release', stream: 'main', operation }],
+		});
+	const issues = (decoded: ReturnType<typeof subscribed>) =>
+		decoded.success ? [] : schemaIssues(decoded.error).map(issueMessage);
+	expect(issues(subscribed('build'))).toEqual([]);
+	expect(issues(subscribed('release', { workflow: { file: 'release.yml' } }))).toEqual([]);
+	expect(issues(subscribed('release'))).toEqual([
+		'subscriptions.0.operation: Subscription references an unknown operation',
+	]);
+	expect(issues(subscribed('Not An Operation'))).toEqual([
+		'subscriptions.0.operation: Expected "prepare" | "release"',
+		'subscriptions.0.operation: Expected a valid value',
+	]);
+	const decoded = subscribed('build');
+	if (!decoded.success) throw decoded.error;
+	expect(decoded.data.subscriptions[0]).toMatchObject({ operation: configuredOperationNamed('build') });
+});
+
+test('operations are keyed by operation name and skip keys that name no configured operation', () => {
+	const decoded = decodeSync(configurationSchema, {
+		streams: { main: { workflows: { build: { file: 'build.yml' } }, prepare: { workflow: { file: 'prepare.yml' } } } },
+	});
+	const stream = decoded.streams[defaultStreamName];
+	if (!stream) throw new Error('main is missing');
+	const build = stream.workflows.build;
+	if (!build) throw new Error('build is missing');
+	const keyed = operations({ ...stream, workflows: { ...stream.workflows, 'Bad Key': build, release: build } });
+	expect([...keyed.keys()]).toEqual([configuredOperationNamed('build'), prepareOperation]);
+});
+
 test('the parser and schema agree on job gates', () => {
 	const document = (needsJobs: unknown, mode = 'observe') => ({
 		streams: {
 			main: {
-				promote: { workflow: { file: 'publish.yml' } },
+				release: { workflow: { file: 'publish.yml' } },
 				needs: { 'pkg:cargo/cli': ['pkg:cargo/core'] },
 				workflows: {
-					release: { file: 'release.yml', mode, ref: 'refs/tags/v*', needs: ['promote'] },
-					crates: { file: 'crates.yml', needs: ['release'], needsJobs },
+					'observe-release': { file: 'release.yml', mode, ref: 'refs/tags/v*', needs: ['release'] },
+					crates: { file: 'crates.yml', needs: ['observe-release'], needsJobs },
 				},
 			},
 		},
 	});
 	for (
 		const [value, valid] of [
-			[document({ release: ['plan', 'build_all', 'Assemble-1'] }), true],
-			[document({ promote: ['plan'] }), false],
-			[document({ release: ['plan'] }, 'dispatch'), false],
-			[document({ release: [] }), false],
-			[document({ release: ['1plan'] }), false],
+			[document({ 'observe-release': ['plan', 'build_all', 'Assemble-1'] }), true],
+			[document({ release: ['plan'] }), false],
+			[document({ 'observe-release': ['plan'] }, 'dispatch'), false],
+			[document({ 'observe-release': [] }), false],
+			[document({ 'observe-release': ['1plan'] }), false],
 		] as const
 	) {
 		expect(Result.isSuccess(parseRepositoryConfiguration(value))).toBe(valid);
 		expect(safeDecode(configurationSchema, value).success).toBe(valid);
 	}
-	const parsed = decodeSync(configurationSchema, document({ release: ['plan'] }));
-	const encoded = decodeSync(storedConfiguration, parsed).streams.main;
-	expect(encoded?.workflows.crates?.needsJobs).toEqual({ release: ['plan'] });
-	expect(encoded?.needs).toEqual({ 'pkg:cargo/cli': ['pkg:cargo/core'] });
-	const legacy = parseRepositoryConfiguration(document({ release: ['plan'] }));
+	const parsed = decodeSync(configurationSchema, document({ 'observe-release': ['plan'] }));
+	const encoded = decodeSync(storedConfiguration, parsed).streams[defaultStreamName];
+	expect(encoded?.workflows.crates?.needsJobs).toEqual({ 'observe-release': ['plan'] });
+	expect(encoded?.publicationNeeds).toEqual({ 'pkg:cargo/cli': ['pkg:cargo/core'] });
+	const legacy = parseRepositoryConfiguration(document({ 'observe-release': ['plan'] }));
 	if (Result.isFailure(legacy)) throw new Error('The parser rejected a valid job gate');
 });
 
 test('the configuration schema checks operation dependencies, schedules and WinGet settings', () => {
 	const document = (workflows: Record<string, unknown>, winget?: unknown) => ({
-		streams: { main: { promote: { workflow: { file: 'publish.yml' } }, workflows } },
+		streams: { main: { release: { workflow: { file: 'publish.yml' } }, workflows } },
 		...(winget === undefined ? {} : { winget }),
 	});
 	for (
 		const [value, valid] of [
-			[document({ build: { file: 'build.yml', needs: ['promote'] } }), true],
+			[document({ build: { file: 'build.yml', needs: ['release'] } }), true],
 			[document({ build: { file: 'build.yml', needs: ['missing'] } }), false],
 			[document({ a: { file: 'a.yml', needs: ['b'] }, b: { file: 'b.yml', needs: ['a'] } }), false],
 			[document({ nightly: { file: 'nightly.yml', schedule: '0 6 * * 1' } }), true],
@@ -861,6 +1102,13 @@ test('the configuration schema checks operation dependencies, schedules and WinG
 	expect(unknown.success ? [] : schemaIssues(unknown.error).map(issueMessage)).toEqual([
 		'streams.main.workflows.build.needs: Unknown dependency missing',
 	]);
+	const unnamed = safeDecode(
+		configurationSchema,
+		document({ build: { file: 'build.yml', needs: ['Not An Operation'] } }),
+	);
+	expect(unnamed.success ? [] : schemaIssues(unnamed.error).map(issueMessage)).toEqual([
+		'streams.main.workflows.build.needs: Unknown dependency Not An Operation',
+	]);
 });
 
 test('invalid record keys and explicit null stay invalid in the runtime and published schema', async () => {
@@ -877,4 +1125,91 @@ test('invalid record keys and explicit null stay invalid in the runtime and publ
 		expect(safeDecode(configurationSchema, value).success).toBe(false);
 		expect(validator.validate(value).valid).toBe(false);
 	}
+});
+
+test('a deprecated key loads under its new name and warns in the refresh, the setup preview and the dashboard', async () => {
+	const repository = widget(world.github);
+	const document = decodeSync(
+		looseStruct({ streams: looseStruct({ main: looseStruct({ release: Schema.Unknown }) }) }),
+		JSON.parse(widgetConfiguration('version-pr-merged')),
+	);
+	const { release, ...main } = document.streams.main;
+	const legacy = { ...document, streams: { main: { ...main, promote: release } } };
+	world.github.push(repository, { '.github/beepboop.json': JSON.stringify(legacy) }, 'Keep the promote key');
+	passChecks(repository, world.github.head(repository));
+	const api = bearer(world, await world.cliSession());
+	const warning = '.github/beepboop.json: streams.main.promote is deprecated. Use streams.main.release.';
+
+	const discovered = await api('/api/repositories/discover', { repository: 'octo/widget' });
+	expect(discovered.status).toBe(200);
+	expect(field(discovered.body, 'findings')).toEqual([
+		{
+			code: 'deprecated-key',
+			severity: 'warning',
+			subject: { kind: 'file', path: '.github/beepboop.json' },
+			message: warning,
+		},
+	]);
+	expect(diagnostics(discovered)).toEqual([]);
+	const configuration = field(field(field(discovered.body, 'configuration'), 'streams'), 'main');
+	expect(field(field(configuration, 'release'), 'publishWhen')).toBe('version-pr-merged');
+	const plan = await api('/api/releases/plan', { repositoryId: repository.id, stream: 'main', version: '1.1.0' });
+	expect(plan.status).toBe(200);
+
+	const preview = await api('/api/repositories/setup/preview', { repository: 'octo/widget' });
+	expect(preview.status).toBe(200);
+	expect(field(preview.body, 'notes')).toEqual(expect.arrayContaining([warning]));
+
+	const data = await world.run(loaders.repositories({ env: world.env, actor: adminSubject, query: {} }));
+	const loaded: unknown = await import(join(import.meta.dir, '../../src/components/Repositories.astro'));
+	const html = await (await experimental_AstroContainer.create()).renderToString(
+		decodeSync(componentModule, loaded).default,
+		{ props: { data }, request: new Request(`${origin}/repositories`) },
+	);
+	expect(html).toContain(`<p class="notice">${warning}</p>`);
+});
+
+test('deprecated keys name the file or preset that uses them', async () => {
+	const preset = {
+		streams: {
+			main: {
+				versioning: 'workspace',
+				prepare: { bump: 'pr' },
+				workflows: { mirror: { file: 'mirror.yml', setup: { triggers: 'review' } } },
+			},
+		},
+	};
+	const file = {
+		extends: ['github>octo/presets:release#' + 'a'.repeat(40)],
+		streams: {
+			main: {
+				promote: { approval: 'merge', workflow: { file: 'release.yml', setup: { triggers: 'preserve' } } },
+				workflows: { release: { file: 'release.yml', mode: 'observe' } },
+			},
+		},
+	};
+	const resolved = await Effect.runPromise(
+		resolveConfiguration(file, () => Effect.succeed({ value: preset, sha: 'b'.repeat(40) })),
+	);
+	expect(resolved.configuration.streams[defaultStreamName]?.release.publishWhen).toBe('version-pr-merged');
+	expect(deprecatedKeyDiagnostics(resolved.deprecatedKeys).map(entry => entry.message)).toEqual([
+		'.github/beepboop.json: streams.main.promote is deprecated. Use streams.main.release.',
+		'.github/beepboop.json: streams.main.workflows.release is deprecated. Use streams.main.workflows.observe-release.',
+		'.github/beepboop.json: streams.main.promote.approval is deprecated. Use streams.main.release.publishWhen.',
+		'.github/beepboop.json: streams.main.promote.workflow.setup.triggers is deprecated. Use streams.main.release.workflow.setup.existingTriggers.',
+		'Preset github>octo/presets:release#' + 'a'.repeat(40)
+		+ ': streams.main.versioning is deprecated. Use streams.main.versionScope.',
+		'Preset github>octo/presets:release#' + 'a'.repeat(40)
+		+ ': streams.main.prepare.bump is deprecated. Use streams.main.prepare.versionLands.',
+		'Preset github>octo/presets:release#' + 'a'.repeat(40)
+		+ ': streams.main.workflows.mirror.setup.triggers is deprecated. Use streams.main.workflows.mirror.setup.existingTriggers.',
+	]);
+	expect(deprecatedKeys({ streams: { main: { release: { publishWhen: 'version-pr-merged' } } } })).toEqual([]);
+});
+
+test('a stream keeps only its action start, and stored dashboard and CLI starts decode away', () => {
+	const action: ReleaseStart = { via: 'action', workflow: 'start-release.yml' };
+	const decoded = decodeSync(configurationSchema, { streams: { main: { startFrom: [{ via: 'dashboard' }, action] } } });
+	expect(decoded.streams[defaultStreamName]?.startFrom).toEqual([action]);
+	expect(decodeSync(storedReleaseStarts, [{ via: 'cli' }, action, { via: 'dashboard' }])).toEqual([action]);
 });

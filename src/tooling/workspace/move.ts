@@ -2,11 +2,11 @@ import { lstat, mkdir, rmdir } from 'node:fs/promises';
 import { basename, dirname, join, posix, relative } from 'node:path';
 import { Effect } from 'effect';
 import { findNodeAtLocation, parseTree } from 'jsonc-parser';
-import type { ToolFailure } from '@/tooling/runtime';
-import { attemptPromise, captureMatches, checkArguments, main, refuse, run } from '@/tooling/runtime';
-import type { Workspace } from '@/tooling/workspace/manifests';
-import { exported, exportSpecifiers, readWorkspaces, workspaceOf } from '@/tooling/workspace/manifests';
-import type { Alias, ReferenceKind } from '@/tooling/workspace/modules';
+import type { ToolFailure } from '@/tooling/runtime.ts';
+import { attemptPromise, captureMatches, checkArguments, main, refuse, run } from '@/tooling/runtime.ts';
+import type { Workspace } from '@/tooling/workspace/manifests.ts';
+import { exported, exportSpecifiers, readWorkspaces, workspaceOf } from '@/tooling/workspace/manifests.ts';
+import type { Alias, ReferenceKind } from '@/tooling/workspace/modules.ts';
 import {
 	encodedPath,
 	escapedFor,
@@ -26,7 +26,7 @@ import {
 	specifierCandidates,
 	splitQuery,
 	trackedFiles,
-} from '@/tooling/workspace/modules';
+} from '@/tooling/workspace/modules.ts';
 
 export interface MoveReport {
 	readonly moved: number;

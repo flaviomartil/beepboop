@@ -1,28 +1,45 @@
 import { isDeepStrictEqual } from 'node:util';
-import { Result } from 'effect';
+import { Result, Schema } from 'effect';
 import type { Alias, Document, Node } from 'yaml';
-import { isAlias, isMap, isNode, isSeq, visit } from 'yaml';
-import { object } from '@/discovery/managers/manifest-editing.ts';
-import { workflowEvents } from '@/discovery/release-graph/calls.ts';
-import { jobNeeds } from '@/discovery/workflow-analysis/job-gate.ts';
-import { beginJobId, begunSource, ownedBinaryJob } from '@/discovery/workflow-analysis/owned-binary-job.ts';
-import { actionRole, jobObstacles } from '@/discovery/workflow-analysis/workflow-evidence.ts';
+import { isAlias, isMap, isNode, isScalar, isSeq, visit } from 'yaml';
+import { object } from '@/discovery/domain/managers/manifest-editing.ts';
+import { workflowEvents } from '@/discovery/domain/release-graph/calls.ts';
+import {
+	actionRole,
+	beepboopAction,
+	beepboopActionReference,
+} from '@/discovery/domain/workflow-analysis/beepboop-action.ts';
+import { jobNeeds } from '@/discovery/domain/workflow-analysis/job-gate.ts';
+import {
+	beginJobId,
+	begunSource,
+	binaryBuildJobPrefix,
+	ownedBinaryJob,
+} from '@/discovery/domain/workflow-analysis/owned-binary-job.ts';
+import { jobObstacles } from '@/discovery/domain/workflow-analysis/workflow-evidence.ts';
 import type { Package, Snapshot } from '@/domain/inventory.ts';
 import { packageId } from '@/domain/package-identity.ts';
-import { hostedRunners } from '@/domain/runners.ts';
-import { toDomainError } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
 import {
 	githubActionsYaml,
 	githubActionsYamlDocument,
 	isGithubActionsInsertDirectiveKeyText,
 	repeatsGithubActionsInsertDirectiveKeys,
 	yamlData,
-} from '@/kernel/parse/yaml.ts';
+} from '@/domain/parsing/yaml.ts';
+import { toDomainError } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { ledgerManagers, publishWaitMinutes } from '@/domain/publication-ledger-protocol.ts';
+import type { Operation } from '@/domain/release-operation.ts';
+import { prepareOperation, releaseOperation, reservedOperations } from '@/domain/release-operation.ts';
+import { hostedRunners } from '@/domain/runners.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { executionIdInput, operationInput, titleInput } from '@/domain/workflow-inputs.ts';
+import { workflowPath } from '@/domain/workflow-path.ts';
+import { looseStruct, mutableArray, safeDecode } from '@/kernel/schema/structs.ts';
 import { escapeRegExp } from '@/kernel/text/patterns.ts';
-import { ledgerManagers, publishWaitMinutes } from '@/publication/contract.ts';
-import { crateOutcome, plainCrateNames } from '@/publication/crate-script.ts';
+import { isCratePublishScript, plainCrateNames } from '@/publication/crate-script.ts';
 import { ledgerCommand } from '@/setup/editing/commands.ts';
 import type { SetupWorkflow } from '@/setup/types.ts';
 import { annotatePins, matchEnding, pinned, renderWorkflow } from '@/setup/workflows/actions.ts';
@@ -36,18 +53,24 @@ import {
 	refSteps,
 	releaseSteps,
 } from '@/setup/workflows/binaries.ts';
+import {
+	deprecatedGeneratedReleaseJob,
+	generatedJobNames,
+	releaseJobMarkersWrittenByPreviousGenerator,
+} from '@/setup/workflows/generated-job-names.ts';
+import { rootPackageManifestFields } from '@/setup/workflows/root-package-manifest.ts';
 
 const prepareMinutes = 120;
 export function publishMinutes(packages: number): number {
 	return Math.min(360, publishWaitMinutes + 60 * packages);
 }
-const executionInput = expression('inputs.beepboop_execution_id');
+const executionInput = expression(`inputs.${executionIdInput}`);
+const credentialAliasesInput = Schema.fromJsonString(
+	Schema.Union([mutableArray(Schema.Unknown), Schema.Record(Schema.String, Schema.Unknown)]),
+);
+const distributionFilesInput = Schema.fromJsonString(mutableArray(Schema.String));
 const runName = expression('inputs.beepboop_title || github.workflow');
 
-function beepboopAction(value: unknown): string | undefined {
-	if (typeof value !== 'string') return;
-	return /^(?:(?:\$|\.)\/actions\/|kjanat\/beepboop\/actions\/)([\w-]+)(?:@[\w./-]+)?$/.exec(value)?.[1];
-}
 function jobsOf(source: string | undefined): Record<string, unknown> {
 	return object(Result.getOrElse(githubActionsYaml(source ?? ''), (): Record<string, unknown> => ({})).jobs);
 }
@@ -68,15 +91,28 @@ export interface WorkflowCredentials {
 	credentials: WorkflowCredential[];
 	unresolved: string[];
 }
-function operationGate(operation: string): string {
-	return expression(`inputs.beepboop_operation == '${operation === 'promote' ? 'publish' : operation}'`);
+function operationGate(operation: Operation): string {
+	return expression(`inputs.${operationInput} == '${operation}'`);
 }
 function condition(value: unknown): string {
 	const source = String(value ?? '').trim();
 	return (/^\$\{\{([\s\S]*)\}\}$/.exec(source)?.[1] ?? source).replace(/\s+/g, '');
 }
-function guards(job: unknown, operation: string): boolean {
+function guards(job: unknown, operation: Operation): boolean {
 	return condition(object(job).if) === condition(operationGate(operation));
+}
+const releaseGuardWrittenByPreviousGenerator =
+	`inputs.${operationInput} == '${releaseJobMarkersWrittenByPreviousGenerator.dispatchedOperationInputValue}'`;
+function beginStepIndex(job: unknown): number {
+	return stepsOf(job).findIndex(step => actionRole(step.uses) === 'begin');
+}
+function guardedByReleaseGuardOfPreviousGenerator(job: unknown): boolean {
+	const begin = stepsOf(job)[beginStepIndex(job)];
+	return object(begin?.with).operation === releaseJobMarkersWrittenByPreviousGenerator.beginStepOperation
+		&& condition(object(job).if) === condition(expression(releaseGuardWrittenByPreviousGenerator));
+}
+function guardsRelease(job: unknown): boolean {
+	return guards(job, releaseOperation) || guardedByReleaseGuardOfPreviousGenerator(job);
 }
 function disabled(entry: unknown): boolean {
 	return condition(object(entry).if) === 'false';
@@ -94,13 +130,13 @@ function skippedJobs(jobs: Record<string, unknown>): Set<string> {
 	for (const name of Object.keys(jobs)) visit(name);
 	return skipped;
 }
-function runsOperation(job: unknown, operation: string): boolean {
+function runsOperation(job: unknown, operation: Operation): boolean {
 	const begin = stepsOf(job).find(step => actionRole(step.uses) === 'begin');
 	return begin ? object(begin.with).operation === operation : guards(job, operation);
 }
 export function workflowCredentials(
 	source: string | undefined,
-	operation: string,
+	operation: Operation,
 	selected?: string,
 ): WorkflowCredentials {
 	const found = new Map<string, WorkflowCredential>(), unresolved = new Set<string>();
@@ -117,14 +153,12 @@ export function workflowCredentials(
 				? object(step.with).credentials
 				: undefined;
 			if (input === undefined) continue;
-			const parsed = Result.try((): unknown => JSON.parse(String(input)));
-			if (Result.isFailure(parsed) || String(input).includes('${{')) {
+			const parsed = safeDecode(credentialAliasesInput, String(input));
+			if (!parsed.success || String(input).includes('${{')) {
 				unresolved.add(name);
 				continue;
 			}
-			const aliases: unknown[] = Array.isArray(parsed.success)
-				? parsed.success
-				: Object.values(object(parsed.success));
+			const aliases: readonly unknown[] = Array.isArray(parsed.data) ? parsed.data : Object.values(parsed.data);
 			for (const alias of aliases) {
 				if (typeof alias !== 'string' || !alias) continue;
 				const credential = typeof environment === 'string' ? { alias, environment } : { alias };
@@ -165,9 +199,9 @@ function sourceBefore(steps: Record<string, unknown>[], planned: number): boolea
 		|| typeof step.run === 'string' && ((begin >= 0 && index > begin) || (checkout >= 0 && index > checkout))
 	);
 }
-function wiredJobs(jobs: Record<string, unknown>, stream: string, operation: string): string[] {
+function wiredJobs(jobs: Record<string, unknown>, stream: StreamName, operation: Operation): string[] {
 	const generated = Object.entries(jobs).some(([name, job]) =>
-		name.startsWith('build-') && stepsOf(job).some(step => object(step.with).ref === begunSource)
+		name.startsWith(binaryBuildJobPrefix) && stepsOf(job).some(step => object(step.with).ref === begunSource)
 	);
 	return Object.keys(jobs).filter(name =>
 		!(generated && name === beginJobId && ownedBinaryJob(name, object(jobs[name])))
@@ -195,15 +229,15 @@ function acrossJobs(
 		problems.push('a workflow that runs Beepboop in several jobs must run only on workflow_dispatch');
 	}
 	const inputs = object(object(object(root.on).workflow_dispatch).inputs);
-	const execution = object(inputs.beepboop_execution_id), title = object(inputs.beepboop_title);
+	const execution = object(inputs[executionIdInput]), title = object(inputs[titleInput]);
 	if (execution.type !== 'string' || execution.required !== true) {
-		problems.push('workflow_dispatch needs the required string input beepboop_execution_id');
+		problems.push(`workflow_dispatch needs the required string input ${executionIdInput}`);
 	}
 	if (title.type !== 'string' || title.required === true) {
 		problems.push('workflow_dispatch needs the optional string input beepboop_title');
 	}
 	for (const [name, value] of Object.entries(inputs)) {
-		const own = name === 'beepboop_execution_id' || name === 'beepboop_title';
+		const own = name === executionIdInput || name === titleInput;
 		if (!own && object(value).required === true && object(value).default === undefined) {
 			problems.push(`required dispatch input ${name} needs a configured default`);
 		}
@@ -225,7 +259,7 @@ function acrossJobs(
 			problems.push(`job ${name}: begin needs a static step ID`);
 		}
 		if (object(begins[0]?.with)['execution-id'] !== executionInput) {
-			problems.push(`job ${name}: begin must take inputs.beepboop_execution_id`);
+			problems.push(`job ${name}: begin must take inputs.${executionIdInput}`);
 		}
 		if (begins[0]?.if !== undefined || begins[0]?.['continue-on-error']) {
 			problems.push(`job ${name}: run begin without if or continue-on-error`);
@@ -273,10 +307,7 @@ function acrossJobs(
 			if (
 				distributionFiles?.length && action === 'publish-refs'
 				&& !isDeepStrictEqual(
-					Result.getOrElse(
-						Result.try((): unknown => JSON.parse(String(object(step.with).files))),
-						(): unknown => undefined,
-					),
+					safeDecode(distributionFilesInput, String(object(step.with).files)).data,
 					distributionFiles,
 				)
 			) {
@@ -305,8 +336,8 @@ function acrossJobs(
 /** Patch only selected jobs and the dispatch contract; leave other YAML nodes and comments intact. */
 export function integrateWorkflow(
 	snapshot: Snapshot,
-	stream: string,
-	operation: string,
+	stream: StreamName,
+	operation: Operation,
 	choice: SetupWorkflow,
 	packages: Package[],
 	actionsRevision?: string,
@@ -314,7 +345,7 @@ export function integrateWorkflow(
 	release = false,
 	distributionFiles?: string[],
 ): Result.Result<Integration, DomainError> {
-	const path = `.github/workflows/${choice.file}`, original = snapshot.files[path];
+	const path = workflowPath(choice.file), original = snapshot.files[path];
 	const document = githubActionsYamlDocument(
 		original ?? `name: ${workflowName(stream, operation)}\non: {}\njobs: {}\n`,
 	);
@@ -337,10 +368,10 @@ export function integrateWorkflow(
 		catch: toDomainError,
 	});
 }
-function workflowName(stream: string, operation: string): string {
-	const named = stream === 'main' ? '' : ` ${stream}`;
-	if (operation === 'prepare') return `Prepare${named} release`;
-	if (operation === 'promote') return named ? `Publish${named}` : 'Publish packages';
+function workflowName(stream: StreamName, operation: Operation): string {
+	const named = stream === defaultStreamName ? '' : ` ${stream}`;
+	if (operation === prepareOperation) return `Prepare${named} release`;
+	if (operation === releaseOperation) return `Release${named}`;
 	return `Publish${named} ${operation}`;
 }
 interface Integration {
@@ -349,12 +380,16 @@ interface Integration {
 	notes: string[];
 }
 
+function repeatedInsertStepBlocker(job: string): string {
+	return `job ${job} repeats the \${{ insert }} key in a step that setup must change; change that step by hand`;
+}
+
 /** One workflow file, dispatched separately for preparation and publication. */
 export function integrateReleaseWorkflow(
 	snapshot: Snapshot,
-	stream: string,
+	stream: StreamName,
 	prepare: SetupWorkflow,
-	promote: SetupWorkflow,
+	releaseWorkflow: SetupWorkflow,
 	packages: Package[],
 	actionsRevision?: string,
 	required: string[] = packages.map(packageId),
@@ -363,28 +398,52 @@ export function integrateReleaseWorkflow(
 	distributionFiles?: string[],
 ): Result.Result<Integration, DomainError> {
 	return Result.gen(function*() {
-		const path = `.github/workflows/${promote.file}`;
-		const prepareJob = prepare.job ?? 'prepare', publishJob = promote.job ?? 'publish';
+		const path = workflowPath(releaseWorkflow.file);
 		const fail = (message: string): Integration => ({
 			content: snapshot.files[path] ?? '',
-			blockers: [`${promote.file}: ${message}`],
+			blockers: [`${releaseWorkflow.file}: ${message}`],
 			notes: [],
 		});
-		if (prepare.file !== promote.file || prepareJob === publishJob) {
-			return fail('preparation and publication need different jobs');
-		}
 		const document = githubActionsYamlDocument(snapshot.files[path] ?? 'name: Release\non: {}\njobs: {}\n');
 		if (document.errors.length) return fail('invalid YAML');
 		const existing = snapshot.files[path] !== undefined;
 		const raw = yield* Result.try({ try: () => object(yamlData(document)), catch: toDomainError });
 		const jobs = object(raw.jobs);
+		const deprecatedJobPresent = !Object.hasOwn(jobs, generatedJobNames.release)
+			&& guardsRelease(jobs[deprecatedGeneratedReleaseJob]);
+		const renamesDeprecatedJob = deprecatedJobPresent && releaseWorkflow.job === generatedJobNames.release;
+		if (renamesDeprecatedJob) {
+			const jobsNode = document.get('jobs', true);
+			const pair = isMap(jobsNode)
+				? jobsNode.items.find(item => isScalar(item.key) && item.key.value === deprecatedGeneratedReleaseJob)
+				: undefined;
+			if (pair && isScalar(pair.key)) pair.key.value = generatedJobNames.release;
+			jobs[generatedJobNames.release] = jobs[deprecatedGeneratedReleaseJob];
+			delete jobs[deprecatedGeneratedReleaseJob];
+		}
+		const prepareJob = prepare.job ?? generatedJobNames.prepare;
+		const publishJob = releaseWorkflow.job
+			?? (deprecatedJobPresent ? deprecatedGeneratedReleaseJob : generatedJobNames.release);
+		if (prepare.file !== releaseWorkflow.file || prepareJob === publishJob) {
+			return fail('preparation and publication need different jobs');
+		}
 		const built = Object.keys(jobs).filter(name => ownedBinaryJob(name, object(jobs[name])));
 		if (
 			existing && (Object.keys(jobs).length - built.length !== 2
-				|| !guards(jobs[prepareJob], 'prepare') || !guards(jobs[publishJob], 'promote')
+				|| !guards(jobs[prepareJob], prepareOperation) || !guardsRelease(jobs[publishJob])
 				|| Object.keys(object(raw.on)).some(event => event !== 'workflow_dispatch'))
 		) {
-			return fail('shared workflows need separate preparation and publication jobs guarded by beepboop_operation');
+			return fail(`shared workflows need separate preparation and publication jobs guarded by ${operationInput}`);
+		}
+		const migratesReleaseGuardOfPreviousGenerator = existing
+			&& guardedByReleaseGuardOfPreviousGenerator(jobs[publishJob]);
+		if (migratesReleaseGuardOfPreviousGenerator) {
+			const stepPath = ['jobs', publishJob, 'steps', beginStepIndex(jobs[publishJob])];
+			const step = document.getIn(stepPath, true);
+			if (isNode(step) && repeatsGithubActionsInsertDirectiveKeys(step)) {
+				return fail(repeatedInsertStepBlocker(publishJob));
+			}
+			document.setIn([...stepPath, 'with', 'operation'], releaseOperation);
 		}
 		for (const job of [prepareJob, publishJob]) {
 			if (!existing) document.setIn(['jobs', job], document.createNode({ 'runs-on': hostedRunners.linux, steps: [] }));
@@ -394,34 +453,54 @@ export function integrateReleaseWorkflow(
 		if (!existing && isMap(jobsNode)) jobsNode.flow = false;
 		let source = matchEnding(renderWorkflow(document), snapshot.files[path]);
 		const blockers: string[] = [], notes: string[] = [];
-		for (const [operation, choice] of [['prepare', prepare], ['promote', promote]] as const) {
+		if (renamesDeprecatedJob) {
+			notes.push(
+				`${releaseWorkflow.file}: the setup PR renames the job ${deprecatedGeneratedReleaseJob} to ${generatedJobNames.release}.`,
+			);
+		} else if (publishJob === deprecatedGeneratedReleaseJob && deprecatedJobPresent) {
+			notes.push(
+				`${releaseWorkflow.file}: the job name ${deprecatedGeneratedReleaseJob} is deprecated. Choose the job ${generatedJobNames.release} to rename it.`,
+			);
+		}
+		if (migratesReleaseGuardOfPreviousGenerator) {
+			notes.push(
+				`${releaseWorkflow.file}: the setup PR migrates the guard of job ${publishJob} from ${releaseGuardWrittenByPreviousGenerator} to inputs.${operationInput} == '${releaseOperation}' and its begin operation from ${releaseJobMarkersWrittenByPreviousGenerator.beginStepOperation} to ${releaseOperation}.`,
+			);
+		}
+		for (const [operation, choice] of [[prepareOperation, prepare], [releaseOperation, releaseWorkflow]] as const) {
 			const result = yield* integrateWorkflow(
 				{ ...snapshot, files: { ...snapshot.files, [path]: source } },
 				stream,
 				operation,
-				{ ...choice, job: operation === 'prepare' ? prepareJob : publishJob, triggers: 'review' },
-				operation === 'prepare' ? packages : published,
+				{
+					...choice,
+					job: operation === prepareOperation ? prepareJob : publishJob,
+					existingTriggers: 'keep-and-report',
+				},
+				operation === prepareOperation ? packages : published,
 				actionsRevision,
 				required,
-				operation === 'promote' && release,
-				operation === 'promote' ? distributionFiles : undefined,
+				operation === releaseOperation && release,
+				operation === releaseOperation ? distributionFiles : undefined,
 			);
 			source = result.content;
 			blockers.push(...result.blockers);
 			notes.push(...result.notes);
 		}
 		const combined = githubActionsYamlDocument(source);
-		combined.setIn(['on', 'workflow_dispatch', 'inputs', 'beepboop_operation'], {
+		combined.setIn(['on', 'workflow_dispatch', 'inputs', operationInput], {
 			description: 'Release step',
 			type: 'choice',
-			options: ['prepare', 'publish'],
-			default: 'publish',
+			options: [...reservedOperations],
+			default: releaseOperation,
 			required: true,
 		});
-		combined.setIn(['jobs', prepareJob, 'if'], operationGate('prepare'));
-		combined.setIn(['jobs', publishJob, 'if'], operationGate('promote'));
-		for (const name of promote.binaries ? [beginJobId, ...promote.binaries.builds.map(buildJobId)] : []) {
-			combined.setIn(['jobs', name, 'if'], operationGate('promote'));
+		combined.setIn(['jobs', prepareJob, 'if'], operationGate(prepareOperation));
+		combined.setIn(['jobs', publishJob, 'if'], operationGate(releaseOperation));
+		for (
+			const name of releaseWorkflow.binaries ? [beginJobId, ...releaseWorkflow.binaries.builds.map(buildJobId)] : []
+		) {
+			combined.setIn(['jobs', name, 'if'], operationGate(releaseOperation));
 		}
 		return { content: matchEnding(renderWorkflow(combined), snapshot.files[path]), blockers, notes };
 	});
@@ -455,17 +534,13 @@ function migratedSettings(
 		...(env.length ? { env: Object.fromEntries(env) } : {}),
 	};
 }
+const publicationEntriesInput = Schema.fromJsonString(
+	mutableArray(looseStruct({ id: Schema.optional(Schema.Unknown) })),
+);
 function publicationEntries(value: unknown): { id?: unknown }[] | undefined {
 	if (value === undefined || value === '') return [];
 	if (typeof value !== 'string') return undefined;
-	try {
-		const parsed: unknown = JSON.parse(value);
-		return Array.isArray(parsed) && parsed.every(entry => typeof entry === 'object' && entry !== null)
-			? parsed
-			: undefined;
-	} catch {
-		return undefined;
-	}
+	return safeDecode(publicationEntriesInput, value).data;
 }
 function aliasTargets(document: Document): Map<Alias, Node> {
 	const bound = new Map<string, Node>(), targets = new Map<Alias, Node>();
@@ -477,13 +552,6 @@ function aliasTargets(document: Document): Map<Alias, Node> {
 		},
 	});
 	return targets;
-}
-function containsGithubActionsInsertDirectiveKey(value: unknown): boolean {
-	if (Array.isArray(value)) return value.some(containsGithubActionsInsertDirectiveKey);
-	if (typeof value !== 'object' || value === null) return false;
-	return Object.entries(value).some(([key, entry]) =>
-		isGithubActionsInsertDirectiveKeyText(key) || containsGithubActionsInsertDirectiveKey(entry)
-	);
 }
 type StepsRewrite = 'rewritten' | 'refusedToDropRepeatedInsertDirectiveKeys';
 function setSteps(
@@ -536,11 +604,9 @@ function setSteps(
 		settled = rebound.size === 0;
 	}
 	const keptIndexes = new Set(matches.flatMap(index => index === undefined ? [] : [index]));
-	const dropsRepeatedInsertDirectiveKeys =
-		nodes.some((node, index) =>
-			!keptIndexes.has(index) && isNode(node) && repeatsGithubActionsInsertDirectiveKeys(node)
-		)
-		&& steps.some((step, position) => matches[position] === undefined && containsGithubActionsInsertDirectiveKey(step));
+	const dropsRepeatedInsertDirectiveKeys = nodes.some((node, index) =>
+		!keptIndexes.has(index) && isNode(node) && repeatsGithubActionsInsertDirectiveKeys(node)
+	);
 	if (dropsRepeatedInsertDirectiveKeys) return 'refusedToDropRepeatedInsertDirectiveKeys';
 	sequence.items = steps.map((step, position) => {
 		const index = matches[position];
@@ -552,8 +618,8 @@ function integrate(
 	document: Document.Parsed,
 	snapshot: Snapshot,
 	original: string | undefined,
-	stream: string,
-	operation: string,
+	stream: StreamName,
+	operation: Operation,
 	choice: SetupWorkflow,
 	packages: Package[],
 	actionsRevision: string | undefined,
@@ -566,7 +632,9 @@ function integrate(
 	let emptied = false;
 	const blockers: string[] = [], notes: string[] = [];
 	const fail = (message: string) => blockers.push(`${choice.file}: ${message}`);
-	const wired = original && !choice.binaries && operation !== 'prepare' ? wiredJobs(jobs, stream, operation) : [];
+	const wired = original && !choice.binaries && operation !== prepareOperation
+		? wiredJobs(jobs, stream, operation)
+		: [];
 	const obstacles = jobObstacles(jobs);
 	if (wired.length > 1 || wired.some(name => obstacles[name]?.some(reason => reason.startsWith('needs ')))) {
 		for (const problem of acrossJobs(root, wired, choice, packages, release, distributionFiles)) fail(problem);
@@ -583,8 +651,8 @@ function integrate(
 	}
 	const job = object(jobs[jobName]);
 	const binaries = choice.binaries;
-	if (binaries && operation !== 'promote') {
-		fail('binary builds belong to the publication workflow');
+	if (binaries && operation !== releaseOperation) {
+		fail('binary builds belong to the release workflow');
 		return { content: original ?? '', blockers, notes };
 	}
 	const jobsNode = document.get('jobs', true), jobsMap = isMap(jobsNode) ? jobsNode : undefined;
@@ -604,7 +672,7 @@ function integrate(
 		}
 	}
 	for (const conflict of binaries ? assetConflicts(binaries) : []) fail(conflict);
-	const stale = binaries || operation !== 'promote'
+	const stale = binaries || operation !== releaseOperation
 		? []
 		: Object.keys(jobs).filter(name => name !== jobName && ownedBinaryJob(name, object(jobs[name])));
 	for (const name of stale) document.deleteIn(['jobs', name]);
@@ -619,28 +687,28 @@ function integrate(
 		return { content: original ?? '', blockers, notes };
 	}
 	const events = workflowEvents(root);
-	if (events.some(event => event !== 'workflow_dispatch') && choice.triggers !== 'dispatchOnly') {
+	if (events.some(event => event !== 'workflow_dispatch') && choice.existingTriggers !== 'replace-with-dispatch') {
 		fail(
 			'set existingTriggers to replace-with-dispatch to hand publication control to Beepboop; preserving automatic publication requires a separate workflow',
 		);
 	}
 	if (
-		choice.triggers === 'dispatchOnly' && Object.keys(jobs).length > 1
+		choice.existingTriggers === 'replace-with-dispatch' && Object.keys(jobs).length > 1
 		&& events.some(event => event !== 'workflow_dispatch')
 	) {
 		fail('changing triggers would affect other jobs; split the selected job into a dedicated dispatch workflow first');
 	}
-	const trigger = choice.triggers === 'dispatchOnly' ? {} : object(root.on);
+	const trigger = choice.existingTriggers === 'replace-with-dispatch' ? {} : object(root.on);
 	const dispatch = object(trigger.workflow_dispatch), inputs = object(dispatch.inputs);
 	for (const [name, value] of Object.entries(inputs)) {
-		if (name !== 'beepboop_execution_id' && object(value).required === true && object(value).default === undefined) {
+		if (name !== executionIdInput && object(value).required === true && object(value).default === undefined) {
 			fail(`required dispatch input ${name} needs a configured default`);
 		}
 	}
-	if (events.some(event => event !== 'workflow_dispatch') && choice.triggers === 'dispatchOnly') {
+	if (events.some(event => event !== 'workflow_dispatch') && choice.existingTriggers === 'replace-with-dispatch') {
 		notes.push(`${choice.file}: replaces ${events.join(', ')} triggers with Beepboop dispatches.`);
 	}
-	const existingId = object(inputs.beepboop_execution_id), existingTitle = object(inputs.beepboop_title);
+	const existingId = object(inputs[executionIdInput]), existingTitle = object(inputs[titleInput]);
 	document.set('run-name', runName);
 	document.set('on', {
 		...trigger,
@@ -648,10 +716,10 @@ function integrate(
 			...dispatch,
 			inputs: {
 				...inputs,
-				beepboop_execution_id: existingId.type === 'string' && existingId.required === true
+				[executionIdInput]: existingId.type === 'string' && existingId.required === true
 					? existingId
 					: { description: 'Beepboop execution', required: true, type: 'string' },
-				beepboop_title: existingTitle.type === 'string' && existingTitle.required !== true
+				[titleInput]: existingTitle.type === 'string' && existingTitle.required !== true
 					? existingTitle
 					: { description: 'Beepboop run title', required: false, type: 'string' },
 			},
@@ -672,7 +740,7 @@ function integrate(
 	if (!original) document.setIn(['jobs', jobName, 'runs-on'], hostedRunners.linux);
 	let steps = Array.isArray(job.steps) ? job.steps.map(object) : [];
 	const uploaded = steps.findIndex(step => step.id === 'beepboop_binaries');
-	if (!binaries && operation === 'promote' && uploaded >= 0) {
+	if (!binaries && operation === releaseOperation && uploaded >= 0) {
 		const download = steps.findIndex(step =>
 			typeof step.uses === 'string' && /^actions\/download-artifact@/.test(step.uses)
 		);
@@ -682,10 +750,10 @@ function integrate(
 	if (steps.filter(step => actionRole(step.uses) === 'begin').length > 1) {
 		fail('multiple begin steps need manual integration');
 	}
-	if (operation === 'promote' && steps.some(step => actionRole(step.uses) === 'prepare')) {
+	if (operation === releaseOperation && steps.some(step => actionRole(step.uses) === 'prepare')) {
 		fail('a preparation job cannot also be the publication job');
 	}
-	if (operation === 'prepare' && steps.some(step => actionRole(step.uses) === 'report')) {
+	if (operation === prepareOperation && steps.some(step => actionRole(step.uses) === 'report')) {
 		fail('a publication job cannot also be the preparation job');
 	}
 	const existingBegin = steps.find(step => actionRole(step.uses) === 'begin');
@@ -698,14 +766,14 @@ function integrate(
 		if (['action.yml', 'action.yaml'].some(file => snapshot.files[`actions/${name}/${file}`])) {
 			return `$/actions/${name}`;
 		}
-		return `kjanat/beepboop/actions/${name}@${actionsRevision ?? 'v1'}`;
+		return beepboopActionReference(name, actionsRevision);
 	};
 	if (existingBegin) {
 		if (object(existingBegin.with).stream !== stream || object(existingBegin.with).operation !== operation) {
 			fail('existing begin action belongs to a different stream or operation');
 		}
 		if (object(existingBegin.with)['execution-id'] !== executionInput) {
-			fail('existing begin action must take inputs.beepboop_execution_id');
+			fail(`existing begin action must take inputs.${executionIdInput}`);
 		}
 	} else {
 		const checkouts = steps.filter(isCheckout);
@@ -776,12 +844,8 @@ function integrate(
 		['mise.toml', '.mise.toml', '.config/mise.toml', '.tool-versions'].some(path => snapshot.files[path] !== undefined)
 		&& !steps.some(step => typeof step.uses === 'string' && step.uses.startsWith('jdx/mise-action@'));
 	const commandSteps = (step: Record<string, unknown>): Record<string, unknown>[] => {
-		const manifest = Result.getOrElse(
-			Result.try(() => object(JSON.parse(snapshot.files['package.json'] ?? '{}'))),
-			(): Record<string, unknown> => ({}),
-		);
-		const bun = distributionFiles && typeof manifest.packageManager === 'string'
-			&& manifest.packageManager.startsWith('bun@')
+		const manifest = rootPackageManifestFields(snapshot);
+		const bun = distributionFiles && manifest.packageManager?.startsWith('bun@') === true
 			&& !steps.some(entry => typeof entry.uses === 'string' && entry.uses.startsWith('oven-sh/setup-bun@'));
 		const toolchain = mise ? [{ uses: pinned('mise') }] : bun ? [{ uses: pinned('setupBun') }] : [];
 		const script = typeof step.run === 'string' && step.run.includes('\n') && !step.run.endsWith('\n')
@@ -812,7 +876,7 @@ function integrate(
 		: undefined;
 	const usesLedger = choice.commands.trim() === ledgerCommand || !!distributionFiles?.length
 			&& choice.commands.split('\n').some(line => line.trim() === ledgerCommand);
-	const plainStep = operation !== 'prepare' && usesLedger
+	const plainStep = operation !== prepareOperation && usesLedger
 		? steps.findIndex(step =>
 			step.id === 'beepboop_publish' && typeof step.run === 'string' && plainCrateNames(step.run)
 		)
@@ -863,7 +927,7 @@ function integrate(
 			);
 		}
 	}
-	if (operation === 'prepare') {
+	if (operation === prepareOperation) {
 		const prepareSteps = steps.filter(step => actionRole(step.uses) === 'prepare');
 		if (!prepareSteps.length) {
 			if (!choice.commands.trim()) fail('supply preparation commands to update lockfiles, build and validate');
@@ -875,10 +939,12 @@ function integrate(
 			|| !prepareSteps.some(step => object(step.with).mode === 'submit' && object(step.with).context === context)
 		) fail('preparation needs apply and submit steps using the begin context');
 	} else if (binaries && steps.some(step => ['report', 'publish'].includes(actionRole(step.uses) ?? ''))) {
-		const uses = (pattern: RegExp) => steps.findIndex(step => typeof step.uses === 'string' && pattern.test(step.uses));
-		const download = uses(/^actions\/download-artifact@/), release = uses(/\/actions\/publish-release\b/);
+		const download = steps.findIndex(step =>
+			typeof step.uses === 'string' && /^actions\/download-artifact@/.test(step.uses)
+		);
+		const release = steps.findIndex(step => beepboopAction(step.uses) === 'publish-release');
 		const tagging = steps.findIndex(step =>
-			typeof step.uses === 'string' && /\/actions\/(?:token|publish-refs|publish-release)\b/.test(step.uses)
+			['token', 'publish-refs', 'publish-release'].includes(beepboopAction(step.uses) ?? '')
 		);
 		const report = steps.findIndex(step => actionRole(step.uses) === 'report');
 		if (steps.some(step => step.id === 'beepboop_binaries')) {
@@ -935,7 +1001,7 @@ function integrate(
 				name: pkg.name,
 				version: expression(`fromJSON(steps.${id}.outputs.context).version`),
 				required: required.includes(packageId(pkg)),
-				outcome: step === 'beepboop_publish' && crateOutcome(choice.commands, pkg.name)
+				outcome: step === 'beepboop_publish' && isCratePublishScript(choice.commands, pkg.name)
 					? expression(
 						`case(steps.${step}.outputs['${pkg.name}'] == 'succeeded', 'succeeded', steps.${step}.outcome == 'failure', 'failed', job.status == 'cancelled', 'cancelled', 'failed')`,
 					)
@@ -956,31 +1022,30 @@ function integrate(
 		}
 	}
 	if (
-		operation === 'promote' && choice.tagPrefix && !binaries
-		&& !steps.some(step => typeof step.uses === 'string' && /\/actions\/publish-refs\b/.test(step.uses))
+		operation === releaseOperation && choice.tagPrefix && !binaries
+		&& !steps.some(step => beepboopAction(step.uses) === 'publish-refs')
 	) {
 		const reportIndex = steps.findIndex(step => actionRole(step.uses) === 'report');
 		steps.splice(reportIndex < 0 ? steps.length : reportIndex, 0, ...refSteps(id, action));
 	}
 	steps = steps.map(step => {
-		if (typeof step.uses !== 'string' || !/\/actions\/publish-refs\b/.test(step.uses)) return step;
+		if (beepboopAction(step.uses) !== 'publish-refs') return step;
 		const env = object(step.env);
 		const source = /^\$\{\{\s*steps\.([A-Za-z_][\w-]*)\.outputs\.token\s*\}\}$/.exec(String(object(step.with).token))
 			?.[1];
-		const issued = steps.some(entry =>
-			entry.id === source && typeof entry.uses === 'string'
-			&& /^(?:(?:\$|\.)\/actions\/|kjanat\/beepboop\/actions\/)token(?:@[\w./-]+)?$/.test(entry.uses)
-		);
-		const insert = (key: string) => /^\$\{\{\s*insert\s*\}\}$/.test(key);
+		const issued = steps.some(entry => entry.id === source && beepboopAction(entry.uses) === 'token');
 		const stale = (key: string) =>
-			insert(key) && /^\$\{\{\s*fromJSON\(steps\.[A-Za-z_][\w-]*\.outputs\.gitId\)\s*\}\}$/.test(String(env[key]));
-		const identified = Object.keys(env).some(key => (insert(key) && !stale(key)) || key === 'GIT_COMMITTER_NAME');
+			isGithubActionsInsertDirectiveKeyText(key)
+			&& /^\$\{\{\s*fromJSON\(steps\.[A-Za-z_][\w-]*\.outputs\.(?:gitId(?:\s*\|\|\s*'\{\}')?|git-identity)\)\s*\}\}$/
+				.test(String(env[key]));
+		const identified = Object.keys(env).some(key =>
+			(isGithubActionsInsertDirectiveKeyText(key) && !stale(key)) || key === 'GIT_COMMITTER_NAME'
+		);
 		if (!source || !issued || identified) return step;
 		const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !stale(key)));
 		return { ...step, env: { ...kept, ...gitIdentity(source) } };
 	});
-	const refStep = (step: Record<string, unknown>) =>
-		typeof step.uses === 'string' && /\/actions\/publish-refs\b/.test(step.uses);
+	const refStep = (step: Record<string, unknown>) => beepboopAction(step.uses) === 'publish-refs';
 	const beforeRefs = steps.findIndex(refStep);
 	if (
 		distributionScript && beforeRefs >= 0
@@ -1018,8 +1083,8 @@ function integrate(
 		}
 	}
 	if (
-		operation === 'promote' && release && refs >= 0
-		&& !steps.some(step => typeof step.uses === 'string' && /\/actions\/publish-release\b/.test(step.uses))
+		operation === releaseOperation && release && refs >= 0
+		&& !steps.some(step => beepboopAction(step.uses) === 'publish-release')
 	) {
 		steps.splice(refs + 1, 0, {
 			uses: action('publish-release'),
@@ -1036,12 +1101,12 @@ function integrate(
 	const report = reports.find(step => object(step.with)['execution-id'] === begun)
 		?? (emptied ? undefined : reports[0]);
 	if (
-		operation === 'promote' && report
+		operation === releaseOperation && report
 		&& (!object(report.with).publications || object(report.with)['execution-id'] !== begun)
 	) {
 		fail('report must provide publication results and the begin execution ID');
 	}
-	if (operation === 'prepare') {
+	if (operation === prepareOperation) {
 		const applyIndex = steps.findIndex(step =>
 			actionRole(step.uses) === 'prepare' && object(step.with).mode === 'apply'
 		);
@@ -1057,7 +1122,8 @@ function integrate(
 		(!existingBegin || !isDeepStrictEqual(steps, job.steps))
 		&& setSteps(document, jobName, steps, job.steps, targets) === 'refusedToDropRepeatedInsertDirectiveKeys'
 	) {
-		fail(`job ${jobName} repeats the \${{ insert }} key in a step that setup must change; change that step by hand`);
+		fail(repeatedInsertStepBlocker(jobName));
+		return { content: original ?? '', blockers, notes };
 	}
 	if (jobsMap && (!original || binaries)) jobsMap.flow = false;
 	if (binaries && jobsMap) {
@@ -1092,7 +1158,7 @@ function integrate(
 	if (!blockers.length && job['timeout-minutes'] === undefined) {
 		document.setIn(
 			['jobs', jobName, 'timeout-minutes'],
-			operation === 'prepare' ? prepareMinutes : publishMinutes(packages.length),
+			operation === prepareOperation ? prepareMinutes : publishMinutes(packages.length),
 		);
 	}
 	const unchanged = original !== undefined

@@ -2,30 +2,27 @@ import { Predicate } from 'effect';
 import { builtinPresets } from '@/domain/configuration/builtin-presets.ts';
 import { readableConfiguration } from '@/domain/configuration/names.ts';
 import { defaultPreset } from '@/domain/preset.ts';
-
-function same(left: unknown, right: unknown): boolean {
-	return JSON.stringify(left) === JSON.stringify(right);
-}
+import { structurallyEqual } from '@/kernel/collections/structural-equality.ts';
 
 function unstated(value: Record<string, unknown>, inherited: unknown, stated: unknown): Record<string, unknown> {
 	if (!Predicate.isObject(inherited)) return value;
-	const kept: Record<string, unknown> = {};
+	const kept: [string, unknown][] = [];
 	for (const [key, field] of Object.entries(value)) {
 		const written = Predicate.isObject(stated) && Object.hasOwn(stated, key);
 		if (written || !Object.hasOwn(inherited, key)) {
-			kept[key] = field;
+			kept.push([key, field]);
 			continue;
 		}
 		const base = inherited[key];
-		if (same(field, base)) continue;
+		if (structurallyEqual(field, base)) continue;
 		if (Predicate.isObject(field) && !Array.isArray(field) && Predicate.isObject(base)) {
 			const rest = unstated({ ...field }, base, undefined);
-			if (Object.keys(rest).length) kept[key] = rest;
+			if (Object.keys(rest).length) kept.push([key, rest]);
 			continue;
 		}
-		kept[key] = field;
+		kept.push([key, field]);
 	}
-	return kept;
+	return Object.fromEntries(kept);
 }
 
 export function withoutDefaults(written: unknown, stored: unknown): unknown {
@@ -45,8 +42,8 @@ export function withoutDefaults(written: unknown, stored: unknown): unknown {
 				Predicate.isObject(stream) && Predicate.isObject(inherited)
 					? unstated(
 						{ ...stream },
-						inherited[name],
-						Predicate.isObject(storedStreams) ? storedStreams[name] : undefined,
+						Object.hasOwn(inherited, name) ? inherited[name] : undefined,
+						Predicate.isObject(storedStreams) && Object.hasOwn(storedStreams, name) ? storedStreams[name] : undefined,
 					)
 					: stream,
 			]),

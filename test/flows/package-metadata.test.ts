@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
 import { crateMetadata, licenseText, npmManifest, pythonMetadata } from '@root/test/support/repositories.ts';
 import { Effect } from 'effect';
-import { metadataProblems } from '@/discovery/analysis/package-metadata.ts';
-import { discover } from '@/discovery/discover.ts';
+import { metadataProblems } from '@/discovery/domain/analysis/package-metadata.ts';
+import { discover } from '@/discovery/domain/discover.ts';
 import { buildSnapshot } from '@/discovery/snapshot/builder.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
 

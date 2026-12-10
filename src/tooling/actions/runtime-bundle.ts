@@ -1,8 +1,8 @@
 import { mkdir } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { Effect } from 'effect';
-import type { ToolFailure } from '@/tooling/runtime';
-import { attemptPromise, refuse } from '@/tooling/runtime';
+import type { ToolFailure } from '@/tooling/runtime.ts';
+import { attemptPromise, refuse } from '@/tooling/runtime.ts';
 
 const root = resolve(import.meta.dir, '../../..');
 export const entrypoints = [

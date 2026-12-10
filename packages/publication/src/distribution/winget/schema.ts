@@ -1,4 +1,5 @@
 import { Schema } from 'effect';
+import { structurallyEqual } from '@/kernel/collections/structural-equality.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
 import { matchesPattern, mutableArray, refined, strictStruct } from '@/kernel/schema/structs.ts';
 // SPDX-License-Identifier: MIT
@@ -9,7 +10,8 @@ export type ManifestType = (typeof manifestTypes)[number];
 export const schemaVersion = '1.12.0';
 
 const versionPart = '(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])';
-const unique = (items: unknown[]): boolean => new Set(items.map(item => JSON.stringify(item))).size === items.length;
+const unique = (items: unknown[]): boolean =>
+	items.every((item, index) => items.findIndex(other => structurallyEqual(item, other)) === index);
 
 const packageIdentifier = Schema.String.check(
 	// biome-ignore lint/suspicious/noControlCharactersInRegex: WinGet excludes ASCII control characters from identifiers.

@@ -3,6 +3,7 @@ import { Effect, Result } from 'effect';
 export type Refusal<E> = (message: string) => E;
 
 export function errorMessage(error: unknown): string {
+	if (error instanceof AggregateError) return [error.message, ...error.errors.map(errorMessage)].join('\n');
 	return error instanceof Error ? error.message : String(error);
 }
 

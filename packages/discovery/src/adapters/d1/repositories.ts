@@ -1,5 +1,6 @@
 import { Effect } from 'effect';
-import type { Enrollment, RepositoryRow } from '@/discovery/adapters/d1/repository-rows.ts';
+import { encodeRepositoryDocument } from '@/discovery/adapters/d1/codec-v1.ts';
+import type { RepositoryRow } from '@/discovery/adapters/d1/repository-rows.ts';
 import {
 	decodeEnrollment,
 	decodeRepository,
@@ -9,16 +10,15 @@ import {
 	repositoryColumns,
 	repositoryRow,
 } from '@/discovery/adapters/d1/repository-rows.ts';
-import { encodeRepository, identifyRepository } from '@/discovery/repositories/codec-v1.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
-import type { Access, RepositoryDiscovery } from '@/domain/repository';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { Readable } from '@/kernel/errors/decoding.ts';
-import { readableValues, readEach } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { Readable } from '@/domain/problems/decoding.ts';
+import { readableValues, readEach } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { Access, Enrollment, RepositoryDiscovery } from '@/domain/repository.ts';
 import { decodeSync, mutableArray } from '@/kernel/schema/structs.ts';
-import type { Sql, SqlDatabase } from '@/persistence/d1/database';
-import { parse, sql } from '@/persistence/d1/database';
+import type { Sql, SqlDatabase } from '@/persistence/d1/database.ts';
+import { parse, sql } from '@/persistence/d1/database.ts';
 
 export interface UnreadableRepository {
 	kind: 'unreadable';
@@ -27,8 +27,8 @@ export interface UnreadableRepository {
 	error: string;
 }
 function discoveryDocument(discovery: RepositoryDiscovery): Effect.Effect<string, DomainError> {
-	const repository = { ...discovery, access: { kind: 'active' as const } };
-	return fromSync(() => JSON.stringify(encodeRepository(identifyRepository(encodeRepository(repository)))));
+	const repository: RepositoryRecord = { ...discovery, access: { kind: 'active' } };
+	return fromSync(() => encodeRepositoryDocument(repository));
 }
 
 export class RepositoryStore {
@@ -54,7 +54,7 @@ export class RepositoryStore {
 			Effect.flatMap(row => row ? fromSync(() => decodeEnrollment(decodeSync(enrollmentRow, row))) : Effect.undefined),
 		);
 	}
-	enrollments(): Effect.Effect<Enrollment[], DomainError> {
+	get enrollments(): Effect.Effect<Enrollment[], DomainError> {
 		return this.sql.all(
 			`SELECT ${enrollmentColumns} FROM repositories ORDER BY COALESCE(added_at, updated_at) DESC, name`,
 		).pipe(Effect.flatMap(rows => fromSync(() => decodeSync(mutableArray(enrollmentRow), rows).map(decodeEnrollment))));

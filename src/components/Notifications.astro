@@ -4,9 +4,12 @@ import DestinationChoices from '@/components/DestinationChoices.astro';
 import Field from '@/components/Field.astro';
 import RemoveForm from '@/components/RemoveForm.astro';
 import Time from '@/components/Time.astro';
-import { notificationKindLabels } from '@/domain/catalog.ts';
-import { registryPackageLabel } from '@/domain/package-label';
+import { routes } from '@/contract/routes.ts';
+import { deliveryProblemLabel } from '@/domain/notification-delivery-payloads.ts';
+import { notificationKindLabels } from '@/domain/notification-kinds.ts';
+import { registryPackageLabel } from '@/domain/package-label.ts';
 import type { ViewOf } from '@/server/loaders.ts';
+import { sectionPages } from '@/server/sections.ts';
 import { notificationsPage } from '@/server/views/notifications.ts';
 import { deliveryStatus, destinationStatus } from '@/server/views/tone.ts';
 
@@ -19,13 +22,14 @@ const { destinations, deliveries } = notificationsPage(data);
 {!data.keys.length && (
 	<p class="notice">
 		Before adding a destination,
-		<a href="/security">enroll your first security key</a>.
+		<a href={sectionPages.security.path}>enroll your first authenticator</a>.
 	</p>
 )}
 {!data.secrets.length && (
 	<p class="notice">
-		Store each webhook URL as a <a href="/secrets">secret</a> first. A
-		destination sends to the URL saved under the secret you choose.
+		Store each webhook URL as a <a href={sectionPages.secrets.path}
+		>credential</a> first. A destination sends to the URL saved under the
+		credential you choose.
 	</p>
 )}
 <article>
@@ -33,7 +37,7 @@ const { destinations, deliveries } = notificationsPage(data);
 	<form
 		data-action="notification-save"
 		method="post"
-		action="/api/notifications/save"
+		action={routes.notificationsSave.path}
 	>
 		<div class="form-grid">
 			<label>
@@ -67,7 +71,8 @@ const { destinations, deliveries } = notificationsPage(data);
 				<h2>{destination.name}</h2>
 				<dl class="fields metadata">
 					<Field label="Type">{notificationKindLabels[destination.kind]}</Field>
-					<Field label="Secret"><code>{destination.credential}</code></Field>
+					<Field label="Credential"><code
+						>{destination.credential}</code></Field>
 					<Field label="Packages">{destination.packages}</Field>
 				</dl>
 			</div>
@@ -80,7 +85,7 @@ const { destinations, deliveries } = notificationsPage(data);
 			<form
 				data-action="notification-save"
 				method="post"
-				action="/api/notifications/save"
+				action={routes.notificationsSave.path}
 			>
 				<input type="hidden" name="id" value={destination.id}>
 				<div class="form-grid">
@@ -127,7 +132,7 @@ const { destinations, deliveries } = notificationsPage(data);
 		</details>
 		<RemoveForm
 			action="notification-remove"
-			endpoint="/api/notifications/remove"
+			endpoint={routes.notificationsRemove.path}
 			name="id"
 			value={destination.id}
 			label={`Remove destination ${destination.name}`}
@@ -172,8 +177,10 @@ const { destinations, deliveries } = notificationsPage(data);
 					<td>{delivery.destination}</td>
 					<td>
 						<Badge {...deliveryStatus(delivery)} />
-						{(delivery.error || delivery.payloadError) && (
-							<small>{delivery.error || delivery.payloadError}</small>
+						{(delivery.problem || delivery.payloadError) && (
+							<small>{delivery.problem
+								? deliveryProblemLabel(delivery.problem)
+								: delivery.payloadError}</small>
 						)}
 					</td>
 				</tr>

@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test';
+import { defined } from '@root/test/support/defined.ts';
 import { widget } from '@root/test/support/repositories.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { gitHubRequest } from '@/github/transport.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
+import { githubRequest } from '@/github/transport.ts';
 
 let world: World;
 eachWorld(created => {
@@ -78,7 +79,7 @@ test('read-only tag queries retry server errors while mutation POSTs remain sing
 	expect(await Effect.runPromise(gateway.tagRefs(repository.name, repository.id))).toEqual([]);
 	expect(queries).toBe(2);
 	let mutations = 0;
-	const result = await Effect.runPromiseExit(gitHubRequest(
+	const result = await Effect.runPromiseExit(githubRequest(
 		async () => {
 			mutations++;
 			return new Response('Unavailable', { status: 503 });
@@ -109,8 +110,9 @@ test.each([
 		new RepositoryGateway(world.env, Number(world.env.OWNER_ID)).tagRefs(repository.name, repository.id),
 	);
 	expect(result._tag).toBe('Failure');
-	expect(JSON.stringify(result)).toContain(answer.errors[0]!.message);
-	if ('type' in answer.errors[0]! && answer.errors[0].type === 'RATE_LIMITED') {
+	const error = defined(answer.errors[0]);
+	expect(JSON.stringify(result)).toContain(error.message);
+	if ('type' in error && error.type === 'RATE_LIMITED') {
 		expect(JSON.stringify(result)).toContain('retryAt');
 	}
 });
@@ -126,7 +128,7 @@ test.each([8, 9])('tag query peels %i annotated layers only within its supported
 			index === depth - 1 ? commit : oid(index + 2),
 			true,
 		);
-		if (index !== depth - 1) repository.tagObjects.get(oid(index + 1))!.targetType = 'Tag';
+		if (index !== depth - 1) defined(repository.tagObjects.get(oid(index + 1))).targetType = 'Tag';
 		if (index > 0) repository.refs.delete(`tags/layer-${index}`);
 	}
 	const result = await Effect.runPromiseExit(

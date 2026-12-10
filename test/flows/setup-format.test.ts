@@ -2,17 +2,26 @@ import { expect, test } from 'bun:test';
 import type { Repository } from '@root/test/support/github.ts';
 import { bearer } from '@root/test/support/http.ts';
 import { licenseText, npmManifest } from '@root/test/support/repositories.ts';
-import { applyChoices, previewSetup } from '@root/test/support/setup.ts';
+import {
+	applyChoices,
+	deleteSetupDocument,
+	previewSetup,
+	saveSetupDocument,
+	storedSetupDocument,
+} from '@root/test/support/setup.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Schema } from 'effect';
-import { Automation } from '@/automation/service';
+import { Automation } from '@/automation/service.ts';
+import { setupAutoMerge } from '@/automation/setup-proposal-pull-requests.ts';
 import { canonicalConfiguration } from '@/domain/configuration/canonical.ts';
 import { legacyConfiguration } from '@/domain/configuration/names.ts';
 import type { Package } from '@/domain/inventory.ts';
 import { registry } from '@/domain/package-publication.ts';
+import { updateBranch } from '@/domain/setup-branches.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { fileSource } from '@/domain/version-tags.ts';
 import { decodeSync, looseStruct, mutableStruct } from '@/kernel/schema/structs.ts';
-import { setupAutoMerge } from '@/setup/server/pull-requests.ts';
 
 let world: World;
 eachWorld(created => {
@@ -21,7 +30,6 @@ eachWorld(created => {
 
 const configurationPath = '.github/beepboop.json';
 const releaseBox = '<!-- beepboop:release-after-merge --> Release after merge';
-const updateBranch = 'automation/setup-update';
 
 async function managed(): Promise<{ repository: Repository; canonical: string }> {
 	const repository = world.github.create('octo/tool', {
@@ -31,14 +39,14 @@ async function managed(): Promise<{ repository: Repository; canonical: string }>
 	const api = bearer(world, await world.cliSession());
 	await applyChoices(api, repository.name, {
 		streams: [{
-			name: 'main',
+			name: defaultStreamName,
 			packages: ['pkg:cargo/tool'],
-			required: ['pkg:cargo/tool'],
-			versioning: 'workspace',
-			promote: {
+			mustPublish: ['pkg:cargo/tool'],
+			versionScope: 'one-for-stream',
+			release: {
 				file: 'release.yml',
 				job: 'publish',
-				triggers: 'review',
+				existingTriggers: 'keep-and-report',
 				commands: 'beepboop publish',
 				publicationSteps: {},
 			},
@@ -79,7 +87,7 @@ const fileShape = looseStruct({
 	streams: looseStruct({ main: looseStruct({ versionScope: Schema.optional(Schema.String) }) }),
 });
 const resolvedShape = looseStruct({
-	configuration: looseStruct({ streams: looseStruct({ main: looseStruct({ versioning: Schema.String }) }) }),
+	configuration: looseStruct({ streams: looseStruct({ main: looseStruct({ versionScope: Schema.String }) }) }),
 });
 
 test('a fresh setup extends beepboop:default and leaves out the values the preset carries', async () => {
@@ -88,7 +96,7 @@ test('a fresh setup extends beepboop:default and leaves out the values the prese
 	expect([written.extends, written.streams.main.versionScope]).toEqual([['beepboop:default'], undefined]);
 	const api = bearer(world, await world.cliSession());
 	const discovered = await api('/api/repositories/discover', { repository: repository.name });
-	expect(decodeSync(resolvedShape, discovered.body).configuration.streams.main.versioning).toBe('workspace');
+	expect(decodeSync(resolvedShape, discovered.body).configuration.streams.main.versionScope).toBe('one-for-stream');
 });
 
 test('a configuration without extends that states every value gets no format PR and no extends', async () => {
@@ -135,12 +143,12 @@ test('a repository without the configuration file releases when its workflows ru
 		streams: mutableStruct({
 			main: mutableStruct({
 				packages: Schema.Unknown,
-				required: Schema.Unknown,
+				mustPublish: Schema.Unknown,
 				credentials: Schema.Unknown,
 				packageTags: Schema.Unknown,
-				versioning: Schema.String,
-				promote: mutableStruct({
-					approval: Schema.String,
+				versionScope: Schema.String,
+				release: mutableStruct({
+					publishWhen: Schema.String,
 					workflow: mutableStruct({ file: Schema.String, publications: Schema.Unknown, refs: Schema.Unknown }),
 				}),
 			}),
@@ -342,19 +350,15 @@ test('a refreshed format PR that is closed is not reopened', async () => {
 
 async function handConfigured(): Promise<{ repository: Repository; canonical: string }> {
 	const configured = await managed();
-	await world.db.prepare('DELETE FROM onboarding WHERE repository_id=?').bind(configured.repository.id).run();
+	await deleteSetupDocument(world, configured.repository.id);
 	return configured;
 }
 const savedDocument = looseStruct({
 	choices: Schema.optional(Schema.Unknown),
 	formatOnly: Schema.optional(Schema.Boolean),
 });
-async function onboarding(repository: Repository) {
-	const row = decodeSync(
-		mutableStruct({ document: Schema.String }),
-		await world.db.prepare('SELECT document FROM onboarding WHERE repository_id=?').bind(repository.id).first(),
-	);
-	return decodeSync(savedDocument, JSON.parse(row.document));
+async function savedSetupDocument(repository: Repository) {
+	return decodeSync(savedDocument, await storedSetupDocument(world, repository.id));
 }
 test('an outdated configuration without saved choices gets one format PR with auto-merge', async () => {
 	const { repository, canonical } = await handConfigured();
@@ -369,17 +373,17 @@ test('an outdated configuration without saved choices gets one format PR with au
 	]);
 	expect(world.github.file(repository, configurationPath, updateBranch)).toBe(canonical);
 	expect(world.github.file(repository, '.github/workflows/release.yml', updateBranch)).toBe(workflow);
-	const saved = await onboarding(repository);
+	const saved = await savedSetupDocument(repository);
 	expect([saved.choices, saved.formatOnly]).toEqual([undefined, true]);
 });
 
-test('an onboarding record without choices gets a format PR', async () => {
+test('a setup document without choices gets a format PR', async () => {
 	const { repository, canonical } = await managed();
 	repository.allowAutoMerge = true;
-	await world.db.prepare('UPDATE onboarding SET document=? WHERE repository_id=?').bind(
-		JSON.stringify({ url: `https://github.com/${repository.name}/pull/1`, content: canonical }),
-		repository.id,
-	).run();
+	await saveSetupDocument(world, repository.id, {
+		url: `https://github.com/${repository.name}/pull/1`,
+		content: canonical,
+	});
 	rewrite(repository, legacyConfiguration);
 	await tick();
 	expect(setupPulls(repository).map(pull => [pull.state, pull.autoMerge])).toEqual([['open', 'SQUASH']]);
@@ -405,13 +409,13 @@ test('a closed format PR without saved choices is not reopened', async () => {
 	expect(setupPulls(repository).map(entry => entry.state)).toEqual(['closed']);
 });
 
-test('an open setup PR without an onboarding record gets no second PR', async () => {
+test('an open setup PR without a setup document gets no second PR', async () => {
 	const { repository } = await handConfigured();
 	rewrite(repository, legacyConfiguration);
 	await tick();
 	const [pull] = setupPulls(repository);
 	if (!pull) throw new Error('Missing format PR');
-	await world.db.prepare('DELETE FROM onboarding WHERE repository_id=?').bind(repository.id).run();
+	await deleteSetupDocument(world, repository.id);
 	await tick();
 	expect(setupPulls(repository).map(entry => [entry.number, entry.head.sha])).toEqual([
 		[pull.number, pull.head.sha],
@@ -456,7 +460,7 @@ test('a format PR for a repository with saved choices carries the setup proposal
 	await tick();
 	const [pull] = setupPulls(repository);
 	expect(pull?.body).toContain('<!-- beepboop:choice:');
-	const saved = await onboarding(repository);
+	const saved = await savedSetupDocument(repository);
 	expect(saved.formatOnly).toBeUndefined();
 	expect(saved.choices).toBeDefined();
 });
@@ -506,7 +510,7 @@ test('an auto-merge request that keeps failing leaves the format PR recorded', a
 const streamStarts = mutableStruct({
 	streams: mutableStruct({ main: looseStruct({ startFrom: Schema.optional(Schema.Unknown) }) }),
 });
-test('the format PR drops the dashboard and cli start channels', async () => {
+test('the format PR drops the dashboard and cli start origins', async () => {
 	const { repository } = await managed();
 	repository.allowAutoMerge = true;
 	rewrite(repository, configuration => {
@@ -532,7 +536,7 @@ function crate(name: string): Package {
 		name,
 		version: '1.0.0',
 		manifest: 'Cargo.toml',
-		versionSource: 'Cargo.toml',
+		versionSource: fileSource('Cargo.toml', 'package.version'),
 		publication: registry,
 		dependencies: [],
 	};
@@ -547,7 +551,7 @@ test('canonical configuration rewrites manager:name references of discovered pac
 				packageTags: ['cargo:tool'],
 				companionModules: ['cargo:lib'],
 				needs: { 'cargo:tool': ['cargo:lib'] },
-				promote: { workflow: binding(['cargo:tool', 'github-release:octo/tool']) },
+				release: { workflow: binding(['cargo:tool', 'github-release:octo/tool']) },
 				workflows: { docs: binding(['cargo:lib']) },
 			},
 		},
@@ -560,10 +564,24 @@ test('canonical configuration rewrites manager:name references of discovered pac
 				mustPublish: ['pkg:cargo/tool'],
 				packageTags: ['pkg:cargo/tool'],
 				companionModules: ['pkg:cargo/lib'],
-				needs: { 'pkg:cargo/tool': ['pkg:cargo/lib'] },
-				promote: { workflow: binding(['pkg:cargo/tool', 'github-release:octo/tool']) },
+				publicationNeeds: { 'pkg:cargo/tool': ['pkg:cargo/lib'] },
+				release: { workflow: binding(['pkg:cargo/tool', 'github-release:octo/tool']) },
 				workflows: { docs: binding(['pkg:cargo/lib']) },
 			},
 		},
 	});
+});
+
+test('a setup preview refuses a configured stream key that is no stream name', async () => {
+	const repository = world.github.create('octo/odd', {
+		'Cargo.toml': '[package]\nname = "odd"\nversion = "1.0.0"\nedition = "2024"\n',
+		'src/main.rs': 'fn main() {}\n',
+		[configurationPath]: '{ "streams": { "Odd Name": { "packages": ["pkg:cargo/odd"] } } }\n',
+	});
+	const api = bearer(world, await world.cliSession());
+	const preview = await api('/api/repositories/setup/preview', { repository: repository.name });
+	expect([preview.status, JSON.stringify(preview.body)]).toEqual([
+		422,
+		expect.stringContaining('streams.Odd Name: Invalid record key'),
+	]);
 });

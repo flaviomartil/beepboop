@@ -1,10 +1,10 @@
 import { Result } from 'effect';
 import { PackageURL } from 'packageurl-js';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import type { ComponentDefinition, TypeDefinition } from '@/domain/purl/definition.ts';
 import { parseTypeDefinition } from '@/domain/purl/definition.ts';
 import definitions from '@/domain/purl/definitions/index.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
 import { attemptWith, rejectWith } from '@/kernel/errors/refusal.ts';
 
 export type { ComponentDefinition, TypeDefinition } from '@/domain/purl/definition.ts';

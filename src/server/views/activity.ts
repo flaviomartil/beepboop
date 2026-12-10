@@ -1,0 +1,56 @@
+import type { AuditAction } from '@/domain/audit.ts';
+import { auditActions } from '@/domain/audit.ts';
+
+const auditActionLabels = {
+	'admin.reindex': 'Executions reindexed',
+	'authenticator.remove': 'Authenticator removed',
+	'cli.revoke': 'CLI session revoked',
+	'cli.revoke-all': 'All CLI sessions revoked',
+	'credential.grant': 'Credential granted',
+	'credential.replace': 'Credential replaced',
+	'credential.reveal': 'Credential revealed',
+	'execution.backfill': 'Backfill run observed',
+	'execution.cancel': 'Execution cancelled',
+	'execution.checks.rerun': 'Failed checks rerun',
+	'execution.checks.skip': 'Checks skipped',
+	'execution.prepare': 'Preparation execution created',
+	'execution.prepare-set': 'Release set preparation created',
+	'execution.prepared': 'Preparation reported',
+	'execution.publish': 'Execution published',
+	'execution.push': 'Release execution created from a push',
+	'execution.push.failed': 'Release from a push failed',
+	'execution.quarantined': 'Execution quarantined',
+	'execution.reconcile': 'Execution reconciled',
+	'execution.redispatch': 'Execution redispatched',
+	'execution.release': 'Release execution created',
+	'execution.retry': 'Execution retried',
+	'execution.start': 'Execution started',
+	'execution.start-set': 'Release set started',
+	'grant.revoke': 'Grant revoked',
+	'hooks.update': 'Hook references updated',
+	'inbox.dead': 'Webhook event dropped',
+	'notification.remove': 'Notification destination removed',
+	'notification.save': 'Notification destination saved',
+	'notification.subscribe': 'Notifications subscribed',
+	'notification.unsubscribe': 'Notifications unsubscribed',
+	'observe.dead': 'Run observation dropped',
+	'package.unwatch': 'Package unwatched',
+	'package.watch': 'Package watched',
+	'repository.package-tags': 'Package tags created',
+	'repository.setup': 'Setup applied',
+	'repository.setup.edited': 'Setup PR edited',
+	'repository.setup.failed': 'Setup failed',
+	'repository.setup.migrated': 'Setup PR migrated',
+	'repository.setup.refreshed': 'Setup PR refreshed',
+	'stream.gate.restore': 'Release gate restored',
+	'stream.gate.skip': 'Release gate skipped',
+	'token.issued': 'Workflow token issued',
+	'track.dead': 'Run tracking dropped',
+	'winget.failed': 'WinGet submission failed',
+	'winget.submit': 'WinGet submission',
+} as const satisfies Record<AuditAction, string>;
+
+export function auditActionLabel(action: string): string {
+	const known = auditActions.find(candidate => candidate === action);
+	return known ? auditActionLabels[known] : action;
+}

@@ -1,10 +1,24 @@
-import { Clock, Effect } from 'effect';
+import { Clock, Effect, Schema } from 'effect';
 import { cliSubject } from '@/auth/cli-sessions.ts';
 import { accessCookie, cookie } from '@/auth/cookies.ts';
-import { boundedToken, verified } from '@/auth/jwt.ts';
+import { verified, withinTokenLength } from '@/auth/jwt.ts';
 import type { AuthBindings, AuthenticationDependencies } from '@/auth/service.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { forbidden, unauthenticated } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { forbidden, unauthenticated } from '@/domain/problems/domain-error.ts';
+import type { StartOrigin } from '@/domain/release-start.ts';
+
+const administratorClaims = Schema.Struct({
+	mode: Schema.Literal('access'),
+	type: Schema.Literal('user'),
+	sub: Schema.String,
+});
+const decodeAdministratorClaims = Schema.decodeUnknownEffect(administratorClaims);
+
+export type AdminOrigin = Exclude<StartOrigin, 'action'>;
+
+export function adminOrigin(request: Request): AdminOrigin {
+	return request.headers.has('authorization') ? 'cli' : 'dashboard';
+}
 
 export function administrator(
 	request: Request,
@@ -14,11 +28,11 @@ export function administrator(
 	dependencies: AuthenticationDependencies,
 ): Effect.Effect<string, DomainError> {
 	return Effect.gen(function*() {
-		if (request.headers.has('authorization')) return yield* cliSubject(request, env, dependencies.cliSessions);
+		if (adminOrigin(request) === 'cli') return yield* cliSubject(request, env, dependencies.cliSessions);
 		const token = cookie(request, accessCookie);
-		if (!boundedToken(token)) return yield* unauthenticated('Administrator login required');
+		if (!withinTokenLength(token)) return yield* unauthenticated('Administrator login required');
 		const now = yield* Clock.currentTimeMillis;
-		const { claims: payload } = yield* verified(token, {
+		const { claims } = yield* verified(token, 'openauth', {
 			key: dependencies.administratorKeys,
 			algorithms: ['ES256', 'RS256'],
 			tokenType: { unchecked: true },
@@ -30,9 +44,9 @@ export function administrator(
 				futureIssuedAt: 'allow',
 			},
 		});
-		if (payload.mode !== 'access' || payload.type !== 'user') {
-			return yield* unauthenticated('Administrator access token required');
-		}
+		const payload = yield* decodeAdministratorClaims(claims).pipe(
+			Effect.mapError(() => unauthenticated('Administrator access token required')),
+		);
 		if (!env.ADMIN_SUBJECT || payload.sub !== env.ADMIN_SUBJECT) {
 			return yield* forbidden('Administrator access denied');
 		}

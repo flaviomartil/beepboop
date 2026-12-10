@@ -2,14 +2,17 @@ import { expect, test } from 'bun:test';
 import type { Repository } from '@root/test/support/github.ts';
 import type { Api } from '@root/test/support/http.ts';
 import { bearer } from '@root/test/support/http.ts';
-import { promotions } from '@root/test/support/releases.ts';
+import { loggedErrors } from '@root/test/support/process.ts';
+import { releaseExecutions } from '@root/test/support/releases.ts';
 import { npmManifest, passChecks, widget } from '@root/test/support/repositories.ts';
+import { streamName } from '@root/test/support/streams.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Schema } from 'effect';
-import { streamGates } from '@/contract/views';
+import { streamGates } from '@/contract/views.ts';
 import type { ReleaseGate } from '@/domain/release-gates.ts';
 import { gatedRelease } from '@/domain/release-gates.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
 import { decodeSync, mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
 
 let world: World;
@@ -27,7 +30,7 @@ function configuration(approval: 'push' | 'required') {
 				packages: ['pkg:npm/widget'],
 				required: ['pkg:npm/widget'],
 				prepare: { strategy: 'managed' },
-				promote: { approval, workflow: { file: 'publish.yml', publications: ['pkg:npm/widget'] } },
+				release: { approval, workflow: { file: 'publish.yml', publications: ['pkg:npm/widget'] } },
 			},
 		},
 	});
@@ -86,7 +89,7 @@ test.each(
 		if (kind === 'status') failStatus(raised.sha);
 		expect((await world.push(repository)).status).toBe(202);
 		await world.wait(16_000);
-		const [stopped] = await promotions(api);
+		const [stopped] = await releaseExecutions(api);
 		expect([stopped?.state, stopped?.reason]).toEqual(['awaiting-approval', reason]);
 		expect(world.github.dispatches).toEqual([]);
 
@@ -99,14 +102,14 @@ test.each(
 		expect(skipped.status).toBe(200);
 		const [skip] = await audit('stream.gate.skip');
 		expect(decodeSync(streamGates, skipped.body).gates.find(entry => entry.gate.kind === kind)?.skipped).toEqual({
-			actor: skip?.actor ?? '',
+			actor: { kind: 'admin', subject: skip?.actor ?? '' },
 			at: expect.any(Number),
 		});
 		await world.wait(16_000);
-		const [released] = await promotions(api);
+		const [released] = await releaseExecutions(api);
 		expect(released?.reason).toBeUndefined();
 		expect(world.github.dispatches.map(dispatch => dispatch.inputs.beepboop_execution_id)).toEqual([released?.id]);
-		expect((await audit('promotion.approve')).map(row => row.target)).toEqual([
+		expect((await audit('execution.publish')).map(row => row.target)).toEqual([
 			`${released?.id}:${raised.sha}:push skipping: ${note}, skipped by ${skip?.actor}`,
 		]);
 	},
@@ -126,13 +129,13 @@ test(
 		failStatus(raised.sha);
 		expect((await world.push(repository)).status).toBe(202);
 		await world.wait(16_000);
-		const [waiting] = await promotions(api);
-		if (!waiting) throw new Error('Expected a promotion');
+		const [waiting] = await releaseExecutions(api);
+		if (!waiting) throw new Error('Expected a release');
 
 		const listed = await api('/api/repositories/gates', { repositoryId: repository.id, stream: 'main' });
 		expect(listed.status).toBe(200);
 		expect(decodeSync(streamGates, listed.body)).toEqual({
-			stream: 'main',
+			stream: defaultStreamName,
 			commit: raised.sha,
 			version: '1.1.0',
 			gates: [
@@ -166,19 +169,22 @@ test(
 			[{ kind: 'check', name: 'deploy' }, 'absent', true],
 		]);
 		expect(switched.gates.at(-1)?.fact).toBe('not on this commit');
-		expect((await api('/api/executions/approval', { id: waiting.id })).body).toEqual({ problems: [], blocked: [] });
+		expect(switched.gates.at(-1)?.skipped?.actor).toEqual({ kind: 'admin', subject: world.env.ADMIN_SUBJECT });
+		expect((await api('/api/executions/approval-readiness', { id: waiting.id })).body).toEqual({
+			problems: [],
+			blocked: [],
+		});
 		const [skip] = await audit('stream.gate.skip');
-		const approved = await api('/api/executions/approve', { id: waiting.id, sourceSha: raised.sha });
+		const approved = await api('/api/executions/publish', { id: waiting.id, sourceSha: raised.sha });
 		expect(approved.status).toBe(200);
-		expect((await audit('promotion.approve')).map(row => row.target)).toEqual([
+		expect((await audit('execution.publish')).map(row => row.target)).toEqual([
 			`${waiting.id}:${raised.sha} skipping: check lint cancelled, skipped by ${skip?.actor}; commit status failure, skipped by ${skip?.actor}`,
 		]);
 
-		const restored = await api('/api/repositories/gates/skip', {
+		const restored = await api('/api/repositories/gates/restore', {
 			repositoryId: repository.id,
 			stream: 'main',
 			gate: { kind: 'check', name: 'lint' },
-			skip: false,
 		});
 		expect(
 			decodeSync(streamGates, restored.body).gates.find(entry =>
@@ -192,6 +198,24 @@ test(
 			'octo/widget:main:commit status',
 			'octo/widget:main:check deploy',
 		]);
+		const logs = loggedErrors();
+		const deprecated = await api('/api/repositories/gates/skip', {
+			repositoryId: repository.id,
+			stream: 'main',
+			gate: { kind: 'status' },
+			skip: false,
+		});
+		expect(deprecated.status).toBe(200);
+		expect(logs.events()).toContainEqual(expect.objectContaining({
+			event: 'route.deprecated',
+			path: '/api/repositories/gates/skip',
+			field: 'skip',
+			replacement: '/api/repositories/gates/restore',
+		}));
+		expect((await audit('stream.gate.restore')).map(row => row.target)).toEqual([
+			'octo/widget:main:check lint',
+			'octo/widget:main:commit status',
+		]);
 	},
 	60_000,
 );
@@ -204,7 +228,7 @@ test('a stream without a waiting release lists the gates of the inspected commit
 	]);
 	const listed = await api('/api/repositories/gates', { repositoryId: repository.id, stream: 'main' });
 	expect(decodeSync(streamGates, listed.body)).toEqual({
-		stream: 'main',
+		stream: defaultStreamName,
 		commit: world.github.head(repository),
 		gates: [
 			{ gate: { kind: 'signature' }, state: 'passed', fact: 'verified' },
@@ -212,7 +236,7 @@ test('a stream without a waiting release lists the gates of the inspected commit
 			{ gate: { kind: 'metadata' }, state: 'passed', fact: 'complete' },
 		],
 	});
-	for (const path of ['/api/repositories/gates', '/api/repositories/gates/skip']) {
+	for (const path of ['/api/repositories/gates', '/api/repositories/gates/skip', '/api/repositories/gates/restore']) {
 		const unknown = await api(path, {
 			repositoryId: repository.id,
 			stream: 'nightly',
@@ -220,6 +244,13 @@ test('a stream without a waiting release lists the gates of the inspected commit
 			skip: true,
 		});
 		expect(unknown.status).toBe(404);
+		const invalid = await api(path, {
+			repositoryId: repository.id,
+			stream: 'Not a stream',
+			gate: { kind: 'signature' },
+			skip: true,
+		});
+		expect(invalid.status).toBe(400);
 	}
 	expect(await audit('stream.gate.skip')).toEqual([]);
 }, 60_000);
@@ -234,15 +265,15 @@ test.each(
 )('the gate list follows %s', (_case, states, expected) => {
 	const executions = states.map((state, index) => ({
 		id: `r${index}`,
-		operation: 'promote',
-		stream: 'main',
+		operation: 'release',
+		stream: defaultStreamName,
 		state,
 		createdAt: index,
 	}));
 	expect(
 		gatedRelease(
-			[...executions, { id: 'other', operation: 'promote', stream: 'cli', state: 'blocked', createdAt: 9 }],
-			'main',
+			[...executions, { id: 'other', operation: 'release', stream: streamName('cli'), state: 'blocked', createdAt: 9 }],
+			defaultStreamName,
 		)?.id,
 	)
 		.toBe(expected);

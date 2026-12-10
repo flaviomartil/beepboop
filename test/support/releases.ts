@@ -1,8 +1,13 @@
 import type { Api, Reply } from '@root/test/support/http.ts';
 import { field, text } from '@root/test/support/http.ts';
 import { one } from '@root/test/support/lists.ts';
+import { Schema } from 'effect';
+import type { Operation } from '@/domain/release-operation.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
 import type { VersionPrMerge } from '@/domain/setup-terms.ts';
-import { decodeExecutionV1 } from '@/release/domain/execution/codec-v1.ts';
+import { decodeSync, mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
+import { decodeExecutionV1 } from '@/release/adapters/codecs/execution-v1.ts';
+import { newestActiveFirst } from '@/release/domain/execution/order.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 
 export interface ReleaseRequest {
@@ -27,29 +32,32 @@ export async function prepareRelease(
 	return { plan, prepared };
 }
 
+const storedDocuments = mutableStruct({ results: mutableArray(mutableStruct({ document: Schema.String })) });
+
 export async function executions(api: Api): Promise<Execution[]> {
 	const listed = await api('/api/executions');
-	if (!Array.isArray(listed.body)) throw new Error('Expected an execution list');
-	return listed.body.map(decodeExecutionV1);
+	if (listed.status !== 200) throw new Error(`Expected an execution list, got ${listed.status}`);
+	const stored = decodeSync(storedDocuments, await api.world.db.prepare('SELECT document FROM executions').all());
+	return stored.results.map(row => decodeExecutionV1(JSON.parse(row.document))).sort(newestActiveFirst);
 }
 
-export function promotionsOf<T extends { operation: string }>(listed: T[]): T[] {
-	return listed.filter(execution => execution.operation === 'promote');
+export function releasesOf<T extends { operation: string }>(listed: T[]): T[] {
+	return listed.filter(execution => execution.operation === releaseOperation);
 }
 
-export async function promotions(api: Api): Promise<Execution[]> {
-	return promotionsOf(await executions(api));
+export async function releaseExecutions(api: Api): Promise<Execution[]> {
+	return releasesOf(await executions(api));
 }
 
-export async function only(api: Api, operation: string): Promise<Execution> {
+export async function only(api: Api, operation: Operation): Promise<Execution> {
 	return one((await executions(api)).filter(execution => execution.operation === operation), `${operation} execution`);
 }
 
-export async function approvePromotion(
+export async function approveRelease(
 	api: Api,
 	sourceSha: string,
-): Promise<{ promotion: Execution; approved: Reply }> {
-	const promotion = await only(api, 'promote');
-	const approved = await api('/api/executions/approve', { id: promotion.id, sourceSha });
-	return { promotion, approved };
+): Promise<{ releaseExecution: Execution; approved: Reply }> {
+	const releaseExecution = await only(api, releaseOperation);
+	const approved = await api('/api/executions/publish', { id: releaseExecution.id, sourceSha });
+	return { releaseExecution, approved };
 }

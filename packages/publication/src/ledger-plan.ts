@@ -1,4 +1,6 @@
 import type { Configuration } from '@/domain/configuration/schema.ts';
+import { settledStates } from '@/domain/execution-state-groups.ts';
+import type { ExecutionState } from '@/domain/execution-states.ts';
 import type { Inventory, Package } from '@/domain/inventory.ts';
 import {
 	matchesPackage,
@@ -8,23 +10,25 @@ import {
 	selectorKey,
 } from '@/domain/package-identity.ts';
 import { publishable } from '@/domain/package-publication.ts';
+import type { LedgerManager } from '@/domain/publication-ledger-protocol.ts';
+import { ledgerManagers } from '@/domain/publication-ledger-protocol.ts';
 import { purl } from '@/domain/purl/index.ts';
-import { isPrerelease, semVer } from '@/domain/version.ts';
+import { isPrerelease } from '@/domain/semver.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
+import { semVer } from '@/domain/version.ts';
 import { decodeSync } from '@/kernel/schema/structs.ts';
-import type { LedgerManager } from '@/publication/contract.ts';
-import { ledgerManagers } from '@/publication/contract.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import type { Ledger, LedgerRecord } from '@/publication/ledger.ts';
-import { availability, label, released } from '@/publication/ledger.ts';
-import type { Publication } from '@/publication/publication.ts';
+import { availability, label, released, runHolder } from '@/publication/ledger.ts';
 
 const dependencyPoll = 30_000;
 
 export interface LedgerExecution {
 	readonly id: string;
 	readonly repositoryId: number;
-	readonly stream: string;
+	readonly stream: StreamName;
 	readonly sourceSha: string;
-	readonly state: string;
+	readonly state: ExecutionState;
 	readonly runId?: number;
 	readonly runAttempt?: number;
 	readonly configuration: Configuration;
@@ -39,7 +43,7 @@ export type Blocker =
 export function planLedger(execution: LedgerExecution, inventory: Inventory, version: string): Ledger {
 	const stream = execution.configuration.streams[execution.stream];
 	const selected = execution.workflow?.publications ?? stream?.packages ?? [];
-	const required = execution.workflow?.publications ?? stream?.required ?? [];
+	const required = execution.workflow?.publications ?? stream?.mustPublish ?? [];
 	const packages = inventory.packages;
 	const order = inventory.publicationOrder;
 	const rank = (id: string) => order.includes(id) ? order.indexOf(id) : order.length;
@@ -65,7 +69,7 @@ export function planLedger(execution: LedgerExecution, inventory: Inventory, ver
 			...(pkg.generated ? { generated: true } : {}),
 			...(pkg.manager === 'npm' && stream
 				? {
-					channel: isPrerelease(decodeSync(semVer, version)) ? stream.channels.prerelease : stream.channels.stable,
+					distTag: isPrerelease(decodeSync(semVer, version)) ? stream.distTags.prerelease : stream.distTags.stable,
 				}
 				: {}),
 			status: { state: 'planned' as const },
@@ -91,7 +95,7 @@ export function publicationDeadlock(
 		if (ledger.sourceSha !== current.sourceSha) continue;
 		const execution = active.get(ledger.executionId);
 		if (!execution?.runId) continue;
-		const holder = `${execution.runId}:${execution.runAttempt ?? 1}`;
+		const holder = runHolder(execution.runId, execution.runAttempt ?? 1);
 		for (const record of ledger.records) {
 			if (availability(record, holder, now).kind !== 'open') continue;
 			const blocker = dependencyBlocker(execution, record, holder, ledgers, executions, now);
@@ -117,8 +121,7 @@ export function dependencyBlocker(
 	executions: readonly LedgerExecution[],
 	now: number,
 ): Blocker | undefined {
-	const live = (id: string) =>
-		executions.some(other => other.id === id && !['succeeded', 'cancelled', 'failed'].includes(other.state));
+	const live = (id: string) => executions.some(other => other.id === id && !settledStates.includes(other.state));
 	for (const dependency of record.dependencies) {
 		const records = ledgers.filter(other => other.sourceSha === execution.sourceSha).flatMap(other =>
 			other.records.filter(candidate => candidate.id === dependency).map(candidate => ({ other, candidate }))

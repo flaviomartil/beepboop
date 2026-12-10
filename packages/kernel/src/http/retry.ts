@@ -3,7 +3,7 @@ import { Context, Effect, Schedule } from 'effect';
 export const ioConcurrency = 8;
 
 export const TransientBackoff = Context.Reference<(delay: number) => Schedule.Schedule<unknown>>(
-	'beepboop/runtime/TransientBackoff',
+	'beepboopbot/kernel/TransientBackoff',
 	{ defaultValue: () => delay => Schedule.exponential(delay) },
 );
 

@@ -1,29 +1,29 @@
 import type { WebAuthnCredential } from '@simplewebauthn/server';
 import { Effect, Schema } from 'effect';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import { decodeSync, mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
-import type { Sql, SqlDatabase, SqlResult } from '@/persistence/d1/database';
-import { replaceDocument, sql } from '@/persistence/d1/database';
-import { documentRow } from '@/persistence/d1/document-row';
+import type { Sql, SqlDatabase, SqlResult } from '@/persistence/d1/database.ts';
+import { replaceDocument, sql } from '@/persistence/d1/database.ts';
+import { documentRow } from '@/persistence/d1/document-row.ts';
 
-export interface SavedCredential {
+export interface SavedAuthenticator {
 	label?: string;
 	id: string;
 	publicKey: string;
 	counter: number;
 	transports?: WebAuthnCredential['transports'];
 }
-const savedCredential: Schema.Codec<SavedCredential, unknown> = mutableStruct({
+const savedAuthenticator: Schema.Codec<SavedAuthenticator, unknown> = mutableStruct({
 	label: Schema.optional(Schema.String),
 	id: Schema.String,
 	publicKey: Schema.String,
 	counter: Schema.Finite,
 	transports: Schema.optional(mutableArray(Schema.String)),
 });
-export interface StoredCredential {
+export interface StoredAuthenticator {
 	document: string;
-	credential: SavedCredential;
+	authenticator: SavedAuthenticator;
 }
 type Written = Effect.Effect<SqlResult, DomainError>;
 
@@ -32,32 +32,37 @@ export class AuthenticatorStore {
 	constructor(db: SqlDatabase | Sql) {
 		this.sql = sql(db);
 	}
-	saved(subject: string): Effect.Effect<StoredCredential[], DomainError> {
+	saved(subject: string): Effect.Effect<StoredAuthenticator[], DomainError> {
 		return this.sql.all('SELECT document FROM authenticators WHERE subject=?', subject).pipe(
 			Effect.flatMap(rows =>
 				fromSync(() =>
 					rows.map(row => {
 						const { document } = decodeSync(documentRow, row);
-						return { document, credential: decodeSync(savedCredential, JSON.parse(document)) };
+						return { document, authenticator: decodeSync(savedAuthenticator, JSON.parse(document)) };
 					})
 				)
 			),
 		);
 	}
-	enrollInitial(id: string, subject: string, document: string): Written {
+	enrollInitial(subject: string, authenticator: SavedAuthenticator): Written {
 		return this.sql.run(
 			'INSERT INTO authenticators(id,subject,document) SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM authenticators WHERE subject=?)',
-			id,
+			authenticator.id,
 			subject,
-			document,
+			JSON.stringify(authenticator),
 			subject,
 		);
 	}
-	enroll(id: string, subject: string, document: string): Written {
-		return this.sql.run('INSERT INTO authenticators(id,subject,document) VALUES(?,?,?)', id, subject, document);
+	enroll(subject: string, authenticator: SavedAuthenticator): Written {
+		return this.sql.run(
+			'INSERT INTO authenticators(id,subject,document) VALUES(?,?,?)',
+			authenticator.id,
+			subject,
+			JSON.stringify(authenticator),
+		);
 	}
-	replace(id: string, document: string, next: SavedCredential): Written {
-		return replaceDocument(this.sql, 'authenticators', 'id', id, document, next);
+	replace(id: string, document: string, next: SavedAuthenticator): Written {
+		return replaceDocument(this.sql, 'authenticators', id, document, next);
 	}
 	remove(subject: string, id: string): Written {
 		return this.sql.run(

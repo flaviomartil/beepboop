@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tokenHost, tokenRequest } from '@root/test/support/actions.ts';
 import { withConsoleLog, withEnvironment } from '@root/test/support/process.ts';
-import type { RunIdentity, World } from '@root/test/support/world.ts';
+import type { FakeWorkflowRunIdentity, World } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
 import type { Invalid } from '@/actions/protocol.ts';
 import { call } from '@/actions/session.ts';
@@ -17,11 +17,12 @@ export interface Publishing {
 	provenance?: boolean;
 	tarballs?: string;
 	exists?: Runner<Invalid>['exists'];
+	answer?: (path: `/api/workflow/${string}`, value: unknown) => unknown;
 }
 
 export async function withIdentity<A>(
 	world: World,
-	identity: RunIdentity,
+	identity: FakeWorkflowRunIdentity,
 	work: () => Promise<A>,
 	variables: Record<string, string> = {},
 ): Promise<A> {
@@ -33,14 +34,20 @@ export function workflowCall(world: World, path: `/api/workflow/${string}`, body
 	return call(new URL(world.env.APPLICATION_ORIGIN), path, body);
 }
 
-export async function publishWith(world: World, identity: RunIdentity, executionId: string, options: Publishing) {
+export async function publishWith(
+	world: World,
+	identity: FakeWorkflowRunIdentity,
+	executionId: string,
+	options: Publishing,
+) {
 	const logs: string[] = [];
 	const runner: Runner<Invalid> = {
 		executionId,
 		credentials: options.credentials ?? {},
 		provenance: options.provenance === true,
 		...(options.tarballs ? { tarballs: options.tarballs } : {}),
-		call: (path, body) => workflowCall(world, path, body),
+		call: (path, body) =>
+			workflowCall(world, path, body).pipe(Effect.map(value => options.answer ? options.answer(path, value) : value)),
 		run: options.run,
 		sleep: milliseconds => Effect.sync(() => world.advance(milliseconds)),
 		exists: options.exists ?? (() => false),

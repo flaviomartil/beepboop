@@ -8,8 +8,7 @@ inputs:
     description: Execution ID from dispatch or the begin action
     required: false
   service:
-    description: Release automation service origin
-    default: https://beepboop.kjanat.dev
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
 outputs:
   execution-id:
     description: Beepboop execution that owns this draft
@@ -27,7 +26,7 @@ runs:
       id: begin
       uses: $/packages/actions/actions/begin
       with:
-        execution-id: ${{ inputs.execution-id || env.BEEPBOOP_EXECUTION_ID }}
+        execution-id: ${{ inputs.execution-id }}
         service: ${{ inputs.service }}
     - name: Get a repository token
       id: token
@@ -42,6 +41,6 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token || steps.token.outputs.token }}
-        DRAFT_ID: ${{ fromJSON(steps.begin.outputs.context).draftRelease.id }}
-        DRAFT_TAG: ${{ fromJSON(steps.begin.outputs.context).draftRelease.tag }}
+        DRAFT_RELEASE_ID: ${{ fromJSON(steps.begin.outputs.context).draftRelease.id }}
+        DRAFT_RELEASE_TAG: ${{ fromJSON(steps.begin.outputs.context).draftRelease.tag }}
       run: bash "${GITHUB_ACTION_PATH}/draft.sh"

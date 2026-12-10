@@ -1,13 +1,13 @@
 import { expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import { binaryCandidates, goMainSources, unixDependencies } from '@/discovery/analysis/binary-candidates.ts';
-import { unsettableVersion } from '@/discovery/analysis/go-version.ts';
-import { discover } from '@/discovery/discover.ts';
+import { binaryCandidates, goMainSources, unixDependencies } from '@/discovery/domain/analysis/binary-candidates.ts';
+import { unsettableVersion } from '@/discovery/domain/analysis/go-version.ts';
+import { discover } from '@/discovery/domain/discover.ts';
 import { buildSnapshot } from '@/discovery/snapshot/builder.ts';
 import type { BinaryBuild, BinaryCandidate, VersionDeclaration } from '@/domain/binary-platforms.ts';
 import { candidateOf, leftOut, supportedTargets, unconfigured } from '@/domain/binary-platforms.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import { binaryRelease } from '@/setup/suggest.ts';
 
 function snapshot(files: Record<string, string>, extra: string[] = []): Snapshot {

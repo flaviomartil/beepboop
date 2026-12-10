@@ -2,14 +2,15 @@ import { Effect } from 'effect';
 import { operations } from '@/domain/configuration/schema.ts';
 import type { Inventory, Package } from '@/domain/inventory.ts';
 import { matchesPackage } from '@/domain/package-identity.ts';
+import { blocking } from '@/domain/problems/diagnostics.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import { compareVersions } from '@/domain/semver.ts';
 import type { VersionRequest } from '@/domain/version-request.ts';
 import { nextVersion } from '@/domain/version-request.ts';
 import { tagPrefix } from '@/domain/version-tags.ts';
+import { workflowPath } from '@/domain/workflow-path.ts';
 import { distinct } from '@/kernel/collections/distinct.ts';
-import { blocking } from '@/kernel/errors/diagnostics.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
 import type { Stream } from '@/release/domain/execution/types.ts';
 
 export function releasedVersion(pkg: Package): string | undefined {
@@ -78,7 +79,7 @@ export function recommendedVersion(packages: Package[]): Effect.Effect<string | 
 
 export function unreleasedManifestVersion(packages: Package[]): string | undefined {
 	// Tags record releases already made; they cannot carry the version being
-	// prepared in manifests. In a mixed stream those tags land during promotion.
+	// prepared in manifests. In a mixed stream those tags land during the release.
 	const manifests = unique(packages.filter(pkg => tagPrefix(pkg.versionSource) === undefined).map(pkg => pkg.version));
 	const [manifest] = manifests;
 	if (manifests.length !== 1 || manifest === undefined || !packages.length) return undefined;
@@ -97,10 +98,10 @@ export function releasePaths(packages: Package[], stream: Stream): ReadonlySet<s
 		...packages.filter(pkg => !stream.packages || stream.packages.some(reference => matchesPackage(reference, pkg)))
 			.flatMap(pkg => [
 				pkg.manifest,
-				...(tagPrefix(pkg.versionSource) === undefined ? pkg.versionSource.split('#', 1) : []),
+				...(pkg.versionSource.kind === 'file' ? [pkg.versionSource.file] : []),
 			]),
 		...(stream.versionFiles ?? []).map(rule => rule.path),
-		...[...operations(stream).values()].map(binding => `.github/workflows/${binding.file}`),
+		...[...operations(stream).values()].map(binding => workflowPath(binding.file)),
 	]);
 }
 

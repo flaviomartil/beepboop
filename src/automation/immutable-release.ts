@@ -1,7 +1,7 @@
 import { Effect, Schema } from 'effect';
-import type { RepositoryGateway } from '@/automation/gateway.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import type { RepositoryGateway } from '@/github/repository-gateway.ts';
 import { mutableStruct } from '@/kernel/schema/structs.ts';
 
 export const immutableReleaseSettingsSchema = Schema.NullOr(mutableStruct({ enabled: Schema.Boolean }));

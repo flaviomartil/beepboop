@@ -5,9 +5,13 @@ import { bearer } from '@root/test/support/http.ts';
 import { editableConfiguration, widget } from '@root/test/support/repositories.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
-import { Cause, Effect, Exit } from 'effect';
+import { Cause, Effect, Exit, Schema } from 'effect';
+import type { RunIdentity } from '@/auth/actions-oidc.ts';
 import { deliverCredentials } from '@/credentials/http/credentials.ts';
-import { DomainError, errorEnvelope } from '@/kernel/errors/domain-error.ts';
+import { triageOperation } from '@/credentials/triage.ts';
+import { GrantSelection } from '@/domain/credential-grants.ts';
+import { DomainError, errorEnvelope } from '@/domain/problems/domain-error.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
 import { decodeSync } from '@/kernel/schema/structs.ts';
 
 let world: World;
@@ -19,7 +23,7 @@ function refusal(response: Reply): [number, string] {
 	return [response.status, decodeSync(errorEnvelope, response.body).error];
 }
 
-test('credential endpoints refuse unknown names and grants and serve a namespaced alias', async () => {
+test('credential endpoints refuse unknown aliases and grants and serve a namespaced alias', async () => {
 	const repository = widget(world.github);
 	const configuration = editableConfiguration();
 	world.npm.publish('widget', '1.0.0');
@@ -32,7 +36,7 @@ test('credential endpoints refuse unknown names and grants and serve a namespace
 	const api = bearer(world, await world.cliSession());
 	expect((await api('/api/repositories/discover', { repository: repository.name })).status).toBe(200);
 	const elevated = async (path: string, body: Record<string, unknown>) => {
-		await world.db.prepare('DELETE FROM sessions WHERE id=?').bind('proof').run();
+		await world.db.prepare('DELETE FROM ephemeral_documents WHERE id=?').bind('proof').run();
 		await world.elevate();
 		return api(path, { ...body, proof: 'proof' });
 	};
@@ -40,25 +44,28 @@ test('credential endpoints refuse unknown names and grants and serve a namespace
 		alias: 'github:user:beepboop-by-kjanat',
 		repositoryId: repository.id,
 		stream: 'main',
-		operation: 'promote',
+		operation: releaseOperation,
 		delivery: 'runtime',
 	};
-	const missing: [number, string] = [404, 'No stored value under this name'];
+	const missing: [number, string] = [404, 'No stored value under this credential alias'];
 
 	expect(refusal(await elevated('/api/credentials/reveal', { alias: 'github:user:beepboop-by-kjanat' }))).toEqual(
 		missing,
 	);
-	expect(refusal(await elevated('/api/credentials/sync', { alias: 'github:user:beepboop-by-kjanat' }))).toEqual(
-		missing,
-	);
+	expect(refusal(await elevated('/api/credentials/deliver-secrets', { alias: 'github:user:beepboop-by-kjanat' })))
+		.toEqual(
+			missing,
+		);
 	expect(refusal(await elevated('/api/credentials/grant', { selection }))).toEqual([
 		422,
-		'Store a value under this name before granting access',
+		'Store a value under this credential alias before granting access',
 	]);
-	expect(refusal(await elevated('/api/credentials/revoke', { grantId: 'missing' }))).toEqual([404, 'Unknown grant']);
+	expect(refusal(await elevated('/api/grants/revoke', { grantId: 'missing' }))).toEqual([404, 'Unknown grant']);
 	expect(refusal(await elevated('/api/credentials/grant', { selection: { ...selection, repositoryId: 999 } })))
 		.toEqual([404, 'Repository is not enrolled']);
-	expect(await world.db.prepare('SELECT id FROM sessions WHERE id=?').bind('proof').first()).toEqual({ id: 'proof' });
+	expect(await world.db.prepare('SELECT id FROM ephemeral_documents WHERE id=?').bind('proof').first()).toEqual({
+		id: 'proof',
+	});
 
 	expect(
 		(await elevated('/api/credentials/replace', { alias: 'github:user:beepboop-by-kjanat', value: 'secret' })).body,
@@ -77,10 +84,11 @@ test('credential endpoints refuse unknown names and grants and serve a namespace
 		version: 1,
 	});
 	expect((await elevated('/api/credentials/grant', { selection })).body).toEqual({ granted: true });
-	expect((await elevated('/api/credentials/sync', { alias: 'github:user:beepboop-by-kjanat' })).body).toEqual([]);
+	expect((await elevated('/api/credentials/deliver-secrets', { alias: 'github:user:beepboop-by-kjanat' })).body)
+		.toEqual([]);
 	const listed = await api('/api/credentials');
 	expect(listed.body).toMatchObject({
-		credentials: [{ alias: 'github:user:beepboop-by-kjanat', version: 1, active: 1 }],
+		credentials: [{ alias: 'github:user:beepboop-by-kjanat', version: 1, active: true }],
 		grants: [{ alias: 'github:user:beepboop-by-kjanat', repositoryId: repository.id, delivery: 'runtime' }],
 		deliveries: [],
 	});
@@ -95,31 +103,38 @@ test('workflow credential delivery refuses an alias the stream does not request 
 				return `${alias}-value`;
 			}),
 	};
-	const run = {
+	const run: RunIdentity = {
 		repositoryId: 42,
 		repository: 'octo/widget',
+		ownerId: 7,
+		actorId: 7,
+		runId: 7,
+		runAttempt: 1,
+		sha: 'a'.repeat(40),
+		workflowSha: 'a'.repeat(40),
+		reusableWorkflowSha: null,
 		ref: 'refs/heads/main',
 		workflowRef: 'octo/widget/.github/workflows/release.yml@refs/heads/main',
-		runId: 7,
-		attempt: 1,
+		deploymentEnvironment: null,
+		event: 'workflow_dispatch',
 	};
 	expect(
 		await Effect.runPromise(
-			deliverCredentials(vault, { allowed: ['npm-token'], aliases: ['npm-token'], operation: 'promote', run }),
+			deliverCredentials(vault, { allowed: ['npm-token'], aliases: ['npm-token'], operation: releaseOperation, run }),
 		),
 	).toEqual({ 'npm-token': 'npm-token-value' });
 	const exit = await Effect.runPromiseExit(
 		deliverCredentials(vault, {
 			allowed: ['npm-token'],
 			aliases: ['npm-token', 'cargo-token'],
-			operation: 'promote',
+			operation: releaseOperation,
 			run,
 		}),
 	);
 	const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined;
 	expect(error instanceof DomainError ? [error.problem.code, error.message] : error).toEqual([
 		'forbidden',
-		'Alias not requested by the stream',
+		'Credential alias not requested by the stream',
 	]);
 	expect(read).toEqual(['npm-token', 'npm-token']);
 });
@@ -145,7 +160,7 @@ test('triage delivers only its granted credential to the configured default-bran
 	expect((await api('/api/repositories/discover', { repository: repository.name })).status).toBe(200);
 
 	const elevated = async (path: string, body: Record<string, unknown>) => {
-		await world.db.prepare('DELETE FROM sessions WHERE id=?').bind('proof').run();
+		await world.db.prepare('DELETE FROM ephemeral_documents WHERE id=?').bind('proof').run();
 		await world.elevate();
 		return api(path, { ...body, proof: 'proof' });
 	};
@@ -161,7 +176,15 @@ test('triage delivers only its granted credential to the configured default-bran
 	for (const [alias] of credentials) {
 		expect(
 			(await elevated('/api/credentials/grant', {
-				selection: { alias, repositoryId: repository.id, stream: 'main', operation: 'triage', delivery: 'runtime' },
+				selection: {
+					...Schema.decodeUnknownSync(GrantSelection)({
+						alias,
+						stream: 'main',
+						operation: triageOperation,
+						delivery: 'runtime',
+					}),
+					repositoryId: repository.id,
+				},
 			})).body,
 		).toEqual({ granted: true });
 	}

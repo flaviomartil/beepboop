@@ -2,11 +2,8 @@
 	"streams": {
 		"main": {
 			"versionScope": "one-for-stream",
-			"prepare": {
-				"version": "manual"
-			},
 			"concurrency": "queue",
-			"channels": {
+			"distTags": {
 				"stable": "latest",
 				"prerelease": "next"
 			}

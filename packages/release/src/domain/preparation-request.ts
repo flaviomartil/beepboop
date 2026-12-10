@@ -1,7 +1,5 @@
 import type { Edit, Snapshot } from '@/domain/inventory.ts';
-import type { Execution } from '@/release/domain/execution/types.ts';
-
-export type Preparation = NonNullable<Execution['prepared']> | NonNullable<Execution['managed']>;
+import type { Execution, Preparation } from '@/release/domain/execution/types.ts';
 
 export interface PreparationDraft {
 	readonly branch: string;
@@ -40,7 +38,7 @@ export type PreparationRequest =
 	};
 
 export function landsByCommit(execution: Execution): boolean {
-	return execution.configuration.streams[execution.stream]?.prepare.bump === 'commit';
+	return execution.configuration.streams[execution.stream]?.prepare.versionLands === 'via-direct-commit';
 }
 
 export function versionMessage(execution: Execution): string {

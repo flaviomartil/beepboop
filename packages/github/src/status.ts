@@ -1,13 +1,13 @@
 import { Effect, Option, Schema } from 'effect';
-import { fromPromise, toDomainError } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { decode } from '@/domain/parsing/schema-result.ts';
+import { fromPromise, toDomainError } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import { responseJson } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
-import { decode } from '@/kernel/schema/result.ts';
 import { looseStruct, mutableArray, safeDecode } from '@/kernel/schema/structs.ts';
 import { listed } from '@/kernel/text/listing.ts';
 
-export interface GitHubOutage {
+export interface GitHubStatusPageOutage {
 	description: string;
 	incidents: { name: string; status: string; url: string }[];
 	components: { name: string; status: string }[];
@@ -15,41 +15,44 @@ export interface GitHubOutage {
 	source: string;
 }
 
-const page = 'https://github-up.kjanat.dev';
-const source = 'https://www.githubstatus.com';
+export const githubStatusPageOrigin = 'https://www.githubstatus.com';
+const githubStatusPageSummaryUrl = `${githubStatusPageOrigin}/api/v2/summary.json`;
 
-const statusSummary = looseStruct({
+export interface GitHubStatusPagePolicy {
+	readonly reliedOnComponents: ReadonlySet<string>;
+	readonly outagePage: string;
+}
+
+const githubStatusPageSummary = looseStruct({
 	components: mutableArray(looseStruct({ name: Schema.String, status: Schema.String, group: Schema.Boolean })),
 	incidents: mutableArray(looseStruct({ name: Schema.String, status: Schema.String, shortlink: Schema.String })),
 });
 
-export function fetchOutage(transport: Fetcher): Effect.Effect<GitHubOutage | undefined, DomainError> {
-	return fromPromise(signal => transport('https://www.githubstatus.com/api/v2/summary.json', { signal })).pipe(
+export function fetchGitHubStatusPageOutage(
+	transport: Fetcher,
+	policy: GitHubStatusPagePolicy,
+): Effect.Effect<GitHubStatusPageOutage | undefined, DomainError> {
+	return fromPromise(signal => transport(githubStatusPageSummaryUrl, { signal })).pipe(
 		Effect.flatMap(response => responseJson(response).pipe(Effect.mapError(toDomainError))),
-		Effect.flatMap(value => Effect.fromResult(decode(statusSummary, value))),
+		Effect.flatMap(value => Effect.fromResult(decode(githubStatusPageSummary, value))),
 		Effect.timeoutOption('3 seconds'),
 		Effect.map(Option.getOrUndefined),
-		Effect.map(result => result ? outageFrom(result) : undefined),
+		Effect.map(result => result ? outageFromGitHubStatusPage(result, policy) : undefined),
 	);
 }
 
-const reliedOn: ReadonlySet<string> = new Set([
-	'Git Operations',
-	'API Requests',
-	'Webhooks',
-	'Pull Requests',
-	'Actions',
-	'Packages',
-	'Pages',
-]);
 const scoped = looseStruct({ components: Schema.optional(mutableArray(looseStruct({ name: Schema.String }))) });
 
-export interface StatusSummary {
+export interface GitHubStatusPageSummary {
 	components: readonly { name: string; status: string; group: boolean }[];
 	incidents: readonly { name: string; status: string; shortlink: string }[];
 }
 
-export function outageFrom(summary: StatusSummary): GitHubOutage | undefined {
+export function outageFromGitHubStatusPage(
+	summary: GitHubStatusPageSummary,
+	policy: GitHubStatusPagePolicy,
+): GitHubStatusPageOutage | undefined {
+	const reliedOn = policy.reliedOnComponents;
 	const components = summary.components
 		.filter(component => !component.group && component.status !== 'operational' && reliedOn.has(component.name))
 		.map(component => ({ name: component.name, status: component.status.replaceAll('_', ' ') }));
@@ -73,12 +76,12 @@ export function outageFrom(summary: StatusSummary): GitHubOutage | undefined {
 			url: incident.shortlink,
 		})),
 		components,
-		page,
-		source,
+		page: policy.outagePage,
+		source: githubStatusPageOrigin,
 	};
 }
 
-export function outageLine(outage: GitHubOutage): string {
+export function outageLine(outage: GitHubStatusPageOutage): string {
 	const parts = [
 		...outage.incidents.map(incident => `${incident.name} (${incident.status})`),
 		...(outage.components.length

@@ -3,7 +3,7 @@ import { Effect, Schema } from 'effect';
 import { compile } from 'json-schema-to-typescript';
 import { parseTypeDefinition } from '@/domain/purl/definition.ts';
 import { mutableRecord } from '@/kernel/schema/structs.ts';
-import { definitionFiles } from '@/tooling/purl/definition-files';
+import { definitionFiles } from '@/tooling/purl/definition-files.ts';
 import {
 	attemptPromise,
 	checkArguments,
@@ -14,7 +14,7 @@ import {
 	readText,
 	refuse,
 	ToolFailure,
-} from '@/tooling/runtime';
+} from '@/tooling/runtime.ts';
 
 const root = resolve(import.meta.dir, '../../../packages/domain/src/purl');
 const banner =

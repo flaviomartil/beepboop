@@ -4,9 +4,10 @@ import { botLogin, ownerId, ownerLogin } from '@root/test/support/github.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { Automation } from '@/automation/service';
+import { Automation } from '@/automation/service.ts';
+import type { Permissions } from '@/github/app.ts';
 import { isolateGitHubApp } from '@/github/app.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
 
 let world: World;
 let repository: Repository;
@@ -140,7 +141,9 @@ test('tokens minted for a workflow run are never reused', async () => {
 	const mark = world.network.mark();
 	const mint = () =>
 		world.run(
-			Automation.use(service => service.gateway.mintToken(repository.name, repository.id, { contents: 'read' })),
+			Automation.use(service =>
+				service.gateway.freshInstallationToken(repository.name, repository.id, { contents: 'read' })
+			),
 		);
 	expect(await mint()).not.toBe(await mint());
 	expect(calls(mark, 'POST', /\/access_tokens$/)).toBe(2);
@@ -165,7 +168,7 @@ test('a cached token that GitHub rejects is replaced by the next request', async
 
 test('permission order does not split the token cache', async () => {
 	const mark = world.network.mark();
-	const issue = (permissions: Record<string, 'read' | 'write'>) =>
+	const issue = (permissions: Permissions) =>
 		world.run(Automation.use(service => service.gateway.token(repository.name, repository.id, permissions)));
 	const first = await issue({ contents: 'read', actions: 'read' });
 	expect(await issue({ actions: 'read', contents: 'read' })).toBe(first);
@@ -275,6 +278,7 @@ test('the installation of the owner is found past the first page', async () => {
 			Array.from({ length: 100 }, (_, index) => ({
 				id: 50_000 + index,
 				account: { id: 90_000 + index, login: `other${index}` },
+				suspended_at: null,
 			})),
 		);
 	});

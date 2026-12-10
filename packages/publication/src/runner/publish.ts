@@ -4,16 +4,24 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Scope } from 'effect';
 import { Data, Effect, Schema } from 'effect';
-import { filled, lacking, licenseFile, readmeFile } from '@/discovery/analysis/metadata-fields.ts';
+import { filled, lacking, licenseFile, readmeFile } from '@/discovery/domain/analysis/metadata-fields.ts';
+import type { LedgerEntry, LedgerPackage } from '@/domain/publication-ledger-protocol.ts';
+import {
+	claimStep,
+	deprecatedLedgerPackageChannel,
+	nextStep,
+	publishRunnerPaths,
+	publishWaitMinutes,
+	releasedState,
+	settledStep,
+} from '@/domain/publication-ledger-protocol.ts';
 import { terminate } from '@/host/process.ts';
 import { mask } from '@/host/workflow-commands.ts';
 import { sha256Hex } from '@/kernel/crypto/sha256.ts';
 import { attemptWith, awaitWith, failWith } from '@/kernel/errors/refusal.ts';
 import type { Contract, Decoded } from '@/kernel/schema/structs.ts';
 import { decodeSync, mutableArray, mutableRecord, mutableStruct } from '@/kernel/schema/structs.ts';
-import type { LedgerEntry, LedgerPackage } from '@/publication/contract.ts';
-import { claimStep, nextStep, publishWaitMinutes, settledStep } from '@/publication/contract.ts';
-import { distributionLicensed, npmManifest, npmMissing, pythonMissing } from '@/publication/runner/metadata.ts';
+import { npmManifest, npmMissing, pythonArchiveLicensed, pythonMissing } from '@/publication/runner/metadata.ts';
 
 export class RunnerFailure extends Data.TaggedError('RunnerFailure')<{ readonly message: string }> {}
 
@@ -56,7 +64,9 @@ const workspacePackers: readonly { readonly lockfiles: readonly string[]; readon
 const packageAttempts = 8;
 
 function sha256(path: string): Effect.Effect<string, RunnerFailure> {
-	return Effect.fromResult(attempt(() => sha256Hex(readFileSync(path))));
+	return Effect.fromResult(attempt(() => readFileSync(path))).pipe(
+		Effect.flatMap(bytes => attemptAsync(() => sha256Hex(bytes))),
+	);
 }
 
 function scratch(name: string): Effect.Effect<string, RunnerFailure, Scope.Scope> {
@@ -192,7 +202,7 @@ function build(
 				files,
 				file =>
 					checked(runner, file.endsWith('.tar.gz') ? ['tar', '-tzf', file] : ['unzip', '-Z1', file], '.').pipe(
-						Effect.map(listing => distributionLicensed(file, listing.split('\n').map(line => line.trim()))),
+						Effect.map(listing => pythonArchiveLicensed(file, listing.split('\n').map(line => line.trim()))),
 					),
 			);
 			return { digest: yield* sha256(sdist), files, missing: pythonMissing(metadata, listings.includes(true)) };
@@ -245,7 +255,7 @@ function publishCommand(
 			...artifact.files,
 			'--access',
 			'public',
-			...(pkg.channel ? ['--tag', pkg.channel] : []),
+			...(pkg.distTag ? ['--tag', pkg.distTag] : []),
 			...(provenance ? ['--provenance'] : []),
 		],
 		cwd: dirname(pkg.manifest),
@@ -274,28 +284,34 @@ function classify(result: Command): Report {
 export function publishPackages<E>(runner: Runner<E>): Effect.Effect<LedgerEntry[], E | RunnerFailure> {
 	const step = <S extends Contract>(path: `/api/workflow/publish/${string}`, schema: S, body: object) =>
 		runner.call(path, { executionId: runner.executionId, ...body }).pipe(
+			Effect.tap(value =>
+				Effect.sync(() => {
+					const deprecated = deprecatedLedgerPackageChannel(value);
+					if (deprecated) runner.log(`::warning::${deprecated}`);
+				})
+			),
 			Effect.flatMap(value =>
 				Effect.fromResult(attempt((): Decoded<S> => decodeSync(schema, value))).pipe(
 					Effect.mapError(() => new RunnerFailure({ message: `Beepboop answered ${path} with an unknown step` })),
 				)
 			),
 		);
-	const next = () => step('/api/workflow/publish/next', nextStep, {});
+	const next = () => step(publishRunnerPaths.next, nextStep, {});
 	const claim = (pkg: LedgerPackage, digest: string) =>
-		step('/api/workflow/publish/claim', claimStep, { purl: pkg.purl, digest });
+		step(publishRunnerPaths.claim, claimStep, { purl: pkg.purl, digest });
 	const report = (pkg: LedgerPackage, outcome: Report) =>
-		step('/api/workflow/publish/report', settledStep, {
+		step(publishRunnerPaths.report, settledStep, {
 			purl: pkg.purl,
 			...outcome,
 			...(outcome.outcome === 'published' ? { moveOn: true } : {}),
 		});
-	const show = (entry: LedgerEntry) => `${entry.state}${entry.error ? ` (${entry.error})` : ''}`;
+	const show = (entry: LedgerEntry) => `${entry.state}${'error' in entry ? ` (${entry.error})` : ''}`;
 	let secrets: Record<string, string> | undefined;
 	const environment = Effect.gen(function*() {
 		if (secrets) return secrets;
 		const aliases = [...new Set(Object.values(runner.credentials))];
 		const granted = aliases.length
-			? yield* runner.call('/api/workflow/credentials', { executionId: runner.executionId, aliases })
+			? yield* runner.call(publishRunnerPaths.credentials, { executionId: runner.executionId, aliases })
 			: {};
 		const values = yield* Effect.fromResult(attempt(() => decodeSync(secretValues, granted)));
 		for (const value of Object.values(values)) yield* mask(value);
@@ -379,7 +395,7 @@ export function publishPackages<E>(runner: Runner<E>): Effect.Effect<LedgerEntry
 }
 
 export function requireAll(entries: LedgerEntry[]): Effect.Effect<void, RunnerFailure> {
-	const missing = entries.filter(entry => entry.required && !['uploaded', 'published', 'reused'].includes(entry.state));
+	const missing = entries.filter(entry => entry.required && !releasedState(entry.state));
 	if (!missing.length) return Effect.void;
 	return fail(
 		`${missing.length} required publication${missing.length === 1 ? '' : 's'} did not publish: ${

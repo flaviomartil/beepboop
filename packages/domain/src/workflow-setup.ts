@@ -1,9 +1,15 @@
 import { Effect, Schema, Struct } from 'effect';
 import { binaries } from '@/domain/binary-platforms.ts';
 import { refPattern, tagPrefixPattern, validRef, validTagPrefix, workflowFilePattern } from '@/domain/catalog.ts';
-import { existingTriggers, existingTriggersDescription, triggersOfExistingTriggers } from '@/domain/setup-terms.ts';
-import { credentialAliasPattern, githubSecretNamePattern } from '@/kernel/schema/ids.ts';
-import type { Decoded, Encoded } from '@/kernel/schema/structs.ts';
+import { credentialAliasPattern, githubSecretNamePattern } from '@/domain/credential-names.ts';
+import {
+	defaultExistingTriggers,
+	existingTriggersDescription,
+	existingTriggersOfLegacyTriggers,
+	existingTriggersSchema,
+	legacyWorkflowTriggers,
+} from '@/domain/setup-terms.ts';
+import type { Encoded } from '@/kernel/schema/structs.ts';
 import {
 	mapped,
 	matchesPattern,
@@ -24,12 +30,11 @@ export const workflowRefSchema = refined(
 	'Invalid workflow ref',
 );
 
-export const workflowTriggers = ['review', 'dispatchOnly', 'preserve'] as const;
 const workflow = strictStruct(
 	mutableStruct({
 		file: Schema.String.check(matchesPattern(workflowFilePattern)),
 		job: Schema.optional(Schema.String),
-		triggers: Schema.Literals(workflowTriggers).pipe(Schema.withDecodingDefault(Effect.succeed('review'))),
+		existingTriggers: existingTriggersSchema.pipe(Schema.withDecodingDefault(Effect.succeed(defaultExistingTriggers))),
 		commands: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(''))),
 		/** Map publication identities to existing step IDs, for accurate outcome reporting. */
 		publicationSteps: mutableRecord(Schema.String, Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
@@ -47,29 +52,31 @@ const workflow = strictStruct(
 		binaries: Schema.optional(binaries),
 	}).fields,
 );
+const workflowSetupFields = Struct.omit(workflow.fields, ['file', 'existingTriggers']);
 export const workflowSetupValue = Schema.toType(strictStruct({
-	...Struct.omit(workflow.fields, ['file', 'triggers']),
-	triggers: Schema.Literals(workflowTriggers),
+	...workflowSetupFields,
+	existingTriggers: existingTriggersSchema,
 }));
 export const workflowSetup = mapped(
 	strictStruct({
-		...Struct.omit(workflow.fields, ['file', 'triggers']),
+		...workflowSetupFields,
 		...{
-			existingTriggers: Schema.optional(existingTriggers).annotate({ description: existingTriggersDescription }),
-			triggers: Schema.optional(Schema.Literals(workflowTriggers)).annotate({ deprecated: true }),
+			existingTriggers: Schema.optional(existingTriggersSchema).annotate({ description: existingTriggersDescription }),
+			triggers: Schema.optional(Schema.Literals(legacyWorkflowTriggers)).annotate({ deprecated: true }),
 		},
 	}),
 	workflowSetupValue,
-	({ existingTriggers: handover, triggers, ...rest }) => ({
+	({ existingTriggers, triggers, ...rest }) => ({
 		...rest,
-		triggers: handover ? triggersOfExistingTriggers[handover] : triggers ?? 'review',
+		existingTriggers: existingTriggers
+			?? (triggers ? existingTriggersOfLegacyTriggers[triggers] : defaultExistingTriggers),
 	}),
 	value => value,
 ).annotate({
 	identifier: 'workflowSetup',
 	description: 'Setup input that generates this workflow file. Change it through a setup update PR.',
 });
-export type WorkflowSetup = Decoded<typeof workflowSetup>;
 export type WorkflowSetupInput = Encoded<typeof workflowSetup>;
-export const actionsRevisionPattern = /^(?:[a-f0-9]{40}|v\d+(?:\.\d+){0,2})$/;
-export const setupWorkflow = workflow;
+export const generatedWorkflow = workflow;
+export const releaseOnlyWorkflowFields = ['tagPrefix', 'binaries'] as const;
+export const generatedPreparationWorkflow = strictStruct(Struct.omit(workflow.fields, releaseOnlyWorkflowFields));

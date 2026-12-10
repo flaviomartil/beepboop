@@ -1,7 +1,7 @@
 import { Effect } from 'effect';
-import { routes } from '@/contract/routes';
+import { routes } from '@/contract/routes.ts';
 import { checkChoices } from '@/domain/release-gates.ts';
-import { api } from '@/ui/browser/api';
+import { api } from '@/ui/browser/api.ts';
 import { oneOf } from '@/ui/browser/dom.ts';
 
 export function chooseChecks(id: string, clicked: string) {

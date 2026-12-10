@@ -3,7 +3,7 @@ import { osc8 } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
 import { destinationLabels, destinationsOf, isManagerName } from '@/domain/catalog.ts';
 
-export type State = 'published' | 'waiting' | 'failed' | 'skipped';
+export type State = 'published' | 'waiting' | 'attention' | 'failed' | 'skipped';
 
 export interface Look {
 	state(state: State, text: string): string;
@@ -17,12 +17,13 @@ export interface Look {
 	note(text: string): string;
 }
 
-const marks: Record<State, string> = { published: '✔', waiting: '◷', failed: '✖', skipped: '○' };
+const marks: Record<State, string> = { published: '✔', waiting: '◷', attention: '▲', failed: '✖', skipped: '○' };
 
 export function look(colors: Colors, hyperlinks: boolean): Look {
 	const tint: Record<State, (text: string) => string> = {
 		published: colors.green,
 		waiting: colors.yellow,
+		attention: colors.magenta,
 		failed: colors.red,
 		skipped: colors.gray,
 	};

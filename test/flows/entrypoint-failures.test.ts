@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { Effect, Exit } from 'effect';
-import { registry } from '@/tooling/cli/registry';
+import { registry } from '@/tooling/cli/registry.ts';
 
 const root = join(import.meta.dir, '../..');
 
@@ -34,8 +34,8 @@ test('action and tooling entrypoints print only the failure message and exit 1',
 		exitOf(['src/tooling/schema/generate.ts', '--bogus']),
 	]);
 	expect(runs).toEqual([
-		{ code: 1, output: 'Unknown integration action\n' },
-		{ code: 1, output: 'RELEASE_CONTEXT is required\n' },
+		{ code: 1, output: 'Unknown Beepboop action mode\n' },
+		{ code: 1, output: 'EXECUTION_CONTEXT is required\n' },
 		{ code: 1, output: 'EXECUTION_ID is required\n' },
 		{ code: 1, output: 'GITHUB_WORKSPACE is required\n' },
 		{ code: 1, output: 'Ref plan required\n' },

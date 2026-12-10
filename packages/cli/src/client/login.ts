@@ -1,12 +1,13 @@
 import type { CLIError } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
-import type { Client } from '@/cli/client/api';
-import { local, localFailure, reached, warnOutage } from '@/cli/client/errors';
-import { parseSession } from '@/cli/client/session-store';
-import { failure, signIn } from '@/cli/render/output';
-import { failureOf, send } from '@/contract/client';
+import { confirmationCode, loginSecret } from '@/auth/session-secrets.ts';
+import type { Client } from '@/cli/client/api.ts';
+import { local, localFailure, reached, warnOutage } from '@/cli/client/errors.ts';
+import { parseSession } from '@/cli/client/session-store.ts';
+import { failure, signIn } from '@/cli/render/output.ts';
+import { failureOf, send } from '@/contract/client.ts';
+import { sha256Hex } from '@/kernel/crypto/sha256.ts';
 import { responseJson } from '@/kernel/http/body.ts';
-import { confirmationCode, loginSecret, sha256Hex } from '@/kernel/schema/ids.ts';
 
 export function login(
 	client: Client,

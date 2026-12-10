@@ -1,7 +1,7 @@
 import { Effect, Layer } from 'effect';
 import { DurableStorage } from '@/persistence/durable/storage.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import { LedgerStore } from '@/publication/ledger/service.ts';
-import type { Publication } from '@/publication/publication.ts';
 import { Keys } from '@/release/adapters/do/keys.ts';
 import { mergePublications } from '@/release/domain/execution/execution.ts';
 import { Executions, RepositoryRevisions } from '@/release/services/coordinator/executions.ts';

@@ -1,15 +1,13 @@
 import { Schema } from 'effect';
-import { decodeRepositoryV1 } from '@/discovery/repositories/codec-v1.ts';
+import { decodeRepositoryDocument } from '@/discovery/adapters/d1/codec-v1.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
-import type { Access } from '@/domain/repository';
-import type { Diagnostic } from '@/kernel/errors/diagnostics.ts';
+import type { Access, Enrollment } from '@/domain/repository.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
 import { decodeSync, mutableStruct } from '@/kernel/schema/structs.ts';
 
 export const repositoryColumns = 'id, name, document, access, suspended_at';
 export const enrollmentColumns = 'id, name, access, suspended_at';
 
-const legacySuspension = 'App access removed or suspended';
 const active: Access = { kind: 'active' };
 
 const accessColumns = Schema.Union([
@@ -32,24 +30,14 @@ export const enrollmentRow = mutableStruct({
 	access: Schema.Unknown,
 	suspended_at: Schema.Unknown,
 });
-export interface Enrollment {
-	id: number;
-	name: string;
-	access: Access;
-}
 
 function accessOf(columns: { access: unknown; suspended_at: unknown }): Access {
 	const parsed = decodeSync(accessColumns, { access: columns.access, suspended_at: columns.suspended_at });
 	return parsed.access === 'suspended' ? { kind: 'suspended', since: parsed.suspended_at } : active;
 }
 
-function current(diagnostic: Diagnostic): boolean {
-	return diagnostic.message !== legacySuspension;
-}
-
 export function decodeRepository(row: RepositoryRow): RepositoryRecord {
-	const stored = decodeRepositoryV1(JSON.parse(row.document));
-	return { ...stored, access: accessOf(row), diagnostics: stored.diagnostics.filter(current) };
+	return { ...decodeRepositoryDocument(row.document), access: accessOf(row) };
 }
 
 export function decodeEnrollment(row: Decoded<typeof enrollmentRow>): Enrollment {

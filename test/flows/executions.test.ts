@@ -1,10 +1,14 @@
 import { expect, setSystemTime, test } from 'bun:test';
 import { MemoryStorage } from '@root/test/support/do-storage.ts';
+import { executionIdOf } from '@root/test/support/execution-ids.ts';
 import { Effect, Exit, Layer } from 'effect';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
 import { ProjectionSink } from '@/persistence/durable/journal.ts';
-import { decodeExecutionV1 } from '@/release/domain/execution/codec-v1.ts';
+import { decodeExecutionV1 } from '@/release/adapters/codecs/execution-v1.ts';
+import { inState } from '@/release/domain/execution/execution.ts';
+import { executionTriggerKey, parseExecutionTrigger } from '@/release/domain/execution/trigger.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 import type { ExecutionCommitted } from '@/release/services/coordinator/executions.ts';
 import { Executions, RepositoryRevisions } from '@/release/services/coordinator/executions.ts';
@@ -25,7 +29,7 @@ function execution(id: string, fields: Partial<Execution> = {}): Execution {
 			version: '1.0.0',
 			configurationSha: 'configuration',
 			sourceSha: 'source',
-			eventId: `manual-${id}`,
+			trigger: parseExecutionTrigger(`manual-${id}`),
 			configuration: {
 				extends: [],
 				managers: ['npm'],
@@ -36,7 +40,7 @@ function execution(id: string, fields: Partial<Execution> = {}): Execution {
 						versioning: 'workspace',
 						concurrency: 'queue',
 						prepare: { version: 'manual' },
-						promote: { approval: 'required' },
+						release: { approval: 'required' },
 						workflows: {},
 						credentials: [],
 						channels: { stable: 'latest', prerelease: 'next' },
@@ -52,8 +56,8 @@ function execution(id: string, fields: Partial<Execution> = {}): Execution {
 			createdAt: 1,
 			updatedAt: 1,
 			state: 'ready',
+			...fields,
 		}),
-		...fields,
 	};
 }
 
@@ -93,7 +97,7 @@ test('putting an execution stamps it, asks for a reconcile within fifteen second
 			yield* executions.onCommitted(listener('first'));
 			yield* executions.onCommitted(listener('second'));
 			yield* executions.put(first);
-			yield* executions.put({ ...first, state: 'running' });
+			yield* executions.put(inState(first, 'running'));
 			return yield* executions.get('a');
 		}),
 	);
@@ -111,7 +115,7 @@ test('putting an execution stamps it, asks for a reconcile within fifteen second
 test('putting a release set member wakes its release workflow once per change and keeps its member list', async () => {
 	const memory = new MemoryStorage();
 	await memory.put('release-wake:p', { members: ['b'], due: 5 });
-	const releaseSet = { preparationId: 'p', group: 'g', required: [], workflowId: 'w' };
+	const releaseSet = { preparationId: executionIdOf('p'), group: 'g', mustPublish: [], workflowId: 'w' };
 	const exit = await run(
 		memory,
 		[],
@@ -138,7 +142,7 @@ test('an execution that moves on drops the reason it carried, and isolating it r
 		Effect.gen(function*() {
 			const executions = yield* Executions;
 			yield* executions.put(execution('a', { state: 'dispatching', reason: 'Waiting for a runner' }));
-			yield* executions.put({ ...(yield* executions.get('a')), state: 'running' });
+			yield* executions.put(inState(yield* executions.get('a'), 'running'));
 			const moved = (yield* executions.get('a')).reason;
 			yield* executions.isolate('a', failure);
 			const isolated = yield* executions.get('a');
@@ -187,9 +191,9 @@ test('reading the journal keeps unreadable executions apart, and getting a missi
 		}),
 	);
 	expect(exit).toEqual(Exit.succeed({
-		readable: ['a'],
+		readable: [executionIdOf('a')],
 		unreadable: ['b'],
-		all: ['a'],
+		all: [executionIdOf('a')],
 		missing: precondition('Unknown execution'),
 	}));
 });
@@ -219,13 +223,13 @@ test('a failing listener fails the put after the commit and stops the listeners 
 
 test('only a succeeded observed run with a waiting operation has continuations, and they need the repository', async () => {
 	const memory = new MemoryStorage();
-	const base = execution('o', { state: 'succeeded', eventId: 'observed:push:1', operation: 'prepare' });
-	const main = base.configuration.streams.main;
+	const base = execution('o', { state: 'succeeded', trigger: { kind: 'observed', runId: 1 }, operation: 'prepare' });
+	const main = base.configuration.streams[defaultStreamName];
 	if (!main) throw new Error('No main stream');
 	const publish = { file: 'publish.yml', inputs: {}, required: true, needs: ['prepare'] };
 	const observed: Execution = {
 		...base,
-		configuration: { ...base.configuration, streams: { main: { ...main, workflows: { publish } } } },
+		configuration: { ...base.configuration, streams: { [defaultStreamName]: { ...main, workflows: { publish } } } },
 	};
 	const exit = await run(
 		memory,
@@ -234,8 +238,8 @@ test('only a succeeded observed run with a waiting operation has continuations, 
 			const executions = yield* Executions;
 			return {
 				pending: yield* executions.pendingContinuations(observed),
-				running: yield* executions.pendingContinuations({ ...observed, state: 'running' }),
-				manual: yield* executions.pendingContinuations({ ...observed, eventId: 'manual-o' }),
+				running: yield* executions.pendingContinuations(inState(observed, 'running')),
+				manual: yield* executions.pendingContinuations({ ...observed, trigger: parseExecutionTrigger('manual-o') }),
 				refused: yield* Effect.flip(executions.continuations(observed)),
 			};
 		}),
@@ -244,6 +248,6 @@ test('only a succeeded observed run with a waiting operation has continuations, 
 		pending: ['publish'],
 		running: [],
 		manual: [],
-		refused: precondition('Repository unavailable while completing observed operation'),
+		refused: precondition('Repository unavailable while completing observed execution'),
 	}));
 });

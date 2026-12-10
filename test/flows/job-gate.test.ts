@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
-import { gateJobs, gateState, workflowJobs } from '@/discovery/workflow-analysis/job-gate.ts';
+import { gateJobs, gateState, workflowJobs } from '@/discovery/domain/workflow-analysis/job-gate.ts';
 import type { RunJob } from '@/github/run-state.ts';
+import { parseGitHubRunConclusion } from '@/github/run-values.ts';
 
 const workflow = `on:
   push:
@@ -59,7 +60,11 @@ function jobs() {
 	return parsed;
 }
 function job(name: string, conclusion: string | null): RunJob {
-	return { name, status: conclusion === null ? 'in_progress' : 'completed', conclusion };
+	return {
+		name,
+		status: conclusion === null ? 'in_progress' : 'completed',
+		conclusion: conclusion === null ? null : parseGitHubRunConclusion(conclusion),
+	};
 }
 const built = [
 	job('Validate version', 'success'),

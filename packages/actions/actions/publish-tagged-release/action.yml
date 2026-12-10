@@ -16,8 +16,7 @@ inputs:
     description: Set Latest explicitly (true or false), or let GitHub decide (auto)
     default: auto
   service:
-    description: Beepboop service origin
-    default: https://beepboop.kjanat.dev
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
 runs:
   using: composite
   steps:

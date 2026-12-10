@@ -28,8 +28,11 @@
 		"@kjanat/dreamcli": "^5.1.0"
 	},
 	"devDependencies": {
+		"@beepboopbot/auth": "workspace:*",
+		"@beepboopbot/contract": "workspace:*",
 		"@beepboopbot/discovery": "workspace:*",
 		"@beepboopbot/domain": "workspace:*",
+		"@beepboopbot/github": "workspace:*",
 		"@beepboopbot/host": "workspace:*",
 		"@beepboopbot/kernel": "workspace:*",
 		"@beepboopbot/notifications": "workspace:*",

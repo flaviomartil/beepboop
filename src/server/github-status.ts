@@ -1,19 +1,32 @@
 import { Effect, Semaphore } from 'effect';
-import { Automation } from '@/automation/service';
-import type { GitHubOutage } from '@/github/status.ts';
-import { fetchOutage } from '@/github/status.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { Automation } from '@/automation/service.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { GitHubStatusPageOutage, GitHubStatusPagePolicy } from '@/github/status.ts';
+import { fetchGitHubStatusPageOutage } from '@/github/status.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
+
+export const beepboopGitHubStatusPolicy: GitHubStatusPagePolicy = {
+	reliedOnComponents: new Set([
+		'Git Operations',
+		'API Requests',
+		'Webhooks',
+		'Pull Requests',
+		'Actions',
+		'Packages',
+		'Pages',
+	]),
+	outagePage: 'https://github-up.kjanat.dev',
+};
 
 interface Snapshot {
 	readonly at: number;
-	readonly outage: GitHubOutage | undefined;
+	readonly outage: GitHubStatusPageOutage | undefined;
 }
 
 const snapshots = new WeakMap<Fetcher, Snapshot>();
 const refreshing = Semaphore.makeUnsafe(1);
 
-export function knownOutage(transport: Fetcher): GitHubOutage | undefined {
+export function knownOutage(transport: Fetcher): GitHubStatusPageOutage | undefined {
 	return snapshots.get(transport)?.outage;
 }
 
@@ -24,15 +37,17 @@ export const refreshOutage: Effect.Effect<void, DomainError, Automation> = Semap
 			const latest = snapshots.get(transport);
 			return latest && clock.currentTimeMillisUnsafe() - latest.at < 60_000
 				? Effect.void
-				: fetchOutage(transport).pipe(Effect.flatMap(outage =>
-					Effect.sync(() => {
-						snapshots.set(transport, { at: clock.currentTimeMillisUnsafe(), outage });
-					})
-				));
+				: fetchGitHubStatusPageOutage(transport, beepboopGitHubStatusPolicy).pipe(
+					Effect.flatMap(outage =>
+						Effect.sync(() => {
+							snapshots.set(transport, { at: clock.currentTimeMillisUnsafe(), outage });
+						})
+					),
+				);
 		})),
 );
 
-export const githubOutage: Effect.Effect<GitHubOutage | undefined, DomainError, Automation> = Effect.flatMap(
+export const githubOutage: Effect.Effect<GitHubStatusPageOutage | undefined, DomainError, Automation> = Effect.flatMap(
 	Automation,
 	({ dependencies: { transport } }) => refreshOutage.pipe(Effect.map(() => knownOutage(transport))),
 );

@@ -1,7 +1,7 @@
 import type { CLIError } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
-import { failure } from '@/cli/render/output';
-import { repositoryReference } from '@/domain/repository-name.ts';
+import { failure } from '@/cli/render/output.ts';
+import { repositoryReference } from '@/github/repository-reference.ts';
 import { git } from '@/host/git.ts';
 
 function checkoutGit(cwd: string, args: string[]): Effect.Effect<string, CLIError> {

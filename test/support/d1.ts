@@ -2,7 +2,7 @@ import type { SQLQueryBindings } from 'bun:sqlite';
 import { Database } from 'bun:sqlite';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { SqlDatabase, SqlResult, SqlStatement } from '@/persistence/d1/database';
+import type { SqlDatabase, SqlResult, SqlStatement } from '@/persistence/d1/database.ts';
 
 export const migrationsDirectory = join(import.meta.dir, '../../packages/persistence/migrations');
 

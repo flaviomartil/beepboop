@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { materialize } from '@root/test/support/actions.ts';
 import { Result } from 'effect';
 import { requestBody } from '@/actions/protocol.ts';
-import { array, record } from '@/kernel/schema/result.ts';
+import { array, record } from '@/domain/parsing/schema-result.ts';
 
 test('distribution protocol preserves binary build artifacts without UTF-8 conversion', () => {
 	const checkout = materialize({ '.gitignore': 'dist/\n', 'action.yml': 'name: Fixture\n' });

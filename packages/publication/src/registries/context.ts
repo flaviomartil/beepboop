@@ -1,5 +1,5 @@
 import type { Effect } from 'effect';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 
 export interface VerificationContext {
 	repository: string;

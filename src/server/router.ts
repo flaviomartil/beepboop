@@ -3,17 +3,18 @@ import schema from '@root/schemas/v1.json' with { type: 'json' };
 import { Effect } from 'effect';
 import { authRoute } from '@/auth/http/dashboard.ts';
 import { AuthPages } from '@/auth/pages.ts';
-import type { Automation, AutomationService } from '@/automation/service';
-import { withAutomation } from '@/automation/service';
-import type { Method, RouteId } from '@/contract/routes';
-import { routeIds, routes } from '@/contract/routes';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { domainError, notFound } from '@/kernel/errors/domain-error.ts';
+import type { Automation, AutomationService } from '@/automation/service.ts';
+import { withAutomation } from '@/automation/service.ts';
+import type { Method, RouteId } from '@/contract/routes.ts';
+import { routeIds, routes } from '@/contract/routes.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { domainError, notFound } from '@/domain/problems/domain-error.ts';
 import { authPages } from '@/server/auth-pages.ts';
-import { endpoints } from '@/server/handlers/index';
-import type { Endpoint } from '@/server/handlers/kit';
-import { readBody } from '@/webhook';
+import { endpoints } from '@/server/handlers/index.ts';
+import type { Endpoint } from '@/server/handlers/kit.ts';
+import { githubWebhook } from '@/server/handlers/webhook.ts';
+import { requestBody } from '@/server/request-body.ts';
 
 interface RawRoute {
 	methods: readonly Method[];
@@ -27,15 +28,17 @@ export const rawRoutes: ReadonlyMap<string, RawRoute> = new Map<string, RawRoute
 	}],
 	['/schema/targets.v1.json', { methods: ['GET'], serve: () => Effect.sync(() => Response.json(targetsSchema)) }],
 	['/schema/v1.json', { methods: ['GET'], serve: () => Effect.sync(() => Response.json(schema)) }],
-	['/webhooks/github', { methods: ['POST'], serve: (request, service) => service.webhook(request) }],
+	['/webhooks/github', { methods: ['POST'], serve: githubWebhook }],
 ]);
 
 const table = new Map<string, Map<Method, RouteId>>();
 for (const id of routeIds) {
-	const { path, method } = routes[id];
-	const methods = table.get(path) ?? new Map<Method, RouteId>();
-	methods.set(method, id);
-	table.set(path, methods);
+	const { path, deprecatedPath, method } = routes[id];
+	for (const served of deprecatedPath ? [path, deprecatedPath] : [path]) {
+		const methods = table.get(served) ?? new Map<Method, RouteId>();
+		methods.set(method, id);
+		table.set(served, methods);
+	}
 }
 
 export function resolve(method: string, path: string): RouteId | undefined {
@@ -48,7 +51,7 @@ function methodNotAllowed(allowed: readonly Method[]) {
 
 function input(request: Request, method: Method): Effect.Effect<unknown, DomainError> {
 	if (method === 'GET') return Effect.sync(() => Object.fromEntries(new URL(request.url).searchParams));
-	return readBody(request).pipe(
+	return requestBody(request).pipe(
 		Effect.flatMap(bytes => fromSync((): unknown => JSON.parse(new TextDecoder().decode(bytes)))),
 	);
 }
@@ -75,8 +78,16 @@ export function dispatch(
 		if (!methods) return yield* notFound('route', 'Not found');
 		const id = resolve(request.method, path);
 		if (!id) return yield* methodNotAllowed([...methods.keys()]);
-		const method = routes[id].method;
+		const route = routes[id];
+		const deprecated = path === route.deprecatedPath;
+		if (deprecated) {
+			yield* Effect.logWarning('route.deprecated').pipe(Effect.annotateLogs({ path, replacement: route.path }));
+		}
 		const endpoint: Pick<Endpoint<never>, 'run'> = endpoints[id];
-		return Response.json(yield* endpoint.run({ request, env, service }, input(request, method)));
+		const body = yield* endpoint.run({ request, env, service }, input(request, route.method));
+		return Response.json(
+			body,
+			deprecated ? { headers: { Deprecation: 'true', Link: `<${route.path}>; rel="successor-version"` } } : undefined,
+		);
 	}));
 }

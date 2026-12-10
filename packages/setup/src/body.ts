@@ -1,47 +1,46 @@
 import type { BinaryBuild, BinaryTarget } from '@/domain/binary-platforms.ts';
 import { failsOn } from '@/domain/binary-platforms.ts';
-import { packageMarkdown } from '@/domain/package-label';
-import { publicationStages } from '@/domain/publication-stages';
-import { onboardingBranch } from '@/domain/setup-branches.ts';
+import { packageMarkdown } from '@/domain/package-label.ts';
+import { isInitialSetupBranch } from '@/domain/setup-branches.ts';
+import type { SetupChoices } from '@/domain/setup-choices-and-requests.ts';
+import { startable } from '@/domain/setup-choices-and-requests.ts';
+import type { SetupPlan } from '@/domain/setup-plan.ts';
+import type { ExistingTriggersChoice } from '@/domain/setup-terms.ts';
 import {
 	alwaysStarted,
-	existingTriggersNames,
 	existingTriggersQuestion,
 	existingTriggersSentences,
-	publishWhenNames,
 	publishWhenQuestion,
 	publishWhenSentences,
 	startFromEffect,
 	startFromQuestion,
 	startFromSentences,
-	versionLandsNames,
 	versionLandsQuestion,
 	versionLandsSentences,
 	versionPrMergeQuestion,
 	versionPrMergeSentences,
-	versionScopeNames,
 	versionScopeSentences,
 } from '@/domain/setup-terms.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
+import { dependencyStages } from '@/kernel/collections/dependency-stages.ts';
 import { listed } from '@/kernel/text/listing.ts';
 import { behaviourChanges, changeDetails } from '@/setup/changes.ts';
-import { startable } from '@/setup/contract.ts';
 import { optionId, selected, setupOptions } from '@/setup/options.ts';
-import type { SetupChoices, SetupOption, SetupPlan, SetupWorkflow, TriggerHandover } from '@/setup/types.ts';
+import type { SetupOption, SetupWorkflow } from '@/setup/types.ts';
 
 function binaryOrigin(build: BinaryBuild): string {
 	return build.toolchain === 'cargo'
 		? `Cargo, \`${build.manifest}\``
 		: `Go, \`${build.package === '.' ? build.module : `${build.module}/${build.package.slice(2)}`}\``;
 }
-function triggerSentence(handover: TriggerHandover | 'new', files: string[]): string {
+function triggerSentence(existingTriggers: ExistingTriggersChoice | 'new', files: string[]): string {
 	const them = files.length === 1 ? 'it' : 'them';
-	return handover === 'new'
+	return existingTriggers === 'new'
 		? `${listed(files)}: this PR creates ${them}, and only Beepboop dispatches ${them}.`
-		: `${listed(files)}, \`existingTriggers: ${existingTriggersNames[handover]}\`: ${
-			existingTriggersSentences[handover]
-		}`;
+		: `${listed(files)}, \`existingTriggers: ${existingTriggers}\`: ${existingTriggersSentences[existingTriggers]}`;
 }
 export const heldNote = 'Beepboop holds its release until the package has them.';
+export const setupEditDelaySeconds = 5;
 const releaseMarker = '<!-- beepboop:release-after-merge -->';
 export function releaseAfterMerge(body: string): boolean {
 	return /^[ \t]*[-*+] \[[xX]\] <!-- beepboop:release-after-merge -->/m.test(body);
@@ -61,14 +60,14 @@ function noteMarkdown(plan: SetupPlan, note: string): string {
 		: mentionFree(note);
 }
 function fixedStream(stream: SetupChoices['streams'][number]): string | undefined {
-	if (!stream.promote) {
+	if (!stream.release) {
 		if (stream.observe?.some(entry => entry.publications.length)) {
-			return `Beepboop observes the existing publishing workflows for \`${stream.name}\`. Their own triggers start releases.`;
+			return `Beepboop observes the existing release workflows for \`${stream.name}\`. Their own triggers start releases.`;
 		}
-		return `\`${stream.name}\` has no publishing workflow, so it has no \`startFrom\`, \`versionLands\` or \`publishWhen\`.`;
+		return `\`${stream.name}\` has no release workflow, so it has no \`startFrom\`, \`versionLands\` or \`publishWhen\`.`;
 	}
 	if (!startable(stream)) {
-		return `\`${stream.name}\` versions each package on its own. Starting a release raises one version for the whole release group, so it offers no \`startFrom\`.`;
+		return `\`${stream.name}\` versions each package on its own. Starting a release raises one version for the whole release stream, so it offers no \`startFrom\`.`;
 	}
 	if (stream.versionSource?.kind === 'tags') {
 		return `\`${stream.name}\` takes its version from \`${stream.versionSource.prefix}\` tags. A started release must publish a version tag with that prefix.`;
@@ -85,26 +84,28 @@ export function setupBody(plan: SetupPlan, context: SetupBodyContext): string {
 	const options = setupOptions(plan);
 	const box = (indent: string, option: SetupOption, label: string) =>
 		`${indent}- [${selected(option, plan.choices) ? 'x' : ' '}] <!-- beepboop:choice:${optionId(option)} --> ${label}`;
-	const handovers = new Map<string, TriggerHandover | 'new'>();
+	const existingTriggersOfFile = new Map<string, ExistingTriggersChoice | 'new'>();
 	const workflow = (binding: SetupWorkflow | undefined) => {
 		if (!binding) return 'none';
 		const existing = plan.workflows.some(evidence => evidence.file === binding.file);
-		handovers.set(binding.file, existing ? binding.triggers : 'new');
+		existingTriggersOfFile.set(binding.file, existing ? binding.existingTriggers : 'new');
 		return `\`${binding.file}\`${binding.job ? ` (job \`${binding.job}\`)` : ''}${existing ? '' : ', new in this PR'}`;
 	};
-	function choiceLines(stream: string): string[] {
+	function choiceLines(stream: StreamName): string[] {
 		const own = options.filter(option => option.stream === stream);
 		const approvals = own.flatMap(option =>
-			option.kind === 'approval'
-				? [box('    ', option, `\`${publishWhenNames[option.value]}\`: ${publishWhenSentences[option.value]}`)]
+			option.kind === 'publishWhen'
+				? [box('    ', option, `\`${option.value}\`: ${publishWhenSentences[option.value]}`)]
 				: []
 		);
 		const starts = own.flatMap(option =>
-			option.kind === 'start' ? [box('    ', option, `\`${option.value}\`: ${startFromSentences[option.value]}`)] : []
+			option.kind === 'startFrom'
+				? [box('    ', option, `\`${option.value}\`: ${startFromSentences[option.value]}`)]
+				: []
 		);
 		const bumps = own.flatMap(option =>
-			option.kind === 'bump'
-				? [box('    ', option, `\`${versionLandsNames[option.value]}\`: ${versionLandsSentences[option.value]}`)]
+			option.kind === 'versionLands'
+				? [box('    ', option, `\`${option.value}\`: ${versionLandsSentences[option.value]}`)]
 				: []
 		);
 		const merges = own.flatMap(option =>
@@ -123,7 +124,7 @@ export function setupBody(plan: SetupPlan, context: SetupBodyContext): string {
 			...(approvals.length ? [`  - \`publishWhen\`: ${publishWhenQuestion}. Tick one.`, ...approvals] : []),
 		];
 	}
-	function binaryLines(stream: string): string[] {
+	function binaryLines(stream: StreamName): string[] {
 		const own = options.filter(option => option.stream === stream);
 		const builds = own.flatMap(option =>
 			option.kind === 'binary'
@@ -131,7 +132,7 @@ export function setupBody(plan: SetupPlan, context: SetupBodyContext): string {
 				: []
 		);
 		if (!builds.length) return [];
-		const release = plan.choices.streams.find(entry => entry.name === stream)?.promote?.binaries;
+		const release = plan.choices.streams.find(entry => entry.name === stream)?.release?.binaries;
 		const failing = (target: BinaryTarget) =>
 			(release?.builds ?? []).flatMap(build => failsOn(plan.binaryCandidates, build, target) ? [build.name] : []);
 		const targets = own.flatMap(option => {
@@ -155,10 +156,10 @@ export function setupBody(plan: SetupPlan, context: SetupBodyContext): string {
 			...(packages.length ? ['  - Packages', ...packages] : []),
 			...(fixed ? [`  - ${fixed}`] : []),
 			...choiceLines(stream.name),
-			`  - \`versionScope: ${versionScopeNames[stream.versioning]}\`: ${versionScopeSentences[stream.versioning]}`,
+			`  - \`versionScope: ${stream.versionScope}\`: ${versionScopeSentences[stream.versionScope]}`,
 			`  - Preparation: ${workflow(stream.prepare)}`,
 			`  - Publication: ${
-				stream.promote ? workflow(stream.promote) : stream.observe?.some(entry => entry.publications.length)
+				stream.release ? workflow(stream.release) : stream.observe?.some(entry => entry.publications.length)
 					? [...new Set(stream.observe.filter(entry => entry.publications.length).map(entry => entry.file))].map(file =>
 						`observes \`${file}\``
 					).join(
@@ -175,12 +176,12 @@ export function setupBody(plan: SetupPlan, context: SetupBodyContext): string {
 					}).join(', ')
 				}: ${workflow(entry)}`
 			),
-			...(stream.needs && Object.keys(stream.needs).length
+			...(stream.publicationNeeds && Object.keys(stream.publicationNeeds).length
 				? [
 					'  - Publication order',
-					...publicationStages(
+					...dependencyStages(
 						[...stream.packages, ...(stream.observe ?? []).flatMap(entry => entry.publications)],
-						stream.needs,
+						stream.publicationNeeds,
 					).map((stage, index) =>
 						`    ${index + 1}. ${stage.length > 1 ? 'In parallel: ' : ''}${stage.map(packageMarkdown).join(', ')}`
 					),
@@ -188,10 +189,12 @@ export function setupBody(plan: SetupPlan, context: SetupBodyContext): string {
 				: []),
 		].join('\n');
 	}).join('\n');
-	const grouped = new Map<TriggerHandover | 'new', string[]>();
-	for (const [file, handover] of handovers) grouped.set(handover, [...(grouped.get(handover) ?? []), `\`${file}\``]);
-	const triggers = [...grouped].map(([handover, files]) => triggerSentence(handover, files));
-	const update = branch !== onboardingBranch;
+	const grouped = new Map<ExistingTriggersChoice | 'new', string[]>();
+	for (const [file, existingTriggers] of existingTriggersOfFile) {
+		grouped.set(existingTriggers, [...(grouped.get(existingTriggers) ?? []), `\`${file}\``]);
+	}
+	const triggers = [...grouped].map(([existingTriggers, files]) => triggerSentence(existingTriggers, files));
+	const update = !isInitialSetupBranch(branch);
 	const changes = update ? behaviourChanges(plan.edits) : [];
 	const held = plan.notes.filter(note => note.endsWith(heldNote));
 	const notes = plan.notes.filter(note => !note.endsWith(heldNote));
@@ -201,12 +204,12 @@ export function setupBody(plan: SetupPlan, context: SetupBodyContext): string {
 		...(changes.length ? [`### What changes\n\n${changes.join('\n')}`] : []),
 		...(held.length ? [`### Held packages\n\n${held.map(note => `- ${noteMarkdown(plan, note)}`).join('\n')}`] : []),
 		'### Choices',
-		'Tick or untick packages to change this proposal. Every ticked package is in `mustPublish`: it must publish for the release to count as successful. Beepboop rebuilds the proposal 5 seconds after the last edit.',
+		`Tick or untick packages to change this proposal. Every ticked package is in \`mustPublish\`: it must publish for the release to count as successful. Beepboop rebuilds the proposal ${setupEditDelaySeconds} seconds after the last edit.`,
 		streams,
 		...(triggers.length ? [`${existingTriggersQuestion}:\n\n${triggers.map(line => `- ${line}`).join('\n')}`] : []),
 		'Change `versionScope`, workflows and `existingTriggers` in Beepboop under Repositories, Edit release setup.',
 		releaseAfterMergeBox(release),
-		...(plan.adoption?.length ? [mentionFree(plan.adoption.join('\n').trimEnd())] : []),
+		...(plan.releasePlanMarkdownLines?.length ? [mentionFree(plan.releasePlanMarkdownLines.join('\n').trimEnd())] : []),
 		...(notes.length ? [notes.map(note => `- ${noteMarkdown(plan, note)}`).join('\n')] : []),
 		...(update && plan.edits.length ? [changeDetails(plan.edits)] : []),
 	];

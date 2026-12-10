@@ -24,6 +24,17 @@ No waste my time and CI on shit.
 
 Please if you see that tests can be faster, proactively clean them up so they run way, way faster thx.
 
+## Vocabulary
+
+Name things with the terms in `docs/ubiquitous-language.md`.
+
+## Compatibility
+
+The CLI and the server ship together. Change contract shapes without fallbacks
+for older CLI builds. Keep decoders for stored data, and keep warned deprecated
+aliases only for configuration keys, CLI flags and commands, action inputs and
+outputs, and routes that users or workflows call.
+
 ## Libraries
 
 Use effect. You think, sleep, breathe effect. If it isn't effect, you faint.

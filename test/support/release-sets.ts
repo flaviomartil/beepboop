@@ -4,12 +4,20 @@ import type { Repository, Run } from '@root/test/support/github.ts';
 import { dispatchedPublishWorkflow, passChecks } from '@root/test/support/repositories.ts';
 import type { WorkflowRecord } from '@root/test/support/workflows.ts';
 import type { World } from '@root/test/support/world.ts';
-import { routes } from '@/contract/routes';
-import type { ReleaseWorkflowParams } from '@/server/durable/release-workflow.ts';
+import type { ReleaseSetWorkflowParams } from '@/automation/release-set-workflow-launcher.ts';
+import type { InputOf } from '@/contract/routes.ts';
+import { routes } from '@/contract/routes.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import { releaseSetWorkflowId } from '@/release/domain/release-set.ts';
 
-const buildThenPromote = [{ id: 'build', group: 'widget' }, { id: 'promote', group: 'widget', needs: ['build'] }];
+type PlannedOperations = NonNullable<InputOf<typeof routes.releasesPlanSet>['plan']['operations']>;
 
-export async function releaseSet(world: World, operations: unknown[] = buildThenPromote) {
+const buildThenRelease: PlannedOperations = [
+	{ id: 'build', group: 'widget' },
+	{ id: releaseOperation, group: 'widget', needs: ['build'] },
+];
+
+export async function releaseSet(world: World, operations: PlannedOperations = buildThenRelease) {
 	const token = await world.cliSession();
 	const transport = cliTransport(world, token);
 	const repository = await discoveredWidget(world, token);
@@ -23,7 +31,7 @@ export async function releaseSet(world: World, operations: unknown[] = buildThen
 					packages: ['pkg:npm/widget'],
 					mustPublish: ['pkg:npm/widget'],
 					prepare: { strategy: 'managed' },
-					promote: {
+					release: {
 						publishWhen: 'approved-in-beepboop',
 						workflow: { file: 'publish.yml', publications: ['pkg:npm/widget'] },
 					},
@@ -33,7 +41,10 @@ export async function releaseSet(world: World, operations: unknown[] = buildThen
 		}),
 	}, 'Build before the release');
 	await call(routes.repositoriesDiscover, { repository: repository.name }, transport);
-	const plan = { groups: [{ id: 'widget', packages: ['pkg:npm/widget'], version: { bump: 'minor' } }], operations };
+	const plan: InputOf<typeof routes.releasesPlanSet>['plan'] = {
+		groups: [{ id: 'widget', packages: ['pkg:npm/widget'], version: { bump: 'minor' } }],
+		operations,
+	};
 	const request = { repositoryId: repository.id, stream: 'main', plan };
 	const reviewed = await call(routes.releasesPlanSet, request, transport);
 	const preparation = await call(
@@ -51,10 +62,10 @@ export async function releaseSet(world: World, operations: unknown[] = buildThen
 		{ preparationId: preparation.id, sourceSha: merged.sha },
 		transport,
 	);
-	const workflowId = `release-${preparation.id}`;
+	const workflowId = releaseSetWorkflowId(preparation.id);
 	const labels = new Map<string, string>([[preparation.id, 'preparation'], [merged.sha, 'merged']]);
 	for (const operation of started) labels.set(operation.id, operation.operation);
-	const steps = (record: WorkflowRecord<ReleaseWorkflowParams>) =>
+	const steps = (record: WorkflowRecord<ReleaseSetWorkflowParams>) =>
 		record.steps.map(step => {
 			const value = step.value instanceof Error ? `Error(${step.value.message})` : JSON.stringify(step.value);
 			return [...labels].reduce(
@@ -74,7 +85,7 @@ export async function releaseSet(world: World, operations: unknown[] = buildThen
 		return execution;
 	};
 	const approve = (name: string) =>
-		call(routes.executionsApprove, { id: operation(name).id, sourceSha: merged.sha }, transport);
+		call(routes.executionsPublish, { id: operation(name).id, sourceSha: merged.sha }, transport);
 	return { repository, transport, preparation, merged, workflowId, idle, operation, stored, approve };
 }
 
@@ -105,7 +116,7 @@ export async function publish(
 	const run = lastRun(repository, 'publish.yml');
 	run.status = 'in_progress';
 	const identity = runIdentity(repository, run, 'publish.yml');
-	await begin(world, identity, execution, 'main', 'promote');
+	await begin(world, identity, execution, 'main', releaseOperation);
 	await runAction(world, 'report', identity, {
 		EXECUTION_ID: execution,
 		PUBLICATIONS: JSON.stringify([
@@ -116,5 +127,6 @@ export async function publish(
 }
 
 export const loaded = (
-	promote = '{"id":"<promote>","operation":"promote","paced":false,"dependencies":["<build>"]}',
-) => `do Load release operations [{"id":"<build>","operation":"build","paced":false,"dependencies":[]},${promote}]`;
+	releaseEntry = '{"id":"<release>","operation":"release","paced":false,"dependencies":["<build>"]}',
+) =>
+	`do Load release operations [{"id":"<build>","operation":"build","paced":false,"dependencies":[]},${releaseEntry}]`;

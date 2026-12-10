@@ -1,9 +1,9 @@
 import { Effect, Result } from 'effect';
-import { goMainSources } from '@/discovery/analysis/binary-candidates.ts';
-import { object } from '@/discovery/managers/manifest-editing.ts';
-import { pkgbuildFile } from '@/discovery/managers/pkgbuild.ts';
-import { workspaceMembers } from '@/discovery/managers/workspaces.ts';
-import { bindInputs, matrixCombinations, substitute } from '@/discovery/release-graph/bindings.ts';
+import { goMainSources } from '@/discovery/domain/analysis/binary-candidates.ts';
+import { object } from '@/discovery/domain/managers/manifest-editing.ts';
+import { pkgbuildFile } from '@/discovery/domain/managers/pkgbuild.ts';
+import { workspaceMembers } from '@/discovery/domain/managers/workspaces.ts';
+import { bindInputs, matrixCombinations, substitute } from '@/discovery/domain/release-graph/bindings.ts';
 import {
 	actionBindings,
 	liveJobs,
@@ -11,23 +11,23 @@ import {
 	workflowCalls,
 	workflowDocuments,
 	workflowEvents,
-} from '@/discovery/release-graph/calls.ts';
-import { directoryFlagPattern, selectorFlagPattern } from '@/discovery/release-graph/package-managers.ts';
-import { literalPrefix } from '@/discovery/release-graph/workflows.ts';
+} from '@/discovery/domain/release-graph/calls.ts';
+import { directoryFlagPattern, selectorFlagPattern } from '@/discovery/domain/release-graph/cli-flags.ts';
+import { literalPrefix } from '@/discovery/domain/release-graph/workflows.ts';
 import { isLockfile, managerNames, managerSpec } from '@/domain/catalog.ts';
+import { configurationPath } from '@/domain/configuration/path.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
-import { safeVersionPath } from '@/domain/version-files.ts';
+import { githubActionsYaml } from '@/domain/parsing/yaml.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import { tagQueries } from '@/domain/version-tags.ts';
 import type { SnapshotSource } from '@/github/contents.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
 import { ioConcurrency } from '@/kernel/http/retry.ts';
-import { githubActionsYaml } from '@/kernel/parse/yaml.ts';
-import { parentDirectory } from '@/kernel/path/relative-path.ts';
+import { parentDirectory, repositoryRelativePath } from '@/kernel/path/relative-path.ts';
 import { escapeRegExp, within } from '@/kernel/text/patterns.ts';
 
 const excluded = /(?:^|\/)(?:node_modules|vendor|target|testdata|fixtures|\.git)\//;
-export const releaseEvidence: readonly RegExp[] = [
+const releaseEvidence: readonly RegExp[] = [
 	/(?:^|\/)action\.ya?ml$/,
 	/^\.github\/actions\/.+\.(?:ya?ml|[cm]?[jt]s|sh|py)$/,
 	/^\.github\/(?!workflows\/)[^/]+\/.+\.(?:py|sh|bash|ps1|[cm]?[jt]s|rb)$/,
@@ -45,8 +45,9 @@ export const releaseEvidence: readonly RegExp[] = [
 	/^\.tool-versions$/,
 	/^(?:\.mise\/tasks|mise-tasks|\.config\/mise\/tasks)\/[^/]+$/,
 ];
+const discoveryFileLimit = 400;
 const contents: readonly RegExp[] = [
-	/^\.github\/beepboop\.json$/,
+	new RegExp(`^${escapeRegExp(configurationPath)}$`),
 	/^pnpm-workspace\.ya?ml$/,
 	/^actions\/(?:begin|prepare|report)\/action\.ya?ml$/,
 	pkgbuildFile,
@@ -242,7 +243,7 @@ export function buildSnapshot(
 	extraPaths: readonly string[] = [],
 ): Effect.Effect<Snapshot, DomainError> {
 	return Effect.gen(function*() {
-		if (extraPaths.some(path => !safeVersionPath(path))) return yield* precondition('Unsafe version file path');
+		if (extraPaths.some(path => !repositoryRelativePath(path))) return yield* precondition('Unsafe version file path');
 		const blobs = source.entries.filter(entry => entry.type === 'blob' && entry.mode !== '120000').map(entry =>
 			entry.path
 		);
@@ -252,7 +253,7 @@ export function buildSnapshot(
 		const included = blobs.filter(path => !excluded.test(path) && (marker(path) || content(path)));
 		const blank = new Set(included.filter(path => marker(path) && !extraPaths.includes(path)));
 		const fetched = [...new Set([...extraPaths, ...included.filter(path => !blank.has(path))])];
-		if (fetched.length > 400) return yield* precondition('Discovery file limit exceeded');
+		if (fetched.length > discoveryFileLimit) return yield* precondition('Discovery file limit exceeded');
 		const read = new Map<string, string>();
 		const readAll = (paths: readonly string[]) =>
 			Effect.forEach(paths, path =>
@@ -270,7 +271,9 @@ export function buildSnapshot(
 				&& member(parentDirectory(path))
 			);
 			if (!claimed.length) break;
-			if (requested.size + claimed.length > 400) return yield* precondition('Discovery file limit exceeded');
+			if (requested.size + claimed.length > discoveryFileLimit) {
+				return yield* precondition('Discovery file limit exceeded');
+			}
 			for (const path of claimed) {
 				requested.add(path);
 				included.push(path);
@@ -283,7 +286,7 @@ export function buildSnapshot(
 			referenced.length;
 			referenced = referencedScripts(source.repository.name, blobs, read, requested)
 		) {
-			const batch = referenced.slice(0, Math.max(0, 400 - requested.size));
+			const batch = referenced.slice(0, Math.max(0, discoveryFileLimit - requested.size));
 			if (!batch.length) break;
 			for (const path of batch) requested.add(path);
 			yield* readAll(batch);
@@ -295,7 +298,7 @@ export function buildSnapshot(
 		}
 		const sources = goMainSources(blobs.filter(path => !excluded.test(path))).slice(
 			0,
-			Math.max(0, 400 - requested.size),
+			Math.max(0, discoveryFileLimit - requested.size),
 		);
 		const goSources = Object.fromEntries(
 			(yield* Effect.forEach(

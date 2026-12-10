@@ -81,7 +81,8 @@
 							"options": {
 								"style": "separatedType"
 							}
-						}
+						},
+						"noNonNullAssertion": "error"
 					}
 				}
 			}

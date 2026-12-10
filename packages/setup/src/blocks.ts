@@ -2,6 +2,12 @@ const start = '<!-- beepboop:setup:start -->';
 const end = '<!-- beepboop:setup:end -->';
 const statusStart = '<!-- beepboop:setup-status -->';
 const statusEnd = '<!-- /beepboop:setup-status -->';
+export const releasePlanHeading = '## Release plan';
+
+export function statusText(body: string): string | undefined {
+	const from = body.indexOf(`${statusStart}\n`), to = body.indexOf(`\n${statusEnd}`, from);
+	return from < 0 || to < 0 ? undefined : body.slice(from + statusStart.length + 1, to);
+}
 
 function block(body: string): { from: number; to: number } | undefined {
 	const from = body.indexOf(start);

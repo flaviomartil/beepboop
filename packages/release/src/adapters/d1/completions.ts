@@ -1,20 +1,26 @@
 import { Effect, Schema } from 'effect';
+import { releaseAutomationEvent } from '@/domain/automation-events.ts';
+import type { ExecutionState } from '@/domain/execution-states.ts';
+import { isDecodingFailure } from '@/domain/problems/decoding.ts';
+import { prepareOperation } from '@/domain/release-operation.ts';
 import { precedenceKey } from '@/domain/semver.ts';
-import { isDecodingFailure } from '@/kernel/errors/decoding.ts';
+import { streamNameSchema } from '@/domain/stream-name.ts';
 import { mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
-import { backfillPage, drainBackfill } from '@/persistence/d1/backfill-page';
-import type { Sql } from '@/persistence/d1/database';
-import { parse } from '@/persistence/d1/database';
-import { jsonBatches } from '@/persistence/d1/json-batches';
-import type { CompletionMetadata, ProjectionRules } from '@/persistence/d1/projection';
-import { readyRead } from '@/persistence/d1/ready-read';
-import { decodeEventV1, decodeExecutionV1 } from '@/release/domain/execution/codec-v1.ts';
+import type { Sql } from '@/persistence/d1/database.ts';
+import { parse } from '@/persistence/d1/database.ts';
+import { jsonBatches } from '@/persistence/d1/json-batches.ts';
+import type { CompletionMetadata, ProjectionRules } from '@/persistence/d1/projection.ts';
+import { readyRead } from '@/persistence/d1/ready-read.ts';
+import { drainBackfill, rebuildProjection } from '@/persistence/d1/rebuild-projection.ts';
+import { decodeEventV1, decodeExecutionV1 } from '@/release/adapters/codecs/execution-v1.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 
 export function completionMetadata(document: string, repositoryId: number): CompletionMetadata | undefined {
 	try {
 		const event = decodeEventV1(JSON.parse(document));
-		if (event.event !== 'release' || !event.release || event.release.repository.id !== repositoryId) return undefined;
+		if (event.event !== releaseAutomationEvent || !event.release || event.release.repository.id !== repositoryId) {
+			return undefined;
+		}
 		const sort = precedenceKey(event.release.version);
 		if (!sort) return undefined;
 		return {
@@ -30,7 +36,7 @@ export function completionMetadata(document: string, repositoryId: number): Comp
 	}
 }
 
-function executionState(document: string): string | undefined {
+function executionState(document: string): ExecutionState | undefined {
 	try {
 		return decodeExecutionV1(JSON.parse(document)).state;
 	} catch (error) {
@@ -50,7 +56,7 @@ const legacyRow = mutableStruct({
 });
 const proofRow = mutableStruct({
 	repository_id: Schema.Finite,
-	completion_stream: Schema.String,
+	completion_stream: streamNameSchema,
 	completion_group: Schema.NullOr(Schema.String),
 	completion_release_version: Schema.String,
 	completion_at: Schema.Finite,
@@ -66,11 +72,10 @@ export class CompletionStore {
 	private normalize(repositoryIds: number[] | undefined, limit = 10) {
 		return Effect.gen({ self: this }, function*() {
 			const rows = yield* this.sql.all(
-				backfillPage(
+				rebuildProjection(
 					'releases',
 					'id,repository_id,document,updated_at,revision',
-					'completion_format IS NULL',
-					repositoryIds === undefined ? '' : 'AND repository_id IN (SELECT value FROM json_each(?))',
+					repositoryIds === undefined ? 'all' : 'repository-ids',
 				),
 				...(repositoryIds === undefined ? [] : [JSON.stringify(repositoryIds)]),
 				limit,
@@ -128,7 +133,7 @@ export class CompletionStore {
 			stream: run.stream,
 			group: run.releaseSet?.group ?? null,
 			sort: precedenceKey(run.version ?? '') ?? '',
-			same: run.operation === 'prepare' ? 1 : 0,
+			same: run.operation === prepareOperation ? 1 : 0,
 			after: run.updatedAt,
 		}));
 		if (!candidates.length) return Effect.succeed([]);
@@ -158,8 +163,9 @@ export class CompletionStore {
      WHERE r.completion_at>json_extract(candidate.value,'$.after')`,
 					values: [JSON.stringify(candidates)],
 				},
-				'Release history maintenance is pending; run the database migration command before retrying',
-			).pipe(Effect.flatMap(rows => parse(mutableArray(proofRow), rows)));
+				proofRow,
+				'Release completion backfill is pending; run the database migration command before retrying',
+			);
 			return rows.map(row => ({
 				repositoryId: row.repository_id,
 				stream: row.completion_stream,

@@ -1,68 +1,93 @@
-import { Clock, Effect, Result } from 'effect';
+import { Clock, Effect, Schema } from 'effect';
 import type { JwsKeyResolver } from 'micro509/jose';
-import { boundedToken, verified } from '@/auth/jwt.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { forbidden, precondition, unauthenticated } from '@/kernel/errors/domain-error.ts';
-import { integer, sha, text } from '@/kernel/schema/result.ts';
+import { verified, withinTokenLength } from '@/auth/jwt.ts';
+import { shaSchema } from '@/domain/parsing/schema-result.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { forbidden, unauthenticated } from '@/domain/problems/domain-error.ts';
+import type { WorkflowEventName } from '@/github/events.ts';
+import { workflowEventName } from '@/github/events.ts';
+
+export const githubActionsIssuer = 'https://token.actions.githubusercontent.com';
 
 export interface RunIdentity {
-	helperSha?: string;
-	repositoryId: number;
-	repository: string;
-	ownerId: number;
-	actorId: number;
-	runId: number;
-	attempt: number;
-	sha: string;
-	workflowSha: string;
-	workflowRef: string;
-	ref: string;
-	environment?: string;
-	event: string;
+	readonly reusableWorkflowSha: string | null;
+	readonly repositoryId: number;
+	readonly repository: string;
+	readonly ownerId: number;
+	readonly actorId: number;
+	readonly runId: number;
+	readonly runAttempt: number;
+	readonly sha: string;
+	readonly workflowSha: string;
+	readonly workflowRef: string;
+	readonly ref: string;
+	readonly deploymentEnvironment: string | null;
+	readonly event: WorkflowEventName;
 }
+
+const numericClaim = Schema.FiniteFromString.check(Schema.isInt()).check(Schema.isGreaterThan(0));
+
+const workflowClaims = Schema.Struct({
+	repository_id: numericClaim,
+	repository: Schema.NonEmptyString,
+	repository_owner_id: numericClaim,
+	actor_id: numericClaim,
+	run_id: numericClaim,
+	run_attempt: numericClaim,
+	sha: shaSchema,
+	workflow_sha: shaSchema,
+	workflow_ref: Schema.NonEmptyString,
+	job_workflow_ref: Schema.optional(Schema.String),
+	job_workflow_sha: Schema.optional(shaSchema),
+	ref: Schema.NonEmptyString,
+	event_name: workflowEventName,
+	environment: Schema.optional(Schema.String),
+});
+const decodeWorkflowClaims = Schema.decodeUnknownEffect(workflowClaims);
 
 export function workflowIdentity(
 	request: Request,
 	audience: string,
 	ownerId: number,
-	issuerKeys: JwsKeyResolver,
+	workflowKeys: JwsKeyResolver,
 	allowPullRequestTarget = false,
 ): Effect.Effect<RunIdentity, DomainError> {
 	return Effect.gen(function*() {
 		const token = request.headers.get('authorization')?.replace(/^Bearer /, '');
-		if (!boundedToken(token)) return yield* unauthenticated('Workflow authentication required');
+		if (!withinTokenLength(token)) return yield* unauthenticated('Workflow authentication required');
 		const now = yield* Clock.currentTimeMillis;
-		const { claims: payload } = yield* verified(token, {
-			key: issuerKeys,
+		const { claims } = yield* verified(token, 'github-actions', {
+			key: workflowKeys,
 			algorithms: ['RS256'],
 			tokenType: { unchecked: true },
 			claims: {
-				issuer: 'https://token.actions.githubusercontent.com',
+				issuer: githubActionsIssuer,
 				now: () => new Date(now),
 				audience,
 				requiredClaims: ['exp', 'iat', 'sub'],
 				futureIssuedAt: 'allow',
 			},
 		});
-		const identity: RunIdentity = yield* Effect.fromResult(Result.gen(function*() {
-			return {
-				repositoryId: yield* integer(Number(payload.repository_id)),
-				repository: yield* text(payload.repository),
-				ownerId: yield* integer(Number(payload.repository_owner_id)),
-				actorId: yield* integer(Number(payload.actor_id)),
-				runId: yield* integer(Number(payload.run_id)),
-				attempt: yield* integer(Number(payload.run_attempt)),
-				sha: yield* sha(payload.sha),
-				workflowSha: yield* sha(payload.workflow_sha),
-				...(payload.job_workflow_sha === undefined || payload.job_workflow_ref === payload.workflow_ref
-					? {}
-					: { helperSha: yield* sha(payload.job_workflow_sha) }),
-				workflowRef: yield* text(payload.workflow_ref),
-				ref: yield* text(payload.ref),
-				event: yield* text(payload.event_name),
-				...(typeof payload.environment === 'string' ? { environment: payload.environment } : {}),
-			};
-		}));
+		const payload = yield* decodeWorkflowClaims(claims).pipe(
+			Effect.mapError(() => unauthenticated('Workflow identity claims are invalid')),
+		);
+		const identity: RunIdentity = {
+			repositoryId: payload.repository_id,
+			repository: payload.repository,
+			ownerId: payload.repository_owner_id,
+			actorId: payload.actor_id,
+			runId: payload.run_id,
+			runAttempt: payload.run_attempt,
+			sha: payload.sha,
+			workflowSha: payload.workflow_sha,
+			reusableWorkflowSha: payload.job_workflow_sha === undefined || payload.job_workflow_ref === payload.workflow_ref
+				? null
+				: payload.job_workflow_sha,
+			workflowRef: payload.workflow_ref,
+			ref: payload.ref,
+			event: payload.event_name,
+			deploymentEnvironment: payload.environment ?? null,
+		};
 		if (identity.ownerId !== ownerId || (!allowPullRequestTarget && identity.event === 'pull_request_target')) {
 			return yield* forbidden('Workflow identity is not eligible');
 		}
@@ -70,30 +95,6 @@ export function workflowIdentity(
 	});
 }
 
-export interface RunBinding {
-	readonly state: string;
-	readonly repositoryId: number;
-	readonly repository: string;
-	readonly runId?: number | undefined;
-	readonly runAttempt?: number | undefined;
-	readonly workflowSha?: string | undefined;
-}
-
 export type RunExpectation =
 	| { readonly _tag: 'SameRun'; readonly mismatch: string }
 	| { readonly _tag: 'SameRunAndName'; readonly mismatch: string };
-
-export const WorkflowRunGuard = {
-	require: Effect.fnUntraced(function*(
-		binding: RunBinding,
-		identity: RunIdentity,
-		expectation: RunExpectation,
-	): Effect.fn.Return<void, DomainError> {
-		if (
-			binding.state !== 'running' || binding.repositoryId !== identity.repositoryId
-			|| (expectation._tag === 'SameRunAndName' && binding.repository !== identity.repository)
-			|| binding.runId !== identity.runId || binding.runAttempt !== identity.attempt
-			|| binding.workflowSha !== identity.workflowSha
-		) return yield* precondition(expectation.mismatch);
-	}),
-};

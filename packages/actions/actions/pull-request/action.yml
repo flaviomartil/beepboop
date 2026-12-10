@@ -29,8 +29,7 @@ inputs:
     description: Git pathspecs to commit, one per line. Defaults to every change in the checkout.
     default: ""
   service:
-    description: Beepboop service origin
-    default: https://beepboop.kjanat.dev
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
 outputs:
   pull-request-number:
     description: Number of the pull request, empty when the checkout had no changes
@@ -38,8 +37,11 @@ outputs:
   pull-request-url:
     description: URL of the pull request
     value: ${{ steps.pull-request.outputs.pull-request-url }}
-  pull-request-operation:
+  pull-request-change:
     description: created, updated or none
+    value: ${{ steps.pull-request.outputs.pull-request-change }}
+  pull-request-operation:
+    description: Deprecated, use pull-request-change
     value: ${{ steps.pull-request.outputs.pull-request-operation }}
   pull-request-head-sha:
     description: Commit at the head of the pull request branch
@@ -48,7 +50,7 @@ runs:
   using: composite
   steps:
     - name: Setup Bun
-      id: bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
       uses: $/packages/actions/actions/deps/bun
     - name: Get token
       id: token

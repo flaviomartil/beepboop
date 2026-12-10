@@ -14,8 +14,8 @@ import type { SigningKey } from '@root/test/support/signing.ts';
 import { fakeSigner, signingKey } from '@root/test/support/signing.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
-import { routes } from '@/contract/routes';
-import { packageTagView } from '@/contract/views';
+import { routes } from '@/contract/routes.ts';
+import { packageTagView } from '@/contract/views.ts';
 import { decodeSync, mutableArray } from '@/kernel/schema/structs.ts';
 
 let world: World, directory: string, token: string, key: SigningKey;
@@ -46,7 +46,7 @@ async function repository() {
 					packageTags: ['pkg:npm/widget'],
 					required: ['pkg:npm/widget'],
 					prepare: { strategy: 'managed' },
-					promote: {
+					release: {
 						approval: 'required',
 						workflow: {
 							file: 'publish.yml',

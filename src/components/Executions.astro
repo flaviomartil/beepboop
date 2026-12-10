@@ -1,0 +1,267 @@
+---
+import Arrow from '@/components/Arrow.astro';
+import Badge from '@/components/Badge.astro';
+import Commit from '@/components/Commit.astro';
+import ExecutionCard from '@/components/ExecutionCard.astro';
+import Field from '@/components/Field.astro';
+import RecoverForm from '@/components/RecoverForm.astro';
+import {
+	executionTone,
+	publicationTone,
+	recoveryActionLabels,
+} from '@/contract/views.ts';
+import { packageLabel } from '@/domain/package-label.ts';
+import {
+	executionStateLabel,
+	needingUser,
+	releaseSetSummaries,
+	releaseSummaries,
+} from '@/release/domain/summaries.ts';
+import type { ViewOf } from '@/server/loaders.ts';
+import { sectionPages } from '@/server/sections.ts';
+import { pipeline, progress } from '@/server/views/executions.ts';
+import {
+	executionLabel,
+	releaseSetLabels,
+	releaseSetTone,
+} from '@/server/views/tone.ts';
+
+interface Props {
+	data: ViewOf<'executions'>;
+}
+const { repositories, selected } = Astro.props.data;
+const { readable: executions, unreadable } = Astro.props.data.executions;
+const { now } = Astro.props.data;
+const latest = Math.max(0, ...executions.map(execution => execution.updatedAt));
+const position = new Map<string, number>(
+	executions.map((execution, index) => [execution.id, index]),
+);
+const first = (members: readonly { id: string }[]) =>
+	Math.min(...members.map(execution => position.get(execution.id) ?? 0));
+const pipelines = releaseSummaries(
+	executions,
+	[],
+	needingUser(executions, Astro.props.data.completed),
+).sort((a, b) => first(a.executions) - first(b.executions));
+---
+<span
+	data-executions-latest={latest}
+	data-executions-repository={selected}
+	hidden
+></span>
+{repositories.length > 1 && (
+	<nav class="filters" aria-label="Repository">
+		<a
+			class="filter-link"
+			href={sectionPages.executions.path}
+			aria-current={selected ? undefined : 'page'}
+		>
+			All repositories
+		</a>
+		{repositories.map(name => (
+			<a
+				class="filter-link"
+				href={`${sectionPages.executions.path}?repository=${encodeURIComponent(name)}`}
+				aria-current={name === selected ? 'page' : undefined}
+			>{name}</a>
+		))}
+	</nav>
+)}
+{releaseSetSummaries(executions).map(release => (
+	<article class="execution-card">
+		<div class="section-heading">
+			<div>
+				<p class="eyebrow">{release.repository}</p>
+				<h2>Monorepo release</h2>
+			</div>
+			<Badge
+				tone={releaseSetTone[release.state]}
+				label={releaseSetLabels[release.state]}
+			/>
+		</div>
+		<p>
+			{release.complete} of {release.total} executions complete. Each package
+			group keeps its own version.
+		</p>
+		<dl class="fields metadata">
+			<Field label="Source">
+				<Commit
+					repository={release.repository}
+					sha={release.sourceSha}
+					label="Open source commit on GitHub"
+				/>
+			</Field>
+		</dl>
+		<div class="table-scroll">
+			<table>
+				<thead>
+					<tr>
+						<th>Package group</th>
+						<th>Version</th>
+						<th>Execution</th>
+						<th>Progress</th>
+					</tr>
+				</thead>
+				<tbody>
+					{release.executions.map(execution => (
+						<tr>
+							<td>{execution.releaseSet?.group}</td>
+							<td>{execution.version}</td>
+							<td>
+								{executionLabel(execution.operation)}
+								<Arrow
+									href={`#${execution.id}`}
+									label={`Show the ${executionLabel(execution.operation)}`}
+								/>
+								{execution.package && (
+									<small><code>{execution.package.id}</code></small>
+								)}
+							</td>
+							<td>{progress(execution, now)}</td>
+						</tr>
+					))}
+				</tbody>
+			</table>
+		</div>
+		{release.error && <p class="notice">{release.error}</p>}
+		{release.complete !== release.total && (
+			<RecoverForm
+				id={release.recoveryId}
+				recovery="reconcile"
+				label={`Reconcile the ${release.repository} release set with GitHub`}
+			>
+				{recoveryActionLabels.reconcile}
+			</RecoverForm>
+		)}
+		<details>
+			<summary>Release set details</summary>
+			<dl class="fields">
+				<Field label="Release set ID"><code>{release.id}</code></Field>
+			</dl>
+		</details>
+	</article>
+))}
+{unreadable.map(row => (
+	<article class="execution-card" id={row.id}>
+		<div class="section-heading">
+			<div>
+				<p class="eyebrow">Repository {row.repositoryId}</p>
+				<h2>Execution <code>{row.id.slice(0, 12)}</code></h2>
+			</div>
+			<Badge tone="error" label="record unreadable" />
+		</div>
+		<pre>{row.error}</pre>
+	</article>
+))}
+{!executions.length && !unreadable.length && (
+	<article class="empty">
+		<h2>No executions yet</h2>
+		<p>
+			Prepare a release or connect an existing release workflow to start
+			tracking its results.
+		</p>
+		<a href={sectionPages.releases.path}>Prepare a release →</a>
+	</article>
+)}
+{pipelines.map(release => {
+	const view = pipeline(release, now);
+	if (!view) return release.executions.map(execution => (
+	 <ExecutionCard execution={execution} now={now} />
+ ));
+	return (
+	 <article class="execution-card release-pipeline">
+		 <div class="section-heading">
+			 <div>
+				 <p class="eyebrow">{release.repository} / {release.stream}</p>
+				 <h2>Version {release.version}</h2>
+			 </div>
+			 <Badge {...view.status} />
+		 </div>
+		 <ol class="pipeline">
+			 {view.stages.map(stage => (
+				 <li data-tone={stage.tone}>
+					 <span
+						 class="stage-dot"
+						 data-tone={stage.tone}
+						 aria-hidden="true"
+					 ></span>
+					 <span class="stage-text">
+						 {stage.execution
+						 	? <a href={`#${stage.execution.id}`}>{stage.operation}</a>
+						 	: <span>{stage.operation}</span>}
+						 <small>
+							 {stage.note}
+							 {stage.runHref && (
+								 <Arrow
+									 href={stage.runHref}
+									 label={`Open the ${stage.operation} workflow run on GitHub`}
+								 />
+							 )}
+						 </small>
+					 </span>
+				 </li>
+			 ))}
+		 </ol>
+		 <details
+			 class="release-detail"
+			 open={view.open}
+			 data-fold={`release:${release.latest.repositoryId}:${release.stream}:${release.version}:${
+			 	release.latest.releaseSet?.group ?? ''
+			 }`}
+		 >
+			 <summary class="release-summary">Publications and executions</summary>
+			 {!!view.publications.length && (
+				 <div class="table-scroll">
+					 <table>
+						 <thead>
+							 <tr>
+								 <th>Publication</th>
+								 <th>Version</th>
+								 <th>Result</th>
+							 </tr>
+						 </thead>
+						 <tbody>
+							 {view.publications.map(p => (
+								 <tr>
+									 <td>
+										 {p.label}
+										 {p.href && (
+											 <Arrow href={p.href} label={`Open ${p.label}`} />
+										 )}
+										 <small>{p.required ? 'required' : 'optional'}</small>
+									 </td>
+									 <td>{p.version}</td>
+									 <td>
+										 <Badge
+											 tone={publicationTone[p.outcome]}
+											 label={p.outcome}
+										 />
+									 </td>
+								 </tr>
+							 ))}
+						 </tbody>
+					 </table>
+				 </div>
+			 )}
+			 {view.stages.flatMap(stage => stage.executions).map(entry => (
+				 <details
+					 class="stage-detail"
+					 open={entry.open}
+					 data-fold={`execution:${entry.execution.id}`}
+				 >
+					 <summary class="stage-summary">
+						 {executionLabel(entry.execution.operation)}
+						 {entry.execution.package && ` ${packageLabel(entry.execution.package.id)}`}
+						 {entry.earlier && ' (earlier execution)'}
+						 <Badge
+							 tone={executionTone[entry.execution.state]}
+							 label={executionStateLabel(entry.execution)}
+						 />
+					 </summary>
+					 <ExecutionCard execution={entry.execution} now={now} grouped />
+				 </details>
+			 ))}
+		 </details>
+	 </article>
+ );
+})}

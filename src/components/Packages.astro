@@ -2,9 +2,12 @@
 import Arrow from '@/components/Arrow.astro';
 import Badge from '@/components/Badge.astro';
 import Time from '@/components/Time.astro';
-import { destinationLabels, watchedRegistries } from '@/domain/catalog.ts';
-import { watchedPackageHref } from '@/publication/links.ts';
+import { routes } from '@/contract/routes.ts';
+import { destinationLabels } from '@/domain/catalog.ts';
+import { watchedRegistries } from '@/domain/watched-registries.ts';
+import { packagePageHref } from '@/publication/domain/links.ts';
 import type { ViewOf } from '@/server/loaders.ts';
+import { sectionPages } from '@/server/sections.ts';
 import { packagesPage } from '@/server/views/packages.ts';
 
 interface Props {
@@ -22,7 +25,7 @@ const packages = packagesPage(data);
 	<form
 		data-action="package-add"
 		method="post"
-		action="/api/packages/add"
+		action={routes.watchedPackagesAdd.path}
 		class="form-row"
 	>
 		<label>
@@ -74,7 +77,7 @@ const packages = packagesPage(data);
 							<Badge tone="neutral" label={destinationLabels[pkg.registry]} />
 							{pkg.name}
 							<Arrow
-								href={watchedPackageHref(pkg.registry, pkg.name)}
+								href={packagePageHref(pkg.registry, pkg.name)}
 								label={`Open ${pkg.name} on ${destinationLabels[pkg.registry]}`}
 							/>
 						</td>
@@ -93,7 +96,7 @@ const packages = packagesPage(data);
 										<li>
 											{name}
 											<Arrow
-												href={`/repositories?repository=${encodeURIComponent(name)}`}
+												href={`${sectionPages.repositories.path}?repository=${encodeURIComponent(name)}`}
 												label={`Show repository ${name}`}
 											/>
 										</li>
@@ -108,7 +111,7 @@ const packages = packagesPage(data);
 										<li>
 											{name}
 											<Arrow
-												href={`/repositories?repository=${encodeURIComponent(name)}`}
+												href={`${sectionPages.repositories.path}?repository=${encodeURIComponent(name)}`}
 												label={`Show repository ${name}`}
 											/>
 										</li>
@@ -123,7 +126,7 @@ const packages = packagesPage(data);
 										<form
 											data-action="package-subscription"
 											method="post"
-											action="/api/packages/subscription"
+											action={routes.notificationsSubscription.path}
 										>
 											<input
 												type="hidden"
@@ -147,14 +150,16 @@ const packages = packagesPage(data);
 										</form>
 									))}
 								</div>
-							) : <a href="/notifications">Add a destination</a>}
+							) : (
+								 <a href={sectionPages.notifications.path}>Add a destination</a>
+							 )}
 						</td>
 						<td>
 							{pkg.manual && (
 								<form
 									data-action="package-remove"
 									method="post"
-									action="/api/packages/remove"
+									action={routes.watchedPackagesRemove.path}
 								>
 									<input type="hidden" name="registry" value={pkg.registry}>
 									<input type="hidden" name="name" value={pkg.name}>

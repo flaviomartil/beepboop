@@ -1,12 +1,12 @@
 import { expect, test } from 'bun:test';
 import { Effect, Result, Schema } from 'effect';
 import { TestClock } from 'effect/testing';
-import { RepositoryGateway } from '@/automation/gateway.ts';
 import type { Edit } from '@/domain/inventory.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
 import { bindingSigner } from '@/github/signing.ts';
 import { decodeSync, mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
-import type { DistributionFile } from '@/release/distribution/validation.ts';
 import { createDistribution, readDistributionFile, readDistributionMode } from '@/release/distribution/validation.ts';
+import type { DistributionFile } from '@/release/domain/distribution-files.ts';
 
 const repository = 'octo/widget';
 const sourceSha = 'a'.repeat(40), sourceTree = 'b'.repeat(40), distributionTree = 'c'.repeat(40);

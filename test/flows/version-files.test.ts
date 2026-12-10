@@ -2,12 +2,14 @@ import { expect, spyOn, test } from 'bun:test';
 import { Cause, Effect, Exit, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { RE2JS } from 're2js';
-import { discover } from '@/discovery/discover.ts';
-import { applyVersionFiles } from '@/discovery/editing/version-files.ts';
+import { discover } from '@/discovery/domain/discover.ts';
+import { applyVersionFiles } from '@/discovery/domain/editing/version-files.ts';
 import { configurationSchema } from '@/domain/configuration/schema.ts';
 import { requireReady } from '@/domain/repository.ts';
-import { versionFileSchema } from '@/domain/version-files.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { re2Pattern, versionFileSchema } from '@/domain/version-files.ts';
 import { decodeSync, safeDecode } from '@/kernel/schema/structs.ts';
+import { planIdentity } from '@/release/domain/identity-keys.ts';
 import { createReleasePreparation } from '@/release/domain/managed.ts';
 import { planVersionFiles } from '@/release/domain/planning/editors.ts';
 import { planRelease } from '@/release/domain/planning/managers.ts';
@@ -77,6 +79,43 @@ function planChangelog(content: string, version: string, currentVersion = '1.0.0
 		}).pipe(Effect.provide(TestClock.layer())),
 	);
 }
+
+test('plan hashes preserve historical diagnostics while plans show the current wording', async () => {
+	const files = {
+		'package.json': '{"name":"widget","version":"1.0.0"}\n',
+		'package-lock.json': '',
+	};
+	const snapshot = {
+		repository: { id: 1, name: 'octo/widget', defaultBranch: 'main' },
+		sha: 'a'.repeat(40),
+		files,
+		paths: Object.keys(files),
+	};
+	const inventory = discover(snapshot, ['npm']);
+	const plans = await Effect.runPromise(Effect.all([
+		planRelease(snapshot, inventory, { version: '1.1.0' }),
+		planVersionFiles(snapshot, '1.1.0', [packageVersionRule]),
+		planVersionFiles(snapshot, '1.0.0', [packageVersionRule]),
+		planReleaseSet(snapshot, inventory, {
+			groups: [{ id: 'widget', packages: ['pkg:npm/widget'], version: '1.1.0' }],
+			operations: [{ id: 'publish', group: 'widget' }],
+		}),
+	]));
+
+	// Captured by running the same planners on master before the terminology change.
+	expect(await Effect.runPromise(Effect.forEach(plans, plan => planIdentity(plan)))).toEqual([
+		'763934b5517ee837da775ab79cd982c74eb1f1f26f5cbeeb5aca1c35d68215c3',
+		'126bf5519c7d3b1e242a746485e466912b561cf8f4cf24e689c955eaf05b6a06',
+		'cdefaf7bc6cf53e37f31c64813bc2a6b33435daea4ee5d039bb61de9c35eb41d',
+		'71907845e990976593119dac33cbb972e762801dbe3b5eb14d181111c3d984d2',
+	]);
+	expect(plans.map(plan => plan.diagnostics)).toEqual([
+		['Preparation workflow must regenerate lockfiles and generated version carriers before the release'],
+		['Preparation workflow must regenerate lockfiles before the release'],
+		['Commit aaaaaaaaaaaa already carries 1.0.0. Preparing creates its release without a pull request.'],
+		['Preparation workflow must regenerate lockfiles and generated version carriers before the release'],
+	]);
+});
 
 test('one version plan dates the changelog in UTC and updates source version files', async () => {
 	const result = await planChangelog(changelog, '1.1.0');
@@ -231,7 +270,7 @@ function pnpmVersionPreparation(options: {
 			updatedAt: 0,
 		});
 		const plan = yield* planVersionFiles(snapshot, '1.1.0', rules);
-		const execution = yield* createReleasePreparation(ready, 'main', plan);
+		const execution = yield* createReleasePreparation(ready, defaultStreamName, plan);
 		return { plan, execution };
 	});
 }
@@ -241,7 +280,8 @@ test('one pnpm package with only version metadata edits gets a managed version P
 	expect(plan.requiresPreparation).toBe(false);
 	expect(plan.lockfiles).toEqual(['pnpm-lock.yaml']);
 	expect(plan.edits.map(edit => edit.path)).toEqual(['package.json', 'README.md', 'CHANGELOG.md']);
-	expect(execution.managed?.plan).toEqual(plan);
+	expect(execution.preparation?._tag).toBe('Managed');
+	expect(execution.preparation?.plan).toEqual(plan);
 });
 
 test('dependency changes, workspaces, pnpm hooks, npmrc files and other lockfiles still need preparation', async () => {
@@ -262,8 +302,8 @@ test('dependency changes, workspaces, pnpm hooks, npmrc files and other lockfile
 		pnpmVersionPreparation({ dependencyEdit: true, workflow: true }),
 	);
 	expect(plan.requiresPreparation).toBe(true);
-	expect(execution.managed).toBeUndefined();
-	expect(execution.plan).toEqual(plan);
+	expect(execution.preparation?._tag).toBe('Delegated');
+	expect(execution.preparation?.plan).toEqual(plan);
 });
 
 test('adversarial version patterns finish within an externally enforced deadline', () => {
@@ -271,10 +311,10 @@ test('adversarial version patterns finish within an externally enforced deadline
 		process.execPath,
 		'-e',
 		`
-		import { textVersionPattern } from './packages/domain/src/version-files.ts';
-		import { Result } from 'effect';
+		import { re2Pattern, textVersionPattern } from './packages/domain/src/version-files.ts';
+		import { Result, Schema } from 'effect';
 		for (const expression of ['(?<version>(a+)+)$', '(?<version>(a|aa)+)$']) {
-			const compiled = textVersionPattern(expression);
+			const compiled = textVersionPattern(Schema.decodeUnknownSync(re2Pattern)(expression));
 			if (Result.isFailure(compiled)) throw new Error('Expected supported pattern');
 			if (compiled.success.matcher('a'.repeat(100_000) + '!').find()) throw new Error('Unexpected match');
 		}
@@ -437,18 +477,16 @@ function patternEdit(expression: string) {
 			paths: ['README.md'],
 		},
 		files,
-		[{ path: 'README.md', format: 'text', pattern: expression, template: '{version}' }],
+		[{ path: 'README.md', format: 'text', pattern: decodeSync(re2Pattern, expression), template: '{version}' }],
 		{ release: '1.1.0' },
 	);
 	return { effect, files, original };
 }
 
-test('invalid regex syntax remains a recoverable failure when applying a rule directly', () => {
-	const { effect, files, original } = patternEdit('(');
-	const result = Effect.runSync(Effect.result(effect));
-	expect(Result.isFailure(result) && result.failure.problem.code).toBe('precondition');
-	expect(Result.isFailure(result) && result.failure.message).toBe('Invalid text version pattern');
-	expect(files['README.md']).toBe(original);
+test('an invalid regex is refused as an RE2 pattern before any rule can apply it', () => {
+	const parsed = safeDecode(re2Pattern, '(');
+	expect(parsed.success).toBe(false);
+	expect(parsed.success ? '' : parsed.error.message).toContain('Expected an RE2-compatible regular expression: ');
 });
 
 test('unexpected scanner exceptions remain defects and leave the file unchanged', () => {

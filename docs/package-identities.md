@@ -43,7 +43,7 @@ writes normalize publication identities as well. This uses existing JSON
 columns and requires no destructive database migration. Existing execution IDs,
 workflow checkpoints and frozen configurations are unchanged.
 
-New onboarding configurations, dependency ordering and monorepo plan selections
+New setup configurations, dependency ordering and monorepo plan selections
 use versionless purls. Existing `manager:name` selections and workflow reports
 remain accepted as aliases. Canonical and legacy aliases cannot select the same
 package twice in a release set. Publication gates, subscriptions and dashboard

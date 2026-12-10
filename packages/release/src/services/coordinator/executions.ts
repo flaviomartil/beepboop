@@ -1,20 +1,23 @@
 import { Clock, Context, Effect, Layer, Ref } from 'effect';
+import type { ExecutionId } from '@/domain/execution-id.ts';
+import { statesClearingAnUnchangedReason } from '@/domain/execution-state-groups.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
-import { recover } from '@/kernel/errors/classify.ts';
-import { decodeError } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { recover } from '@/domain/problems/classify.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { structurallyEqual } from '@/kernel/collections/structural-equality.ts';
 import type { Committed } from '@/persistence/durable/journal.ts';
 import { Journal } from '@/persistence/durable/journal.ts';
 import type { Write } from '@/persistence/durable/keyspace.ts';
 import { Keyspace } from '@/persistence/durable/keyspace.ts';
 import { DurableStorage } from '@/persistence/durable/storage.ts';
+import { identifyExecution } from '@/release/adapters/codecs/execution-v1.ts';
 import type { ReleaseWake } from '@/release/adapters/do/keys.ts';
 import { Keys } from '@/release/adapters/do/keys.ts';
-import { identifyExecution } from '@/release/domain/execution/codec-v1.ts';
 import { deriveExecution } from '@/release/domain/execution/execution.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
-import { executionId } from '@/release/domain/identity-keys.ts';
+import { resolveObservedExecution } from '@/release/domain/identity-keys.ts';
 import { AlarmPlanner } from '@/release/services/coordinator/alarm-planner.ts';
 import { ReconcileHistory } from '@/release/services/coordinator/reconcile-history.ts';
 import { AuditTrail } from '@/release/services/coordinator/retry-queue.ts';
@@ -60,6 +63,8 @@ export class Executions extends Context.Service<Executions, {
 	readonly continuations: (observed: Execution) => Effect.Effect<Execution[], DomainError>;
 	readonly quarantine: (id: string, error: string) => Effect.Effect<void, DomainError>;
 	readonly isolate: (id: string, error: DomainError) => Effect.Effect<void, DomainError>;
+	readonly quarantined: Effect.Effect<string[], DomainError>;
+	readonly releaseQuarantine: (id: string) => Effect.Effect<void, DomainError>;
 	readonly onCommitted: (
 		listener: (committed: ExecutionCommitted) => Effect.Effect<void, DomainError>,
 	) => Effect.Effect<void>;
@@ -97,31 +102,38 @@ export class Executions extends Context.Service<Executions, {
 				);
 			const commit = (entries: readonly [Committed, ...Committed[]], extra?: readonly Write[]) =>
 				journal.commit(entries, extra).pipe(Effect.andThen(history.record(entries)));
-			const pendingContinuations = Effect.fnUntraced(function*(observed: Execution) {
-				if (observed.state !== 'succeeded' || !observed.eventId.startsWith('observed:')) return [];
+			const missingContinuations = Effect.fnUntraced(function*(observed: Execution) {
+				if (observed.state !== 'succeeded' || observed.trigger.kind !== 'observed') return [];
 				const bindings = Object.entries(observed.configuration.streams[observed.stream]?.workflows ?? {}).filter((
 					[, binding],
 				) => binding.mode !== 'observe' && binding.needs?.includes(observed.operation));
-				const missing: string[] = [];
+				const missing: { operation: string; id: ExecutionId }[] = [];
 				for (const [operation] of bindings) {
-					const id = yield* executionId(observed.repositoryId, observed.stream, operation, observed.eventId);
-					if (!(yield* stored(id))) missing.push(operation);
+					const { id, existing } = yield* resolveObservedExecution(
+						stored,
+						observed.repositoryId,
+						observed.stream,
+						operation,
+						observed.trigger,
+					);
+					if (!existing) missing.push({ operation, id });
 				}
 				return missing;
 			});
 			const continuations = Effect.fnUntraced(function*(observed: Execution) {
-				const missing = yield* pendingContinuations(observed);
+				const missing = yield* missingContinuations(observed);
 				if (!missing.length) return [];
 				const record = yield* revisions.get(observed.repositoryId);
-				if (!record) return yield* precondition('Repository unavailable while completing observed operation');
+				if (!record) return yield* precondition('Repository unavailable while completing observed execution');
 				const next: Execution[] = [];
-				for (const operation of missing) {
+				for (const { operation, id } of missing) {
 					const execution = yield* deriveExecution(observed, record, {
 						stream: observed.stream,
 						operation,
-						eventId: observed.eventId,
+						trigger: observed.trigger,
 						sourceSha: observed.sourceSha,
 						...(observed.version ? { version: observed.version } : {}),
+						observedIdentity: { id, read: stored },
 					});
 					next.push(identifyExecution(execution));
 				}
@@ -129,11 +141,10 @@ export class Executions extends Context.Service<Executions, {
 			});
 			const put = Effect.fnUntraced(function*(execution: Execution) {
 				Object.assign(execution, identifyExecution(execution));
-				if (execution.state !== 'awaiting-approval') delete execution.approvalRequest;
 				const previous = yield* stored(execution.id);
 				const following = yield* continuations(execution);
 				if (
-					previous && previous.state !== execution.state && ['running', 'succeeded'].includes(execution.state)
+					previous && previous.state !== execution.state && statesClearingAnUnchangedReason.includes(execution.state)
 					&& execution.reason === previous.reason
 				) {
 					delete execution.reason;
@@ -144,7 +155,7 @@ export class Executions extends Context.Service<Executions, {
 				const set = execution.releaseSet;
 				if (!set?.workflowId) {
 					extra.push(yield* planner.reconcileWrite(now + settleInterval));
-				} else if (JSON.stringify({ ...previous, updatedAt: 0 }) !== JSON.stringify({ ...execution, updatedAt: 0 })) {
+				} else if (!structurallyEqual({ ...previous, updatedAt: 0 }, { ...execution, updatedAt: 0 })) {
 					const wake = yield* storage.find(Keys.releaseWake, set.preparationId);
 					const members = wakeMembers(wake?.kind === 'readable' ? wake.value : undefined, execution.id);
 					extra.push(
@@ -184,10 +195,15 @@ export class Executions extends Context.Service<Executions, {
 				get,
 				put,
 				commit,
-				pendingContinuations,
+				pendingContinuations: observed =>
+					missingContinuations(observed).pipe(
+						Effect.map(missing => missing.map(({ operation }) => operation)),
+					),
 				continuations,
 				quarantine,
 				isolate,
+				quarantined: storage.ids(Keys.quarantine),
+				releaseQuarantine: id => storage.remove(Keys.quarantine, id),
 				onCommitted: listener => Ref.update(listeners, registered => [...registered, listener]),
 			});
 		}),

@@ -7,14 +7,27 @@ import {
 	unconfigured,
 } from '@/domain/binary-platforms.ts';
 import { publishable } from '@/domain/package-publication.ts';
-import { configurableStarts, versionBumps } from '@/domain/release-start.ts';
-import { versionPrMerges } from '@/domain/setup-terms.ts';
-import { bumpable, startable } from '@/setup/contract.ts';
-import type { SetupChoices, SetupOption, SetupPlan, SetupWorkflow } from '@/setup/types.ts';
-import { approvals, triggerHandovers, versionings } from '@/setup/types.ts';
+import type { ReservedOperation } from '@/domain/release-operation.ts';
+import { prepareOperation, releaseOperation, reservedOperations } from '@/domain/release-operation.ts';
+import { configurableStarts } from '@/domain/release-start.ts';
+import type { SetupChoices } from '@/domain/setup-choices-and-requests.ts';
+import { choosesVersionLanding, startable } from '@/domain/setup-choices-and-requests.ts';
+import type { SetupPlan } from '@/domain/setup-plan.ts';
+import {
+	defaultExistingTriggers,
+	existingTriggersChoices,
+	existingTriggersOfLegacyTriggers,
+	publishWhenOfLegacyApproval,
+	publishWhens,
+	versionLandingOfLegacyBump,
+	versionLandings,
+	versionPrMerges,
+	versionScopeOfLegacyVersioning,
+	versionScopes,
+} from '@/domain/setup-terms.ts';
+import type { SetupOption, SetupWorkflow } from '@/setup/types.ts';
 
-export type Operation = 'prepare' | 'promote';
-const operations: Operation[] = ['prepare', 'promote'];
+const operations: readonly ReservedOperation[] = reservedOperations;
 export function setupOptions(plan: SetupPlan): SetupOption[] {
 	const candidates = plan.packageIds.filter((_, index) => {
 		const pkg = plan.inventory.packages[index];
@@ -44,36 +57,41 @@ export function setupOptions(plan: SetupPlan): SetupOption[] {
 				...(binding.job === undefined ? {} : { job: binding.job }),
 			}));
 		}),
-		...versionings.map((value): SetupOption => ({ kind: 'versioning', stream: stream.name, value })),
-		...(stream.promote
-			? approvals.map((value): SetupOption => ({ kind: 'approval', stream: stream.name, value }))
+		...versionScopes.map((value): SetupOption => ({ kind: 'versionScope', stream: stream.name, value })),
+		...(stream.release
+			? publishWhens.map((value): SetupOption => ({ kind: 'publishWhen', stream: stream.name, value }))
 			: []),
 		...(startable(stream)
-			? configurableStarts.map((value): SetupOption => ({ kind: 'start', stream: stream.name, value }))
+			? configurableStarts.map((value): SetupOption => ({ kind: 'startFrom', stream: stream.name, value }))
 			: []),
-		...(bumpable(stream)
-			? versionBumps.map((value): SetupOption => ({ kind: 'bump', stream: stream.name, value }))
+		...(choosesVersionLanding(stream)
+			? versionLandings.map((value): SetupOption => ({ kind: 'versionLands', stream: stream.name, value }))
 			: []),
-		...(bumpable(stream)
+		...(choosesVersionLanding(stream)
 			? versionPrMerges.map((value): SetupOption => ({ kind: 'versionPrMerge', stream: stream.name, value }))
 			: []),
 		...operations.flatMap(operation =>
 			stream[operation]
-				? triggerHandovers.map((value): SetupOption => ({ kind: 'triggers', stream: stream.name, operation, value }))
+				? existingTriggersChoices.map((value): SetupOption => ({
+					kind: 'existingTriggers',
+					stream: stream.name,
+					operation,
+					value,
+				}))
 				: []
 		),
 		...binaryOptions(plan, stream),
 	]);
 }
 function binaryOptions(plan: SetupPlan, stream: SetupChoices['streams'][number]): SetupOption[] {
-	if (!stream.promote) return [];
+	if (!stream.release) return [];
 	const candidates = (plan.binaryCandidates ?? []).filter(candidate => stream.packages.includes(candidate.package));
 	const builds = [
-		...(stream.promote.binaries?.builds ?? []).map(build => ({
+		...(stream.release.binaries?.builds ?? []).map(build => ({
 			build,
 			targets: candidateOf(candidates, build)?.targets ?? [...binaryTargets],
 		})),
-		...unconfigured(candidates, stream.promote?.binaries?.builds ?? []),
+		...unconfigured(candidates, stream.release?.binaries?.builds ?? []),
 	];
 	if (!builds.length) return [];
 	return [
@@ -96,47 +114,73 @@ export function optionId(option: SetupOption): string {
 		? [option.kind, option.stream, option.build.name]
 		: option.kind === 'target'
 		? [option.kind, option.stream, option.target]
-		: option.kind === 'versioning' || option.kind === 'approval' || option.kind === 'start' || option.kind === 'bump'
-				|| option.kind === 'versionPrMerge'
+		: option.kind === 'versionScope' || option.kind === 'publishWhen' || option.kind === 'startFrom'
+				|| option.kind === 'versionLands' || option.kind === 'versionPrMerge'
 		? [option.kind, option.stream, option.value]
-		: option.kind === 'triggers'
+		: option.kind === 'existingTriggers'
 		? [option.kind, option.stream, option.operation, option.value]
 		: [option.kind, option.stream, option.package];
+	return optionIdOf(parts);
+}
+function optionIdOf(parts: readonly string[]): string {
 	return parts.map(part => encodeURIComponent(part).replaceAll('-', '%2D')).join(':');
+}
+function legacyValueOf<K extends string, V extends string>(values: Readonly<Record<K, V>>) {
+	return (value: string): V | undefined => {
+		const legacy = Object.keys(values).find((key): key is K => key === value);
+		return legacy === undefined ? undefined : values[legacy];
+	};
+}
+const currentOptionOfLegacyKind = new Map<string, {
+	kind: SetupOption['kind'];
+	value: (legacy: string) => string | undefined;
+}>([
+	['versioning', { kind: 'versionScope', value: legacyValueOf(versionScopeOfLegacyVersioning) }],
+	['approval', { kind: 'publishWhen', value: legacyValueOf(publishWhenOfLegacyApproval) }],
+	['start', { kind: 'startFrom', value: start => configurableStarts.find(entry => entry === start) }],
+	['bump', { kind: 'versionLands', value: legacyValueOf(versionLandingOfLegacyBump) }],
+	['triggers', { kind: 'existingTriggers', value: legacyValueOf(existingTriggersOfLegacyTriggers) }],
+]);
+function currentOptionId(marker: string): string {
+	const [kind = '', ...rest] = marker.split(':');
+	const legacy = currentOptionOfLegacyKind.get(kind);
+	const value = rest.at(-1);
+	const current = legacy && value !== undefined ? legacy.value(value) : undefined;
+	return legacy && current
+		? [optionIdOf([legacy.kind]), ...rest.slice(0, -1), optionIdOf([current])].join(':')
+		: marker;
 }
 export function selected(option: SetupOption, choices: SetupChoices): boolean {
 	const stream = choices.streams.find(row => row.name === option.stream);
 	if (option.kind === 'workflow') return stream?.[option.operation]?.file === option.file;
-	if (option.kind === 'versioning') return stream?.versioning === option.value;
-	if (option.kind === 'approval') return stream?.approval === option.value;
-	if (option.kind === 'start') return stream?.start?.includes(option.value) ?? false;
-	if (option.kind === 'bump') return stream?.bump === option.value;
+	if (option.kind === 'versionScope') return stream?.versionScope === option.value;
+	if (option.kind === 'publishWhen') return stream?.publishWhen === option.value;
+	if (option.kind === 'startFrom') return stream?.startFrom?.includes(option.value) ?? false;
+	if (option.kind === 'versionLands') return stream?.versionLands === option.value;
 	if (option.kind === 'versionPrMerge') return (stream?.versionPrMerge ?? 'manual') === option.value;
-	if (option.kind === 'triggers') return stream?.[option.operation]?.triggers === option.value;
+	if (option.kind === 'existingTriggers') return stream?.[option.operation]?.existingTriggers === option.value;
 	if (option.kind === 'binary') {
-		return stream?.promote?.binaries?.builds.some(build => build.name === option.build.name) ?? false;
+		return stream?.release?.binaries?.builds.some(build => build.name === option.build.name) ?? false;
 	}
-	if (option.kind === 'target') return stream?.promote?.binaries?.targets.includes(option.target) ?? false;
-	return (option.kind === 'package' ? stream?.packages : stream?.required)?.includes(option.package) ?? false;
+	if (option.kind === 'target') return stream?.release?.binaries?.targets.includes(option.target) ?? false;
+	return stream?.packages.includes(option.package) ?? false;
 }
 export function bodyChoices(body: string, options: SetupOption[], base: SetupChoices): SetupChoices {
 	const known = new Set(options.map(optionId));
 	const ticked = new Map<string, boolean>();
-	for (const [, mark, id] of body.matchAll(/^[ \t]*[-*+] \[([ xX])\] <!-- beepboop:choice:([^\s>]+) -->/gm)) {
+	for (const [, mark, marker] of body.matchAll(/^[ \t]*[-*+] \[([ xX])\] <!-- beepboop:choice:([^\s>]+) -->/gm)) {
+		const id = marker && currentOptionId(marker);
 		if (id && known.has(id) && !ticked.has(id)) ticked.set(id, mark !== ' ');
 	}
 	const state = (option: SetupOption) => ticked.get(optionId(option)) ?? selected(option, base);
 	return {
 		streams: base.streams.map(stream => {
 			const own = options.filter(option => option.stream === stream.name);
-			const pick = (kind: 'package' | 'required', current: string[]) => {
-				const offered = own.flatMap(option =>
-					option.kind === kind && (option.kind === 'package' || option.kind === 'required') ? [option.package] : []
-				);
-				return [...new Set([...current, ...offered])].filter(id => state({ kind, stream: stream.name, package: id }));
-			};
-			const packages = pick('package', stream.packages);
-			const binding = (operation: Operation): SetupWorkflow | undefined => {
+			const offered = own.flatMap(option => option.kind === 'package' ? [option.package] : []);
+			const packages = [...new Set([...stream.packages, ...offered])].filter(id =>
+				state({ kind: 'package', stream: stream.name, package: id })
+			);
+			const binding = (operation: ReservedOperation): SetupWorkflow | undefined => {
 				const current = stream[operation];
 				const candidates = own.flatMap(option =>
 					option.kind === 'workflow' && option.operation === operation ? [option] : []
@@ -149,18 +193,21 @@ export function bodyChoices(body: string, options: SetupOption[], base: SetupCho
 				return {
 					file: next.file,
 					...(next.job === undefined ? {} : { job: next.job }),
-					triggers: 'review',
+					existingTriggers: defaultExistingTriggers,
 					commands: '',
 					publicationSteps: {},
 				};
 			};
-			const handover = (operation: Operation, chosen: SetupWorkflow | undefined): SetupWorkflow | undefined => {
+			const withExistingTriggers = (
+				operation: ReservedOperation,
+				chosen: SetupWorkflow | undefined,
+			): SetupWorkflow | undefined => {
 				if (!chosen) return undefined;
 				const ticked = own.flatMap(option =>
-					option.kind === 'triggers' && option.operation === operation && state(option) ? [option.value] : []
+					option.kind === 'existingTriggers' && option.operation === operation && state(option) ? [option.value] : []
 				);
-				const value = ticked.find(value => value !== chosen.triggers) ?? ticked[0] ?? chosen.triggers;
-				return value === chosen.triggers ? chosen : { ...chosen, triggers: value };
+				const value = ticked.find(value => value !== chosen.existingTriggers) ?? ticked[0] ?? chosen.existingTriggers;
+				return value === chosen.existingTriggers ? chosen : { ...chosen, existingTriggers: value };
 			};
 			const built = (chosen: SetupWorkflow | undefined): SetupWorkflow | undefined => {
 				const offered = own.flatMap(option => option.kind === 'binary' ? [option] : []);
@@ -176,42 +223,44 @@ export function bodyChoices(body: string, options: SetupOption[], base: SetupCho
 				const { binaries: _binaries, ...rest } = chosen;
 				return builds.length && targets.length ? { ...rest, binaries: { builds, targets } } : rest;
 			};
-			const prepare = handover('prepare', binding('prepare')),
-				promote = built(handover('promote', binding('promote')));
-			const versions = own.flatMap(option => option.kind === 'versioning' && state(option) ? [option.value] : []);
-			const policies = own.flatMap(option => option.kind === 'approval' && state(option) ? [option.value] : []);
-			const approval = policies.find(value => value !== stream.approval) ?? policies[0];
-			const starting = own.flatMap(option => option.kind === 'start' ? [option] : []);
+			const prepare = withExistingTriggers(prepareOperation, binding(prepareOperation)),
+				releaseWorkflow = built(withExistingTriggers(releaseOperation, binding(releaseOperation)));
+			const scopes = own.flatMap(option => option.kind === 'versionScope' && state(option) ? [option.value] : []);
+			const whens = own.flatMap(option => option.kind === 'publishWhen' && state(option) ? [option.value] : []);
+			const publishWhen = whens.find(value => value !== stream.publishWhen) ?? whens[0];
+			const starting = own.flatMap(option => option.kind === 'startFrom' ? [option] : []);
 			const starts = starting.filter(state).map(option => option.value);
-			const start = starting.length ? starts.length || stream.start ? starts : undefined : stream.start;
-			const bumps = own.flatMap(option => option.kind === 'bump' && state(option) ? [option.value] : []);
-			const bump = bumps.find(value => value !== stream.bump) ?? bumps[0];
+			const startFrom = starting.length
+				? starts.length || stream.startFrom ? starts : undefined
+				: stream.startFrom;
+			const landings = own.flatMap(option => option.kind === 'versionLands' && state(option) ? [option.value] : []);
+			const versionLands = landings.find(value => value !== stream.versionLands) ?? landings[0];
 			const merges = own.flatMap(option => option.kind === 'versionPrMerge' && state(option) ? [option.value] : []);
 			const merge = merges.find(value => value !== (stream.versionPrMerge ?? 'manual')) ?? merges[0]
 				?? stream.versionPrMerge;
 			const {
 				prepare: _prepare,
-				promote: _promote,
+				release: _release,
 				observe: _observe,
-				approval: _approval,
-				start: _start,
-				bump: _bump,
+				publishWhen: _publishWhen,
+				startFrom: _startFrom,
+				versionLands: _versionLands,
 				versionPrMerge: _merge,
 				...kept
 			} = stream;
 			return {
 				...kept,
-				...(approval ? { approval } : {}),
-				...(start ? { start } : {}),
-				...(bump ? { bump } : {}),
+				...(publishWhen ? { publishWhen } : {}),
+				...(startFrom ? { startFrom } : {}),
+				...(versionLands ? { versionLands } : {}),
 				...(merge && (merge !== 'manual' || stream.versionPrMerge) ? { versionPrMerge: merge } : {}),
 				name: stream.name,
 				packages,
-				versioning: versions.find(value => value !== stream.versioning) ?? versions[0] ?? stream.versioning,
-				required: stream.observe
+				versionScope: scopes.find(value => value !== stream.versionScope) ?? scopes[0] ?? stream.versionScope,
+				mustPublish: stream.observe
 					? [
-						...stream.required.filter(id => packages.includes(id)),
-						...packages.filter(id => !stream.packages.includes(id) && !stream.required.includes(id)),
+						...stream.mustPublish.filter(id => packages.includes(id)),
+						...packages.filter(id => !stream.packages.includes(id) && !stream.mustPublish.includes(id)),
 					]
 					: packages,
 				...(stream.versionSource ? { versionSource: stream.versionSource } : {}),
@@ -227,7 +276,7 @@ export function bodyChoices(body: string, options: SetupOption[], base: SetupCho
 					}
 					: {}),
 				...(prepare ? { prepare } : {}),
-				...(promote ? { promote } : {}),
+				...(releaseWorkflow ? { release: releaseWorkflow } : {}),
 			};
 		}),
 		...(base.actionsRevision ? { actionsRevision: base.actionsRevision } : {}),

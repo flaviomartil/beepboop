@@ -1,17 +1,17 @@
 ---
 import { Effect } from 'effect';
-import { applicationLayer } from '@/automation/service';
+import { applicationLayer } from '@/automation/service.ts';
 import Activity from '@/components/Activity.astro';
+import Executions from '@/components/Executions.astro';
 import Notifications from '@/components/Notifications.astro';
 import Overview from '@/components/Overview.astro';
 import Packages from '@/components/Packages.astro';
 import Releases from '@/components/Releases.astro';
 import Repositories from '@/components/Repositories.astro';
-import Runs from '@/components/Runs.astro';
 import Secrets from '@/components/Secrets.astro';
 import Security from '@/components/Security.astro';
 import WinGet from '@/components/WinGet.astro';
-import { unauthenticated } from '@/kernel/errors/domain-error.ts';
+import { unauthenticated } from '@/domain/problems/domain-error.ts';
 import Layout from '@/layouts/Dashboard.astro';
 import { bindings } from '@/server/bindings.ts';
 import { githubOutage } from '@/server/github-status.ts';
@@ -35,7 +35,7 @@ const [view, outage] = await Effect.runPromise(
 			load(section, {
 				env,
 				actor,
-				repository: Astro.url.searchParams.get('repository') ?? undefined,
+				query: Object.fromEntries(Astro.url.searchParams),
 			}),
 			panel('github-status', githubOutage),
 		], { concurrency: 'unbounded' }).pipe(
@@ -54,7 +54,7 @@ const [view, outage] = await Effect.runPromise(
 	{view.section === 'packages' && <Packages data={view} />}
 	{view.section === 'notifications' && <Notifications data={view} />}
 	{view.section === 'releases' && <Releases data={view} />}
-	{view.section === 'runs' && <Runs data={view} />}
+	{view.section === 'executions' && <Executions data={view} />}
 	{view.section === 'winget' && <WinGet data={view} />}
 	{view.section === 'secrets' && <Secrets data={view} />}
 	{view.section === 'security' && <Security data={view} />}

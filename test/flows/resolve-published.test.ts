@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import type { Channel } from '@/domain/destinations.ts';
+import type { DownstreamManifest } from '@/domain/destinations.ts';
 import type { Package } from '@/domain/inventory.ts';
+import { fileSource } from '@/domain/version-tags.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
 import { resolvePublished } from '@/publication/registries/verify.ts';
 
@@ -10,7 +11,7 @@ function pkg(manager: Package['manager'], name: string): Package {
 		manager,
 		name,
 		manifest: 'manifest',
-		versionSource: 'manifest',
+		versionSource: fileSource('manifest'),
 		publication: { kind: 'registry' },
 		dependencies: [],
 	};
@@ -72,21 +73,21 @@ test('published lookups set the status, the version, every destination and the p
 	expect(inventory.diagnostics).toEqual([{
 		code: 'lookup-failed',
 		severity: 'warning',
-		subject: { kind: 'package', key: 'pkg:generic/pypi/widget-py' },
+		subject: { kind: 'package', key: 'pkg:pypi/widget-py' },
 		message: 'pypi:widget-py: HTTP 500 from https://pypi.org/pypi/widget-py/json',
 	}]);
 });
 
-test('repository channels report a published AUR package, a missing Scoop manifest and a failed tap lookup', async () => {
-	const aur: Channel = { destination: 'aur', name: 'widget-bin', manifest: 'PKGBUILD' };
-	const scoop: Channel = {
+test('repository downstream manifests report a published AUR package, a missing Scoop manifest and a failed tap lookup', async () => {
+	const aur: DownstreamManifest = { destination: 'aur', name: 'widget-bin', manifest: 'PKGBUILD' };
+	const scoop: DownstreamManifest = {
 		destination: 'scoop',
 		repository: 'octo/bucket',
 		directory: 'bucket',
 		name: 'widget',
 		manifest: '.goreleaser.yaml',
 	};
-	const tap: Channel = {
+	const tap: DownstreamManifest = {
 		destination: 'homebrew',
 		kind: 'cask',
 		repository: 'octo/homebrew-tap',
@@ -100,7 +101,7 @@ test('repository channels report a published AUR package, a missing Scoop manife
 		managers: [],
 		diagnostics: [],
 		publicationOrder: [],
-		channels: [aur, scoop, tap],
+		downstreamManifests: [aur, scoop, tap],
 	}, registries));
 	expect(inventory.destinations).toEqual([
 		{ ...aur, state: 'published', version: '1.4.0' },

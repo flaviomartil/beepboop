@@ -1,32 +1,51 @@
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Clock, Effect, Schema } from 'effect';
-import type { Environment, Mode } from '@/actions/protocol.ts';
-import { attempt, endpoints, exchange, fail, parseMode, requestBody, required } from '@/actions/protocol.ts';
+import { Clock, Effect, Option } from 'effect';
+import type { Environment, Invalid } from '@/actions/protocol.ts';
+import { attempt, exchange, fail, modeRoutes, parseMode, requestBody, required } from '@/actions/protocol.ts';
 import { identityToken, postJson, readServiceOrigin } from '@/actions/session.ts';
+import type { ResponseOf, Routes } from '@/contract/routes.ts';
+import { configurationPath } from '@/domain/configuration/path.ts';
+import { parseBotIdentity } from '@/github/bot-identity.ts';
+import type { OutputFailure } from '@/host/github-output.ts';
 import { writeOutputTo } from '@/host/github-output.ts';
 import { runMain } from '@/host/main.ts';
-import { mask } from '@/host/workflow-commands.ts';
-import { record, text } from '@/kernel/schema/result.ts';
+import { mask, runWarning, warning } from '@/host/workflow-commands.ts';
 
-function writeResult(mode: Mode, data: Record<string, unknown>, environment: Environment) {
-	const writeOutput = (name: string, value: string) => writeOutputTo(environment.GITHUB_OUTPUT, name, value);
+function outputWriter(environment: Environment) {
+	return (name: string, value: string) => writeOutputTo(environment.GITHUB_OUTPUT, name, value);
+}
+
+function writeBegin(begun: ResponseOf<Routes['workflowBegin']>, body: unknown, environment: Environment) {
+	const writeOutput = outputWriter(environment);
 	return Effect.gen(function*() {
-		if (mode === 'begin') {
-			const id = yield* Effect.fromResult(text(data.id));
-			const publicationUrl = data.publicationUrl === undefined
-				? ''
-				: yield* Effect.fromResult(text(data.publicationUrl));
-			const publicationUrls = yield* Schema.decodeUnknownEffect(Schema.Record(Schema.String, Schema.NonEmptyString))(
-				data.publicationUrls ?? {},
-			);
-			yield* writeOutput('publication-url', publicationUrl);
-			yield* writeOutput('publication-urls', JSON.stringify(publicationUrls));
-			yield* writeOutput('execution-id', id);
-			const directory = yield* Effect.fromResult(required(environment, 'RUNNER_TEMP'));
-			const contextFile = join(directory, `release-context-${crypto.randomUUID()}.json`);
-			yield* Effect.fromResult(attempt(() => writeFileSync(contextFile, JSON.stringify(data), { mode: 0o600 })));
-			const {
+		yield* writeOutput('publication-url', begun.publicationUrl ?? '');
+		yield* writeOutput('publication-urls', JSON.stringify(begun.publicationUrls));
+		yield* writeOutput('execution-id', begun.id);
+		const annotations = begun.configurationWarningAnnotations
+			?? begun.configurationWarnings.map(message => ({ file: configurationPath, message }));
+		for (const { file, message } of annotations) yield* warning(message, file);
+		const directory = yield* Effect.fromResult(required(environment, 'RUNNER_TEMP'));
+		const contextFile = join(directory, `execution-context-${crypto.randomUUID()}.json`);
+		yield* Effect.fromResult(attempt(() => writeFileSync(contextFile, JSON.stringify(body), { mode: 0o600 })));
+		const {
+			id,
+			repositoryId,
+			repository,
+			stream,
+			operation,
+			state,
+			version,
+			sourceSha,
+			updatedAt,
+			draftRelease,
+			upstreamRelease,
+			force,
+		} = begun;
+		yield* writeOutput(
+			'context',
+			JSON.stringify({
+				id,
 				repositoryId,
 				repository,
 				stream,
@@ -37,69 +56,54 @@ function writeResult(mode: Mode, data: Record<string, unknown>, environment: Env
 				updatedAt,
 				draftRelease,
 				upstreamRelease,
-			} = data;
-			const force = data.force === true;
-			yield* writeOutput(
-				'context',
-				JSON.stringify({
-					id,
-					repositoryId,
-					repository,
-					stream,
-					operation,
-					state,
-					version,
-					sourceSha,
-					updatedAt,
-					draftRelease,
-					upstreamRelease,
-					force,
-					contextFile,
-				}),
-			);
-			const environmentFile = yield* Effect.fromResult(required(environment, 'GITHUB_ENV'));
-			yield* Effect.fromResult(attempt(() => appendFileSync(environmentFile, `BEEPBOOP_EXECUTION_ID=${id}\n`)));
-		} else if (mode === 'credentials') {
-			for (const [alias, value] of Object.entries(data)) {
-				if (typeof value !== 'string') return yield* fail('Invalid credential response');
-				yield* mask(value);
-				yield* writeOutput(alias, value);
-			}
-			yield* writeOutput('values', JSON.stringify(data));
-		} else if (mode === 'triage') {
-			const key = yield* Effect.fromResult(text(data.key));
-			yield* mask(key);
-			yield* writeOutput('typesafe-api-key', key);
-		} else if (mode === 'token') {
-			if (typeof data.token !== 'string') return yield* fail('Invalid token response');
-			if (environment.TOKEN_IDENTITY === 'true') {
-				const bot = yield* Effect.fromResult(record(data.bot));
-				const login = bot.login, id = bot.id, email = bot.email;
-				if (
-					typeof login !== 'string' || !/^[a-z0-9-]+\[bot\]$/.test(login)
-					|| typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0
-					|| email !== `${id}+${login}@users.noreply.github.com`
-				) return yield* fail('Invalid bot identity response');
-				yield* writeOutput('bot-login', login);
-				yield* writeOutput('bot-id', String(id));
-				yield* writeOutput('bot-email', email);
-				yield* writeOutput(
-					'gitId',
-					JSON.stringify({
-						GIT_AUTHOR_NAME: login,
-						GIT_AUTHOR_EMAIL: email,
-						GIT_COMMITTER_NAME: login,
-						GIT_COMMITTER_EMAIL: email,
-					}),
-				);
-			}
-			yield* mask(data.token);
-			yield* writeOutput('token', data.token);
-		} else yield* writeOutput('result', JSON.stringify(data));
+				force,
+				contextFile,
+			}),
+		);
+		const environmentFile = yield* Effect.fromResult(required(environment, 'GITHUB_ENV'));
+		yield* Effect.fromResult(attempt(() => appendFileSync(environmentFile, `BEEPBOOP_EXECUTION_ID=${id}\n`)));
 	});
 }
 
-function action(input: string | undefined, environment: Environment) {
+function writeCredentials(values: ResponseOf<Routes['workflowCredentials']>, environment: Environment) {
+	const writeOutput = outputWriter(environment);
+	return Effect.gen(function*() {
+		for (const [alias, value] of Object.entries(values)) {
+			yield* mask(value);
+			yield* writeOutput(alias, value);
+		}
+		yield* writeOutput('values', JSON.stringify(values));
+	});
+}
+
+function writeTriage(triage: ResponseOf<Routes['workflowTriage']>, environment: Environment) {
+	return mask(triage.key).pipe(Effect.andThen(outputWriter(environment)('typesafe-api-key', triage.key)));
+}
+
+function writeToken(issued: ResponseOf<Routes['workflowToken']>, environment: Environment) {
+	const writeOutput = outputWriter(environment);
+	return Effect.gen(function*() {
+		const bot = parseBotIdentity(issued.bot);
+		if (Option.isNone(bot)) return yield* fail('Invalid bot identity response');
+		const { login, id, email } = bot.value;
+		yield* writeOutput('bot-login', login);
+		yield* writeOutput('bot-id', String(id));
+		yield* writeOutput('bot-email', email);
+		const gitIdentity = JSON.stringify({
+			GIT_AUTHOR_NAME: login,
+			GIT_AUTHOR_EMAIL: email,
+			GIT_COMMITTER_NAME: login,
+			GIT_COMMITTER_EMAIL: email,
+		});
+		yield* writeOutput('git-identity', gitIdentity);
+		yield* writeOutput('gitId', gitIdentity);
+		yield* runWarning('The gitId output of actions/token is deprecated; read git-identity');
+		yield* mask(issued.token);
+		yield* writeOutput('token', issued.token);
+	});
+}
+
+function action(input: string | undefined, environment: Environment): Effect.Effect<void, Invalid | OutputFailure> {
 	return Effect.gen(function*() {
 		const mode = yield* Effect.fromResult(parseMode(input));
 		const origin = yield* readServiceOrigin(environment);
@@ -107,8 +111,23 @@ function action(input: string | undefined, environment: Environment) {
 		const body = JSON.stringify(
 			yield* Effect.fromResult(requestBody(mode, environment, yield* Clock.currentTimeMillis)),
 		);
-		const result = yield* exchange(mode, Effect.suspend(() => postJson(origin, endpoints[mode].path, token, body)));
-		yield* writeResult(mode, result, environment);
+		const send = Effect.suspend(() => postJson(origin, modeRoutes[mode].path, token, body));
+		switch (mode) {
+			case 'begin': {
+				const begun = yield* exchange(modeRoutes.begin, send);
+				return yield* writeBegin(begun.response, begun.body, environment);
+			}
+			case 'credentials':
+				return yield* writeCredentials((yield* exchange(modeRoutes.credentials, send)).response, environment);
+			case 'triage':
+				return yield* writeTriage((yield* exchange(modeRoutes.triage, send)).response, environment);
+			case 'token':
+				return yield* writeToken((yield* exchange(modeRoutes.token, send)).response, environment);
+			default: {
+				const answered = yield* exchange(modeRoutes[mode], send);
+				return yield* outputWriter(environment)('result', JSON.stringify(answered.body));
+			}
+		}
 	});
 }
 

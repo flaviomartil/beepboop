@@ -1,6 +1,8 @@
 [test]
-root    = "./test"
-preload = ["./test/preload.ts"]
+root         = "./test"
+preload      = ["./test/preload.ts"]
+onlyFailures = true
+smol         = true
 
 [lint]
 typeAware = true

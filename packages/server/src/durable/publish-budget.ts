@@ -1,9 +1,10 @@
 import { DurableObject } from 'cloudflare:workers';
 import { Clock, Effect, Schema } from 'effect';
-import { fromPromise, fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { fromPromise, fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import { decodeSync } from '@/kernel/schema/structs.ts';
-import type { PublishKind } from '@/publication/publish-pace.ts';
+import type { PublishKind } from '@/publication/domain/publish-kinds.ts';
+import { publishKinds } from '@/publication/domain/publish-kinds.ts';
 import { deferSlot, reserveSlot } from '@/publication/publish-pace.ts';
 
 const arrival = Schema.optional(Schema.Finite);
@@ -45,11 +46,12 @@ export class PublishBudget extends DurableObject<unknown> {
 	}
 	defer(until: number): Promise<void> {
 		return Effect.runPromise(Effect.gen({ self: this }, function*() {
-			const entries = {
-				'arrival:new': deferSlot(yield* this.theoretical('new'), until, 'new'),
-				'arrival:update': deferSlot(yield* this.theoretical('update'), until, 'update'),
+			const entries: Record<string, number> = {
 				cooldown: Math.max((yield* this.stored('cooldown')) ?? 0, until),
 			};
+			for (const kind of publishKinds) {
+				entries[`arrival:${kind}`] = deferSlot(yield* this.theoretical(kind), until, kind);
+			}
 			yield* fromPromise(() => this.ctx.storage.put(entries));
 		}));
 	}

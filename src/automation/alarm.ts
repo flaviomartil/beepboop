@@ -4,7 +4,7 @@ import { Reconciler } from '@/automation/reconciler.ts';
 import { ReleaseSets } from '@/automation/release-sets.ts';
 import { RunObservation } from '@/automation/run-observation.ts';
 import { SetupEdits } from '@/automation/setup-edits.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import { AlarmPlanner } from '@/release/services/coordinator/alarm-planner.ts';
 import { CoordinatorLock } from '@/release/services/coordinator/coordinator-lock.ts';
 import { ObserveQueue, TrackQueue, trackLater } from '@/release/services/coordinator/retry-queue.ts';

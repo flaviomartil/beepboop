@@ -1,14 +1,15 @@
 import { Effect, Option, Result } from 'effect';
+import { record } from '@/domain/parsing/schema-result.ts';
+import { githubRawContentOrigin, githubUserAgent, githubWebOrigin } from '@/github/origins.ts';
 import { responseBytes, scopedResponse } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
 import { shaPattern } from '@/kernel/schema/ids.ts';
-import { record } from '@/kernel/schema/result.ts';
 
 const contentsLimit = 1_048_576;
 
 function rawFileUrl(repository: string, commit: string, path: string): string {
 	const segments = [...repository.split('/'), commit, ...path.split('/')];
-	return `https://raw.githubusercontent.com/${segments.map(encodeURIComponent).join('/')}`;
+	return `${githubRawContentOrigin}/${segments.map(encodeURIComponent).join('/')}`;
 }
 
 export const rawFile = Effect.fnUntraced(
@@ -18,7 +19,7 @@ export const rawFile = Effect.fnUntraced(
 			transport(rawFileUrl(repository, commit, path), {
 				redirect: 'manual',
 				signal,
-				headers: { 'User-Agent': 'beepboop' },
+				headers: { 'User-Agent': githubUserAgent },
 			})
 		));
 		if (response.status !== 200 || Number(response.headers.get('content-length')) > contentsLimit) {
@@ -61,12 +62,12 @@ const refCommit = Effect.fnUntraced(
 		const listed = ref === undefined ? names : [...names, ref, `refs/${ref}`];
 		const response = yield* scopedResponse(
 			Effect.tryPromise(signal =>
-				transport(`https://github.com/${repository.split('/').map(encodeURIComponent).join('/')}.git/git-upload-pack`, {
+				transport(`${githubWebOrigin}/${repository.split('/').map(encodeURIComponent).join('/')}.git/git-upload-pack`, {
 					method: 'POST',
 					redirect: 'manual',
 					signal,
 					headers: {
-						'User-Agent': 'beepboop',
+						'User-Agent': githubUserAgent,
 						'Git-Protocol': 'version=2',
 						'Content-Type': 'application/x-git-upload-pack-request',
 						Accept: 'application/x-git-upload-pack-result',
@@ -100,11 +101,11 @@ const refCommit = Effect.fnUntraced(
 	Effect.orElseSucceed(() => Option.none<string>()),
 );
 
-export const rawPreset = Effect.fnUntraced(
-	function*(transport: Fetcher, repository: string, preset: string, ref: string | undefined) {
+export const rawJsonFile = Effect.fnUntraced(
+	function*(transport: Fetcher, repository: string, path: string, ref: string | undefined) {
 		const commit = yield* refCommit(transport, repository, ref);
 		if (Option.isNone(commit)) return Option.none<{ value: unknown; sha: string }>();
-		const text = yield* rawFile(transport, repository, commit.value, `${preset}.json`);
+		const text = yield* rawFile(transport, repository, commit.value, path);
 		if (Option.isNone(text)) return Option.none<{ value: unknown; sha: string }>();
 		const value = yield* Effect.try((): unknown => JSON.parse(text.value));
 		return Result.isSuccess(record(value))

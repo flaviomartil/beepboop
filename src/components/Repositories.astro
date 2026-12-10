@@ -4,62 +4,66 @@ import Badge from '@/components/Badge.astro';
 import Commit from '@/components/Commit.astro';
 import Field from '@/components/Field.astro';
 import Time from '@/components/Time.astro';
+import { routes } from '@/contract/routes.ts';
 import { winget } from '@/domain/destinations.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
-import { packageLabel } from '@/domain/package-label';
+import { packageLabel } from '@/domain/package-label.ts';
 import { exclusionLabel, publishable } from '@/domain/package-publication.ts';
-import { readiness } from '@/domain/repository';
+import { readiness } from '@/domain/repository.ts';
+import { startsReleases } from '@/domain/repository-release-view.ts';
+import { tagPrefix } from '@/domain/version-tags.ts';
 import { wingetOutcome } from '@/publication/destinations.ts';
-import { githubHref } from '@/publication/links.ts';
+import { githubHref } from '@/publication/domain/links.ts';
 import { streamReleases } from '@/release/domain/capability.ts';
 import type { ViewOf } from '@/server/loaders.ts';
-import { packageDisplayName } from '@/server/package-name';
+import { packageDisplayName } from '@/server/package-name.ts';
+import { sectionPages } from '@/server/sections.ts';
 import { repositoryStatus } from '@/server/views/tone.ts';
 import { workflowChoices } from '@/server/views/workflows.ts';
 import {
 	manifestEntry,
 	packageDestinations,
-	repositoryChannels,
-} from '@/ui/destinations';
+	repositoryDownstreamManifests,
+} from '@/ui/destinations.ts';
 
 interface Props {
 	data: ViewOf<'repositories'>;
 }
 const { data } = Astro.props;
-const selected = Astro.url.searchParams.get('repository');
+const selected = data.selectedRepositoryName;
 const repositories = [...data.repositories.readable].sort((left, right) =>
 	Number(right.name === selected) - Number(left.name === selected)
 );
 function listsPackages(repository: RepositoryRecord) {
 	return repository.inventory.packages.some(publishable)
 		|| Boolean(repository.configuration?.winget)
-		|| Boolean(repository.inventory.channels?.length);
+		|| Boolean(repository.inventory.downstreamManifests?.length);
 }
 function releases(repository: RepositoryRecord) {
 	return readiness(repository).kind === 'ready'
 		? Object.entries(streamReleases(repository))
 		: [];
 }
-const starts = (kind: string) => kind === 'promotes' || kind === 'prepares';
 function starting(repository: RepositoryRecord) {
-	return releases(repository).find(([, release]) => starts(release.kind))?.[0];
+	return releases(repository).find(([, release]) => startsReleases(release))
+		?.[0];
 }
 function recording(repository: RepositoryRecord) {
 	return releases(repository).flatMap(([, release]) =>
-		starts(release.kind) ? [] : [release.summary]
+		startsReleases(release) ? [] : [release.summary]
 	);
 }
 function wingetDestination(repository: RepositoryRecord) {
 	const policy = repository.configuration?.winget;
 	if (!policy) return undefined;
-	if (data.latestWinget.kind === 'failed') {
+	if (data.latestWinGet.kind === 'failed') {
 		return {
 			policy,
 			title: 'WinGet manifest',
 			entry: { label: winget.label, status: 'Submission status unavailable' },
 		};
 	}
-	const submission = data.latestWinget.value.get(repository.id);
+	const submission = data.latestWinGet.value.get(repository.id);
 	return {
 		policy,
 		title: submission?.plan.packageIdentifier ?? 'WinGet manifest',
@@ -77,7 +81,7 @@ function wingetDestination(repository: RepositoryRecord) {
 	<form
 		data-action="discover"
 		method="post"
-		action="/api/repositories/discover"
+		action={routes.repositoriesDiscover.path}
 		class="form-row"
 	>
 		<label>
@@ -142,17 +146,17 @@ function wingetDestination(repository: RepositoryRecord) {
 				<form
 					data-action="discover"
 					method="post"
-					action="/api/repositories/discover"
+					action={routes.repositoriesDiscover.path}
 				>
 					<input type="hidden" name="repository" value={repository.name}>
 					<button aria-label={`Refresh inspection of ${repository.name}`}>
 						Refresh inspection
 					</button>
 				</form>
-				{data.onboarding.get(repository.id) && (
+				{data.setupPullRequestUrls.get(repository.id) && (
 					<a
 						class="button"
-						href={data.onboarding.get(repository.id)}
+						href={data.setupPullRequestUrls.get(repository.id)}
 						aria-label={`Review setup PR of ${repository.name}`}
 					>
 						Review setup PR ↗
@@ -161,7 +165,7 @@ function wingetDestination(repository: RepositoryRecord) {
 				{starting(repository) !== undefined && (
 					<a
 						class="button primary"
-						href={`/releases?repository=${repository.id}&stream=${
+						href={`${sectionPages.releases.path}?repository=${repository.id}&stream=${
 							encodeURIComponent(starting(repository) ?? '')
 						}`}
 						aria-label={`Prepare a release of ${repository.name}`}
@@ -172,14 +176,14 @@ function wingetDestination(repository: RepositoryRecord) {
 			<form
 				data-action="setup"
 				method="post"
-				action="/api/repositories/setup/preview"
+				action={routes.setupPreview.path}
 				data-repository={repository.name}
 				class="release-setup"
 			>
 				<button class="primary">
 					{repository.configuration
 						? 'Edit release setup'
-						: data.onboarding.get(repository.id)
+						: data.setupPullRequestUrls.get(repository.id)
 						? 'Refresh setup proposal'
 						: 'Configure releases'}
 				</button>
@@ -232,7 +236,7 @@ function wingetDestination(repository: RepositoryRecord) {
 										</td>
 										<td>
 											{p.version
-												?? (p.versionSource.startsWith('tags:')
+												?? (tagPrefix(p.versionSource) !== undefined
 													? 'No matching release tag'
 													: 'No version found')}
 										</td>
@@ -265,7 +269,7 @@ function wingetDestination(repository: RepositoryRecord) {
 										</td>
 									</tr>
 								))}
-								{repositoryChannels(repository.inventory).map((
+								{repositoryDownstreamManifests(repository.inventory).map((
 									{ outcome, entry },
 								) => (
 									<tr>
@@ -385,9 +389,9 @@ function wingetDestination(repository: RepositoryRecord) {
 							[name, stream],
 						) => (
 							<Field label={name}>
-								{stream.required.length ? (
+								{stream.mustPublish.length ? (
 									<ul class="inline-list">
-										{stream.required.map(id => <li>{packageLabel(id)}</li>)}
+										{stream.mustPublish.map(id => <li>{packageLabel(id)}</li>)}
 									</ul>
 								) : 'No publications configured'}
 							</Field>

@@ -1,4 +1,5 @@
 import { Cause, Effect, Exit } from 'effect';
+import { inGitHubActions } from '@/host/host-environment.ts';
 
 function message(error: unknown): string {
 	if (!(error instanceof Error)) return String(error);
@@ -29,6 +30,6 @@ export async function runMain(program: Effect.Effect<void, unknown>): Promise<vo
 		return;
 	}
 	const report = failureReport(exit.cause);
-	console.error(process.env.GITHUB_ACTIONS === 'true' ? annotation(report) : report);
+	console.error(inGitHubActions() ? annotation(report) : report);
 	process.exitCode = 1;
 }

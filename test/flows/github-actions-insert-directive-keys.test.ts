@@ -3,22 +3,24 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { commitAll, materialize } from '@root/test/support/actions.ts';
 import { Effect, Exit, Result } from 'effect';
-import { discover } from '@/discovery/discover.ts';
-import { workflowDiscoverer } from '@/discovery/managers/workflow.ts';
-import { actionBindings, workflowDocuments } from '@/discovery/release-graph/calls.ts';
-import { workflowModels } from '@/discovery/release-graph/workflows.ts';
+import { discover } from '@/discovery/domain/discover.ts';
+import { workflowDiscoverer } from '@/discovery/domain/managers/workflow.ts';
+import { actionBindings, workflowDocuments } from '@/discovery/domain/release-graph/calls.ts';
+import { workflowModels } from '@/discovery/domain/release-graph/workflows.ts';
+import { checkJobs } from '@/discovery/domain/workflow-analysis/deployment-jobs.ts';
+import { workflowJobs } from '@/discovery/domain/workflow-analysis/job-gate.ts';
+import { workflowEvidence } from '@/discovery/domain/workflow-analysis/workflow-evidence.ts';
+import { usedActions } from '@/discovery/domain/workflow-analysis/workflow-references.ts';
 import { buildSnapshot } from '@/discovery/snapshot/builder.ts';
-import { checkJobs } from '@/discovery/workflow-analysis/deployment-jobs.ts';
-import { workflowJobs } from '@/discovery/workflow-analysis/job-gate.ts';
-import { workflowEvidence } from '@/discovery/workflow-analysis/workflow-evidence.ts';
-import { usedActions } from '@/discovery/workflow-analysis/workflow-references.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
-import { githubActionsYaml, yaml } from '@/kernel/parse/yaml.ts';
+import { githubActionsYaml, yaml } from '@/domain/parsing/yaml.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
 import { describeEdits } from '@/setup/changes.ts';
 import type { SetupWorkflow } from '@/setup/types.ts';
 import { annotatePins } from '@/setup/workflows/actions.ts';
-import { integrateReleaseWorkflow, workflowActions } from '@/setup/workflows/integrate.ts';
-import { releaseLevel } from '@/tooling/actions/release';
+import { integrateReleaseWorkflow, integrateWorkflow, workflowActions } from '@/setup/workflows/integrate.ts';
+import { releaseLevel } from '@/tooling/actions/release.ts';
 
 const repeatedInsertDirectiveKeys = [
 	'          ${{ insert }}: ${{ fromJSON(vars.first_environment) }}',
@@ -198,7 +200,7 @@ test('setup integrates a shared release workflow with repeated insert directive 
 		'        env:',
 		...repeatedInsertDirectiveKeys,
 		'  publish:',
-		"    if: ${{ inputs.beepboop_operation == 'publish' }}",
+		"    if: ${{ inputs.beepboop_operation == 'release' }}",
 		'    runs-on: ubuntu-latest',
 		'    steps:',
 		'      - run: npm publish',
@@ -208,16 +210,42 @@ test('setup integrates a shared release workflow with repeated insert directive 
 		'package.json': '{"name":"widget","version":"1.0.0"}\n',
 		'.github/workflows/release.yml': workflow,
 	});
-	const choice: SetupWorkflow = { file: 'release.yml', triggers: 'review', commands: '', publicationSteps: {} };
+	const choice: SetupWorkflow = {
+		file: 'release.yml',
+		existingTriggers: 'keep-and-report',
+		commands: '',
+		publicationSteps: {},
+	};
 	const integrated = integrateReleaseWorkflow(
 		snapshot,
-		'main',
-		{ ...choice, job: 'prepare' },
-		{ ...choice, job: 'publish' },
+		defaultStreamName,
+		{ ...choice, job: 'prepare', commands: 'npm ci' },
+		{ ...choice, job: 'publish', commands: 'npm publish' },
 		discover(snapshot).packages,
 	);
 	if (Result.isFailure(integrated)) throw integrated.failure;
-	expect(integrated.success.blockers.filter(blocker => blocker.includes('invalid YAML'))).toEqual([]);
+	expect(integrated.success.blockers).toEqual([]);
+	expect(integrated.success.content).not.toBe(workflow);
 	expect(integrated.success.content).toContain('beepboop_operation');
 	expect(integrated.success.content.match(insertDirectiveKeyPattern)).toHaveLength(2);
+});
+
+test('setup leaves a workflow unchanged when it needs to remove a step with repeated inserts', () => {
+	const path = '.github/workflows/release.yml';
+	const workflow = workflowWithRepeatedInsertDirectiveKeys().replace(
+		'      - run: npm publish',
+		'      - id: beepboop_binaries\n        run: npm publish',
+	);
+	const result = integrateWorkflow(
+		snapshotOf({ [path]: workflow }),
+		defaultStreamName,
+		releaseOperation,
+		{ file: 'release.yml', existingTriggers: 'replace-with-dispatch', commands: '', publicationSteps: {} },
+		[],
+	);
+	if (Result.isFailure(result)) throw result.failure;
+	expect(result.success.content).toBe(workflow);
+	expect(result.success.blockers).toContain(
+		'release.yml: job publish repeats the ${{ insert }} key in a step that setup must change; change that step by hand',
+	);
 });

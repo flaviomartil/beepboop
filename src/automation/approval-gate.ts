@@ -4,66 +4,59 @@ import { ReleaseCommits } from '@/automation/release-commits.ts';
 import { ReleaseSets } from '@/automation/release-sets.ts';
 import { Automation } from '@/automation/service.ts';
 import { wakeUp } from '@/automation/wake-up.ts';
-import type { GateView, StreamGates } from '@/contract/views';
+import type { GateView, StreamGates } from '@/contract/views.ts';
 import { coversBinding } from '@/credentials/grant.ts';
-import { metadataProblems } from '@/discovery/analysis/package-metadata.ts';
-import type { CheckJob } from '@/discovery/workflow-analysis/deployment-jobs.ts';
-import { checkJobs, deploys } from '@/discovery/workflow-analysis/deployment-jobs.ts';
+import { metadataProblems } from '@/discovery/domain/analysis/package-metadata.ts';
+import type { CheckJob } from '@/discovery/domain/workflow-analysis/deployment-jobs.ts';
+import { checkJobs, deploys } from '@/discovery/domain/workflow-analysis/deployment-jobs.ts';
+import type { Actor } from '@/domain/audit.ts';
+import { startApprover } from '@/domain/execution-approvers.ts';
+import {
+	settledStates,
+	statesTakingACheckChoice,
+	statesThatANewerReleaseSupersedes,
+} from '@/domain/execution-state-groups.ts';
 import { matchesPackage, packageId, publishablePackages } from '@/domain/package-identity.ts';
-import type { CheckChoice, GateSkip, ReleaseGate } from '@/domain/release-gates.ts';
-import { gatedRelease, gateLabel, gateReasons, sameGate } from '@/domain/release-gates.ts';
-import { checkRunsSchema, commitSchema, commitStatusSchema, workflowRunsSchema } from '@/github/resources.ts';
-import { recover } from '@/kernel/errors/classify.ts';
-import { decodeError } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { notFound, precondition } from '@/kernel/errors/domain-error.ts';
-import type { LedgerPackage } from '@/publication/contract.ts';
-import { reopened } from '@/release/domain/execution/execution.ts';
+import { recover } from '@/domain/problems/classify.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { notFound, precondition } from '@/domain/problems/domain-error.ts';
+import type { LedgerPackage } from '@/domain/publication-ledger-protocol.ts';
+import type { CheckChoice, GateFinding, GateSkip, ReleaseGate } from '@/domain/release-gates.ts';
+import {
+	currentGateFindings,
+	gatedRelease,
+	gateFindingsReason,
+	gateFindingText,
+	gateLabel,
+	sameGate,
+} from '@/domain/release-gates.ts';
+import { prepareOperation, releaseOperation } from '@/domain/release-operation.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
+import { workflowPath } from '@/domain/workflow-path.ts';
+import { listLatestCommitCheckRuns, readCombinedCommitStatus, readExistingCommit } from '@/github/commit-resources.ts';
+import { listWorkflowRunsForCommit, rerunFailedWorkflowRunJobs } from '@/github/workflow-run-resources.ts';
+import type { ApprovalMode } from '@/release/domain/execution/approval-mode.ts';
+import { inState, withoutReason } from '@/release/domain/execution/execution.ts';
+import {
+	admittedToPublish,
+	reopenedForApproval,
+	supersededBy,
+	withoutApprovalRequest,
+} from '@/release/domain/execution/transitions.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
+import type { CommitGates, GateOutcome } from '@/release/domain/gate-evaluation.ts';
+import { commitGateFindings, mergedOutcomes, stoppedByGateFindings } from '@/release/domain/gate-evaluation.ts';
 import { manifestProblems } from '@/release/domain/version.ts';
 import { AlarmPlanner } from '@/release/services/coordinator/alarm-planner.ts';
 import { Executions } from '@/release/services/coordinator/executions.ts';
 
-const metadataReason = gateReasons.metadata;
 const passingConclusions = ['success', 'neutral', 'skipped'];
 
 type GateSubject =
 	& Pick<Execution, 'repository' | 'repositoryId' | 'sourceSha' | 'configuration' | 'stream'>
 	& Partial<Pick<Execution, 'reruns'>>;
-interface GateOutcome {
-	gate: ReleaseGate;
-	state: 'passed' | 'waiting' | 'failed';
-	fact: string;
-	detail?: string;
-	runId?: number;
-	runDone?: boolean;
-	runAttempt?: number;
-}
-interface CommitGates {
-	manifest: string[];
-	truncated: boolean;
-	runs: number;
-	outcomes: GateOutcome[];
-}
-export interface CommitChecks {
-	pending: string[];
-	failed: string[];
-	skipped: string[];
-}
-const gateRank = { passed: 0, waiting: 1, failed: 2 } as const;
-function mergedOutcomes(outcomes: readonly GateOutcome[]): GateOutcome[] {
-	const merged: GateOutcome[] = [];
-	for (const outcome of outcomes) {
-		const index = merged.findIndex(entry => sameGate(entry.gate, outcome.gate));
-		const prior = merged[index];
-		if (!prior) merged.push(outcome);
-		else if (gateRank[outcome.state] > gateRank[prior.state]) merged[index] = outcome;
-	}
-	return merged;
-}
-function skippedNote(gate: ReleaseGate, fact: string, skip: GateSkip): string {
-	return `${gateLabel(gate)} ${fact}, skipped by ${skip.actor}`;
-}
+export type ReconcileStep = 'continue' | 'stop';
 
 export class ApprovalGate extends Context.Service<ApprovalGate, {
 	readonly problems: (execution: Execution) => Effect.Effect<string[], DomainError>;
@@ -71,15 +64,15 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 	readonly forced: (id: string, pkg: LedgerPackage) => Effect.Effect<LedgerPackage, DomainError>;
 	readonly approve: (
 		execution: Execution,
-		actor: string,
-		mode: 'immediate' | 'queue' | 'force',
+		actor: Actor,
+		mode: ApprovalMode,
 	) => Effect.Effect<Execution, DomainError>;
 	readonly review: (
 		execution: Execution,
 		executions: Execution[],
-	) => Effect.Effect<'continue' | 'stop', DomainError>;
-	readonly gates: (repositoryId: number, stream: string) => Effect.Effect<StreamGates, DomainError>;
-	readonly resolveChecks: (id: string, choice: CheckChoice, actor: string) => Effect.Effect<Execution, DomainError>;
+	) => Effect.Effect<ReconcileStep, DomainError>;
+	readonly gates: (repositoryId: number, stream: StreamName) => Effect.Effect<StreamGates, DomainError>;
+	readonly resolveChecks: (id: string, choice: CheckChoice, actor: Actor) => Effect.Effect<Execution, DomainError>;
 }>()('beepboop/automation/ApprovalGate') {
 	static readonly layer = Layer.effect(
 		ApprovalGate,
@@ -103,7 +96,7 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 				return metadataProblems(record.inventory, publishablePackages(record.inventory.packages, references));
 			});
 			const metadataBlocks = Effect.fnUntraced(function*(execution: Execution) {
-				if (execution.operation !== 'promote') return [];
+				if (execution.operation !== releaseOperation) return [];
 				const skips = yield* gateSkips(execution);
 				if (skips.some(skip => skip.gate.kind === 'metadata')) return [];
 				return yield* metadataProblemsOf(execution);
@@ -115,7 +108,6 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 					checks: 'read',
 					statuses: 'read',
 				});
-				const base = `/repos/${subject.repository}`;
 				const manifest: string[] = [];
 				const repository = yield* store.repositories.get(subject.repositoryId);
 				const references = subject.configuration.streams[subject.stream]?.packages;
@@ -128,18 +120,10 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 					));
 				}
 				const [commit, checks, { workflow_runs: workflowRuns }, status] = yield* Effect.all([
-					gateway.read(commitSchema, `${base}/commits/${subject.sourceSha}`, token),
-					gateway.read(
-						checkRunsSchema,
-						`${base}/commits/${subject.sourceSha}/check-runs?per_page=100&filter=latest`,
-						token,
-					),
-					gateway.read(
-						workflowRunsSchema,
-						`${base}/actions/runs?head_sha=${subject.sourceSha}&per_page=100`,
-						token,
-					),
-					gateway.read(commitStatusSchema, `${base}/commits/${subject.sourceSha}/status`, token),
+					readExistingCommit(gateway, subject.repository, subject.sourceSha, token),
+					listLatestCommitCheckRuns(gateway, subject.repository, subject.sourceSha, token),
+					listWorkflowRunsForCommit(gateway, subject.repository, subject.sourceSha, token),
+					readCombinedCommitStatus(gateway, subject.repository, subject.sourceSha, token),
 				], { concurrency: 'unbounded' });
 				const verified = commit.commit.verification.verified === true;
 				const outcomes: GateOutcome[] = [{
@@ -150,8 +134,8 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 				const runs = checks.check_runs;
 				const releaseFiles = new Set(
 					Object.values(subject.configuration.streams).flatMap(stream =>
-						[stream.prepare.workflow, stream.promote.workflow, ...Object.values(stream.workflows)]
-							.flatMap(binding => binding ? [`.github/workflows/${binding.file}`] : [])
+						[stream.prepare.workflow, stream.release.workflow, ...Object.values(stream.workflows)]
+							.flatMap(binding => binding ? [workflowPath(binding.file)] : [])
 					),
 				);
 				const paths = new Map(workflowRuns.map(run => [String(run.id), run.path]));
@@ -181,8 +165,15 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 					const rerunning = failed && requested !== undefined
 						&& (!runDone || (workflowRun?.run_attempt ?? requested.attempt) < requested.attempt);
 					outcomes.push({
-						...(runId ? { runId: Number(runId), runDone } : {}),
-						...(workflowRun ? { runAttempt: workflowRun.run_attempt } : {}),
+						...(runId
+							? {
+								run: {
+									id: Number(runId),
+									done: runDone,
+									...(workflowRun ? { attempt: workflowRun.run_attempt } : {}),
+								},
+							}
+							: {}),
 						gate: { kind: 'check', name: String(run.name) },
 						state: run.status !== 'completed' || rerunning ? 'waiting' : failed ? 'failed' : 'passed',
 						fact: rerunning ? 'rerunning' : run.status === 'completed' ? conclusion : 'running',
@@ -203,68 +194,38 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 				} satisfies CommitGates;
 			});
 			const commitChecks = Effect.fnUntraced(function*(execution: Execution) {
-				const [{ manifest, truncated, runs, outcomes }, skips] = yield* Effect.all([
+				const [gates, skips] = yield* Effect.all([
 					commitGates(execution),
 					gateSkips(execution),
 				], { concurrency: 'unbounded' });
-				const skipOf = (gate: ReleaseGate) => skips.find(skip => sameGate(skip.gate, gate));
-				const kept = outcomes.filter(outcome => !skipOf(outcome.gate));
-				const failed = [...manifest], pending: string[] = [];
-				if (kept.some(outcome => outcome.gate.kind === 'signature' && outcome.state === 'failed')) {
-					failed.push(gateReasons.signature);
-				}
-				if (truncated) failed.push('over 100 check runs');
-				if (!runs) pending.push('no checks yet');
-				else if (!outcomes.some(outcome => outcome.gate.kind === 'check')) pending.push('no verification check yet');
-				const checks = kept.flatMap(outcome =>
-					outcome.gate.kind === 'check' ? [{ ...outcome, name: outcome.gate.name }] : []
-				);
-				const running = checks.filter(check => check.state === 'waiting').map(check => check.name);
-				if (running.length) pending.push(`${running.join(', ')} running`);
-				const failing = checks.flatMap(check =>
-					check.state !== 'failed' ? [] : [check.fact === 'failure' ? check.name : `${check.name} (${check.fact})`]
-				);
-				if (failing.length) failed.push(`${gateReasons.checks}${failing.join(', ')}`);
-				const status = kept.find(outcome => outcome.gate.kind === 'status');
-				if (status && status.state !== 'passed') {
-					(status.state === 'waiting' ? pending : failed).push(`${gateReasons.status}${status.fact}`);
-				}
-				const skipped = mergedOutcomes(outcomes).flatMap(outcome => {
-					const skip = skipOf(outcome.gate);
-					return skip && outcome.state !== 'passed' ? [skippedNote(outcome.gate, outcome.fact, skip)] : [];
-				});
-				const metadata = skipOf({ kind: 'metadata' });
-				if (metadata) {
-					const incomplete = yield* metadataProblemsOf(execution);
-					if (incomplete.length) skipped.push(skippedNote({ kind: 'metadata' }, 'incomplete', metadata));
-				}
-				return { pending, failed, skipped } satisfies CommitChecks;
+				const metadataIncomplete = skips.some(skip => skip.gate.kind === 'metadata')
+					&& (yield* metadataProblemsOf(execution)).length > 0;
+				return commitGateFindings(gates, skips, metadataIncomplete);
 			});
 			const supersedeVersion = Effect.fnUntraced(function*(execution: Execution) {
-				if (execution.operation !== 'promote' || !execution.version) return;
+				if (execution.operation !== releaseOperation || !execution.version) return;
 				for (const other of yield* executions.all) {
 					if (
-						other.id !== execution.id && other.operation === 'promote' && other.stream === execution.stream
+						other.id !== execution.id && other.operation === releaseOperation && other.stream === execution.stream
 						&& other.version === execution.version
-						&& ['awaiting-approval', 'blocked', 'pending', 'ready', 'failed'].includes(other.state)
+						&& statesThatANewerReleaseSupersedes.includes(other.state)
 					) {
-						yield* executions.put({ ...other, state: 'cancelled', reason: `Superseded by ${execution.id}` });
+						yield* executions.put(supersededBy(other, execution.id));
 					}
 				}
 			});
-			const admit = Effect.fnUntraced(function*(execution: Execution, actor: string, target: string) {
+			const admit = Effect.fnUntraced(function*(execution: Execution, actor: Actor, target: string) {
 				const clock = yield* Clock.Clock;
-				yield* store.audit(actor, 'promotion.approve', target);
-				const next: Execution = { ...execution, state: 'ready', approvedAt: clock.currentTimeMillisUnsafe() };
-				delete next.reason;
+				yield* store.audit(actor, 'execution.publish', target);
+				const next = admittedToPublish(execution, clock.currentTimeMillisUnsafe());
 				yield* supersedeVersion(next);
 				yield* executions.put(next);
 				return next;
 			});
 			const approve = Effect.fnUntraced(function*(
 				execution: Execution,
-				actor: string,
-				mode: 'immediate' | 'queue' | 'force',
+				actor: Actor,
+				mode: ApprovalMode,
 			) {
 				const token = yield* gateway.token(execution.repository, execution.repositoryId);
 				const head = yield* commits.head(execution, token);
@@ -285,17 +246,22 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 				const { pending, failed, skipped } = yield* commitChecks(execution);
 				const problems = [...failed, ...pending];
 				if (mode !== 'force' && problems.length) {
-					const reason = problems.join('; ');
+					const reason = gateFindingsReason(problems);
 					if (mode !== 'queue' || failed.length) return yield* precondition(reason);
 					const prior = execution.approvalRequest;
 					if (prior?.sourceSha === execution.sourceSha && execution.reason === reason) return execution;
-					const request = prior?.sourceSha === execution.sourceSha ? prior : { actor, sourceSha: execution.sourceSha };
-					const next = { ...execution, approvalRequest: request, reason };
+					const request = prior?.sourceSha === execution.sourceSha
+						? prior
+						: { actor, sourceSha: execution.sourceSha };
+					const stopped = stoppedByGateFindings(execution, problems);
+					const next: Execution = stopped.state === 'awaiting-approval'
+						? { ...stopped, approvalRequest: request }
+						: stopped;
 					yield* executions.put(next);
 					return next;
 				}
 				const target = `${execution.id}:${execution.sourceSha}`;
-				const override = problems.length ? ` overriding: ${problems.join('; ')}` : '';
+				const override = problems.length ? ` overriding: ${gateFindingsReason(problems)}` : '';
 				const skips = skipped.length ? ` skipping: ${skipped.join('; ')}` : '';
 				return yield* admit(execution, actor, target + override + skips);
 			});
@@ -305,8 +271,8 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 				const record = yield* store.repositories.get(execution.repositoryId);
 				const defaultBranch = record?.defaultBranch ?? execution.workflow?.ref ?? '';
 				const bindings = [
-					['promote', stream.promote.workflow] as const,
-					['prepare', stream.prepare.workflow] as const,
+					[releaseOperation, stream.release.workflow] as const,
+					[prepareOperation, stream.prepare.workflow] as const,
 					...Object.entries(stream.workflows).filter(([, binding]) => binding.mode !== 'observe'),
 				].flatMap(([operation, binding]) => {
 					if (!binding) return [];
@@ -318,7 +284,7 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 					const grants = yield* automation.grants.list({ alias, repositoryId: execution.repositoryId });
 					if (!coversBinding(grants, bindings, execution.repository)) missing.push(alias);
 				}
-				const workflow = stream.promote.workflow?.file ?? execution.workflow?.file;
+				const workflow = stream.release.workflow?.file ?? execution.workflow?.file;
 				return missing.length
 					? `no runtime grant for ${workflow}: ${missing.join(', ')}`
 					: undefined;
@@ -337,9 +303,9 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 				);
 				for (const other of all) {
 					if (
-						other.id === execution.id || other.operation !== 'promote' || other.stream === execution.stream
+						other.id === execution.id || other.operation !== releaseOperation || other.stream === execution.stream
 						|| other.repositoryId !== execution.repositoryId
-						|| ['succeeded', 'cancelled', 'failed'].includes(other.state)
+						|| settledStates.includes(other.state)
 					) continue;
 					const provided = packagesOf(other).filter(pkg =>
 						needed.has(`${pkg.manager}:${pkg.name}`)
@@ -353,17 +319,17 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 			});
 			const approveFromPush = Effect.fnUntraced(function*(execution: Execution, all: Execution[]) {
 				const newer = all.find(other =>
-					other.id !== execution.id && other.operation === 'promote' && other.stream === execution.stream
+					other.id !== execution.id && other.operation === releaseOperation && other.stream === execution.stream
 					&& other.version === execution.version && other.createdAt > execution.createdAt
-					&& !['succeeded', 'cancelled', 'failed'].includes(other.state)
+					&& !settledStates.includes(other.state)
 				);
 				if (newer) {
-					yield* executions.put({ ...execution, state: 'cancelled', reason: `Superseded by ${newer.id}` });
+					yield* executions.put(supersededBy(execution, newer.id));
 					return true;
 				}
 				const conflict = yield* refs.tagProblem(execution, true);
 				if (conflict) {
-					yield* executions.put({ ...execution, state: 'cancelled', reason: conflict });
+					yield* executions.put(inState({ ...execution, reason: conflict }, 'cancelled'));
 					return true;
 				}
 				const waiting = (yield* ungranted(execution)) ?? (yield* upstream(execution, all));
@@ -375,19 +341,20 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 				const { pending, failed, skipped } = forced
 					? { pending: [], failed: [], skipped: [] }
 					: yield* commitChecks(execution);
-				if (execution.approvedBy === 'start' && failed.length) {
-					yield* executions.put({ ...execution, state: 'failed', reason: failed.join('; ') });
+				if (execution.approvedBy === startApprover && failed.length) {
+					yield* executions.put(inState(stoppedByGateFindings(execution, failed), 'failed'));
 					return true;
 				}
 				const problems = [...failed, ...pending];
 				if (problems.length) {
-					const reason = problems.join('; ');
-					if (execution.reason !== reason) yield* executions.put({ ...execution, reason });
+					if (execution.reason !== gateFindingsReason(problems)) {
+						yield* executions.put(stoppedByGateFindings(execution, problems));
+					}
 					return false;
 				}
 				yield* admit(
 					execution,
-					'beepboop',
+					{ kind: 'system', component: 'beepboop' },
 					`${execution.id}:${execution.sourceSha}:${execution.approvedBy ?? 'push'}${forced ? ':forced' : ''}${
 						skipped.length ? ` skipping: ${skipped.join('; ')}` : ''
 					}`,
@@ -397,7 +364,9 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 
 			return ApprovalGate.of({
 				problems: execution =>
-					commitChecks(execution).pipe(Effect.map(({ pending, failed }) => [...failed, ...pending])),
+					commitChecks(execution).pipe(
+						Effect.map(({ pending, failed }) => [...failed, ...pending].map(gateFindingText)),
+					),
 				metadataBlocks,
 				forced: Effect.fnUntraced(function*(id: string, pkg: LedgerPackage) {
 					const execution = yield* executions.get(id);
@@ -416,9 +385,7 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 						if (Result.isFailure(result)) {
 							const { failure } = result;
 							if (failure.problem.code !== 'precondition') return yield* failure;
-							const next = { ...execution, reason: failure.message };
-							delete next.approvalRequest;
-							yield* executions.put(next);
+							yield* executions.put(withoutApprovalRequest({ ...execution, reason: failure.message }));
 							return 'continue' as const;
 						}
 						if (result.success.state === 'awaiting-approval') return 'continue' as const;
@@ -426,20 +393,24 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 						return 'stop' as const;
 					}
 					const incomplete = execution.started?.force ? [] : yield* metadataBlocks(execution);
-					const blocked = incomplete.length ? `${metadataReason}${incomplete.join('; ')}` : undefined;
+					const blocked: GateFinding[] = incomplete.length
+						? [{ kind: 'metadata-incomplete', problems: incomplete }]
+						: [];
+					const metadataStopped = currentGateFindings(execution).some(finding =>
+						finding.kind === 'metadata-incomplete'
+					);
 					let current = execution;
-					if (blocked !== execution.reason && (blocked || execution.reason?.startsWith(metadataReason))) {
-						current = { ...execution, ...(blocked ? { reason: blocked } : {}) };
-						if (!blocked) delete current.reason;
+					if (blocked.length ? execution.reason !== gateFindingsReason(blocked) : metadataStopped) {
+						current = blocked.length ? stoppedByGateFindings(execution, blocked) : withoutReason(execution);
 						yield* executions.put(current);
 					}
-					if (blocked && current.approvedBy === 'start') {
-						yield* executions.put({ ...current, state: 'failed', reason: blocked });
+					if (blocked.length && current.approvedBy === startApprover) {
+						yield* executions.put(inState(stoppedByGateFindings(current, blocked), 'failed'));
 						return 'continue' as const;
 					}
-					if (blocked) return 'continue' as const;
+					if (blocked.length) return 'continue' as const;
 					if (
-						current.configuration.streams[current.stream]?.promote.approval !== 'push'
+						current.configuration.streams[current.stream]?.release.publishWhen !== 'version-commit-pushed'
 						&& current.approvedBy === undefined
 					) return 'continue' as const;
 					const approved = current;
@@ -461,7 +432,7 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 						),
 					);
 				}),
-				gates: Effect.fnUntraced(function*(repositoryId: number, stream: string) {
+				gates: Effect.fnUntraced(function*(repositoryId: number, stream: StreamName) {
 					const record = yield* store.repositories.get(repositoryId);
 					const configuration = record?.configuration;
 					if (!record || !configuration || !Object.hasOwn(configuration.streams, stream)) {
@@ -484,7 +455,7 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 					const skipOf = (gate: ReleaseGate) => skips.find(skip => sameGate(skip.gate, gate));
 					const gates: GateView[] = merged.map(outcome => {
 						const skip = skipOf(outcome.gate);
-						const { runId: _runId, runDone: _runDone, ...shown } = outcome;
+						const { run: _run, ...shown } = outcome;
 						return { ...shown, ...(skip ? { skipped: { actor: skip.actor, at: skip.at } } : {}) };
 					});
 					for (const skip of skips) {
@@ -503,10 +474,10 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 						gates,
 					};
 				}),
-				resolveChecks: Effect.fnUntraced(function*(id: string, choice: CheckChoice, actor: string) {
+				resolveChecks: Effect.fnUntraced(function*(id: string, choice: CheckChoice, actor: Actor) {
 					const clock = yield* Clock.Clock;
 					const execution = yield* executions.get(id);
-					if (execution.operation !== 'promote' || !['failed', 'awaiting-approval'].includes(execution.state)) {
+					if (execution.operation !== releaseOperation || !statesTakingACheckChoice.includes(execution.state)) {
 						return yield* precondition('Only a release that waits on its checks or stopped on them takes this choice');
 					}
 					if (execution.state === 'failed' && (execution.attempts > 0 || execution.approvedAt !== undefined)) {
@@ -523,10 +494,7 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 							? [{ gate: { kind: 'metadata' as const }, state: 'failed' as const, fact: 'incomplete' }]
 							: []),
 					]).filter(outcome => outcome.state !== 'passed' && !skips.some(skip => sameGate(skip.gate, outcome.gate)));
-					const next: Execution = execution.state === 'failed'
-						? { ...execution, state: 'awaiting-approval', publications: reopened(execution.publications) }
-						: { ...execution };
-					delete next.reason;
+					let next = execution.state === 'failed' ? reopenedForApproval(execution) : withoutReason(execution);
 					if (!stopping.length) {
 						if (execution.state !== 'failed') return yield* precondition('No check stops this release');
 						yield* executions.put(next);
@@ -537,9 +505,9 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 					if (choice === 'rerun') {
 						const runs = new Map(
 							outcomes.flatMap(outcome =>
-								outcome.state === 'failed' && outcome.runId !== undefined && outcome.runDone === true
+								outcome.state === 'failed' && outcome.run?.done === true
 									&& stopping.some(entry => sameGate(entry.gate, outcome.gate))
-									? [[outcome.runId, (outcome.runAttempt ?? 1) + 1] as const]
+									? [[outcome.run.id, (outcome.run.attempt ?? 1) + 1] as const]
 									: []
 							),
 						);
@@ -549,23 +517,25 @@ export class ApprovalGate extends Context.Service<ApprovalGate, {
 							actions: 'write',
 						});
 						for (const [run, attempt] of runs) {
-							yield* gateway.call(
-								`/repos/${execution.repository}/actions/runs/${run}/rerun-failed-jobs`,
-								token,
-								'POST',
-							);
-							next.reruns = [...(next.reruns ?? []).filter(rerun => rerun.id !== run), { id: run, attempt }];
+							yield* rerunFailedWorkflowRunJobs(gateway, execution.repository, run, token);
+							next = {
+								...next,
+								reruns: [...(next.reruns ?? []).filter(rerun => rerun.id !== run), { id: run, attempt }],
+							};
 							yield* executions.put(next);
-							yield* store.audit(actor, 'promotion.checks.rerun', `${id}: ${run}`);
+							yield* store.audit(actor, 'execution.checks.rerun', `${id}: ${run}`);
 						}
 					} else if (choice === 'skip') {
-						next.skippedGates = [
-							...(execution.skippedGates ?? []),
-							...stopping.map(outcome => ({ gate: outcome.gate, actor, at })),
-						];
+						next = {
+							...next,
+							skippedGates: [
+								...(execution.skippedGates ?? []),
+								...stopping.map(outcome => ({ gate: outcome.gate, actor, at })),
+							],
+						};
 						yield* store.audit(
 							actor,
-							'promotion.checks.skip',
+							'execution.checks.skip',
 							`${id}: ${stopping.map(outcome => gateLabel(outcome.gate)).join(', ')}`,
 						);
 					} else {

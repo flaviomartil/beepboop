@@ -1,21 +1,21 @@
 import { Schema } from 'effect';
 import { decodeSync, mutableStruct } from '@/kernel/schema/structs.ts';
-import { currentState, executionSchema, identifyExecution } from '@/release/domain/execution/codec-v1.ts';
-import type { SubscriptionDelivery } from '@/release/domain/execution/types.ts';
+import type { Execution, SubscriptionDelivery } from '@/release/domain/execution/types.ts';
 
 const deliveryFields = {
 	id: Schema.String,
 	eventId: Schema.String,
 	repositoryId: Schema.Finite,
 };
-const deliverySchema: Schema.Codec<SubscriptionDelivery, unknown> = Schema.Union([
-	mutableStruct({ ...deliveryFields, execution: executionSchema }),
+const deliverySchema = Schema.Union([
+	mutableStruct({ ...deliveryFields, execution: Schema.Unknown }),
 	mutableStruct({ ...deliveryFields, issue: mutableStruct({ title: Schema.String, body: Schema.String }) }),
 ]);
 
-export function decodeDeliveryV1(value: unknown): SubscriptionDelivery {
+export function decodeDeliveryV1(
+	value: unknown,
+	decodeExecution: (value: unknown) => Execution,
+): SubscriptionDelivery {
 	const delivery = decodeSync(deliverySchema, value);
-	return 'execution' in delivery
-		? { ...delivery, execution: currentState(identifyExecution(delivery.execution)) }
-		: delivery;
+	return 'execution' in delivery ? { ...delivery, execution: decodeExecution(delivery.execution) } : delivery;
 }

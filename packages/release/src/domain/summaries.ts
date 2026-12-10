@@ -1,33 +1,43 @@
 import { operations } from '@/domain/configuration/schema.ts';
+import {
+	activeStates,
+	settledStates,
+	statesNeedingAttention,
+	statesShowingTheGitHubRunLabel,
+	unfinishedStates,
+} from '@/domain/execution-state-groups.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
 import { matchesPackage, matchesPublication, selectorKey } from '@/domain/package-identity.ts';
-import { compare, semVer } from '@/domain/version.ts';
+import { prepareOperation, releaseOperation } from '@/domain/release-operation.ts';
+import { compareVersions } from '@/domain/semver.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
+import { semVer } from '@/domain/version.ts';
 import { safeDecode } from '@/kernel/schema/structs.ts';
-import type { Publication } from '@/publication/publication.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
+import { listOrder } from '@/release/domain/execution/order.ts';
 import { githubRunLabel } from '@/release/domain/execution/run-labels.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
-import { listOrder, unfinishedStates } from '@/release/domain/execution-order.ts';
 
-export const activeStates: readonly string[] = ['running', 'ready', 'dispatching', 'verifying'];
-
-export function publishesAutomatically(run: Execution): boolean {
-	return run.state === 'awaiting-approval'
-		&& (run.configuration.streams[run.stream]?.promote.approval === 'push' || run.approvedBy !== undefined);
+export function publishesAutomatically(execution: Execution): boolean {
+	return execution.state === 'awaiting-approval'
+		&& (execution.configuration.streams[execution.stream]?.release.publishWhen === 'version-commit-pushed'
+			|| execution.approvedBy !== undefined);
 }
 
 export const checksPolicy = 'Releases once the commit is verified and its checks pass';
 
-export function runStateLabel(run: Execution): string {
-	if (publishesAutomatically(run)) return 'waiting for checks';
+export function executionStateLabel(execution: Execution): string {
+	if (publishesAutomatically(execution)) return 'waiting for checks';
 	if (
-		run.github && run.github.kind !== 'succeeded' && ['running', 'blocked', 'uncertain', 'failed'].includes(run.state)
+		execution.github && execution.github.kind !== 'succeeded'
+		&& statesShowingTheGitHubRunLabel.includes(execution.state)
 	) {
-		return githubRunLabel(run.github);
+		return githubRunLabel(execution.github);
 	}
-	return runStateLabels[run.state];
+	return executionStateLabels[execution.state];
 }
 
-const runStateLabels = {
+const executionStateLabels = {
 	pending: 'waiting to start',
 	'awaiting-approval': 'waiting for you to publish',
 	blocked: 'blocked',
@@ -41,35 +51,37 @@ const runStateLabels = {
 	uncertain: 'outcome unknown',
 } as const satisfies Record<Execution['state'], string>;
 
-function target(run: Execution): string {
-	const plan = run.managed?.plan ?? run.plan;
-	const groups = plan && 'groups' in plan ? plan.groups.map(group => [group.id, group.version, group.packages]) : null;
-	const known = run.version !== undefined || run.releaseSet !== undefined || run.package !== undefined || groups;
+function target(execution: Execution): string {
+	const plan = execution.preparation?.plan;
+	const groups = plan?._tag === 'ReleaseSet'
+		? plan.groups.map(group => [group.id, group.version, group.packages])
+		: null;
+	const known = execution.version !== undefined || execution.releaseSet !== undefined || execution.package !== undefined
+		|| groups;
 	return JSON.stringify([
-		run.version ?? null,
-		run.releaseSet?.group ?? null,
-		run.package ?? null,
+		execution.version ?? null,
+		execution.releaseSet?.group ?? null,
+		execution.package ?? null,
 		groups,
-		known ? null : run.id,
+		known ? null : execution.id,
 	]);
 }
 
-const settledStates: readonly string[] = ['succeeded', 'failed', 'cancelled'];
 const awaitedOutcomes: readonly string[] = ['waiting', 'pending', 'rate-limited'];
 
 function publishing(
-	runs: readonly Execution[],
+	executions: readonly Execution[],
 	latest: Execution,
 	publications: readonly { id: string; outcome: string }[],
 ): boolean {
 	const stream = latest.configuration.streams[latest.stream];
 	if (
 		!stream || latest.state !== 'succeeded'
-		|| !runs.some(run => run.operation === 'promote' && run.state === 'succeeded')
+		|| !executions.some(execution => execution.operation === releaseOperation && execution.state === 'succeeded')
 		|| publications.some(publication => publication.outcome === 'failed' || publication.outcome === 'uncertain')
 	) return false;
 	const owners = [...operations(stream)].filter(([operation]) =>
-		!runs.some(run => run.operation === operation && settledStates.includes(run.state))
+		!executions.some(execution => execution.operation === operation && settledStates.includes(execution.state))
 	);
 	return publications.some(publication =>
 		awaitedOutcomes.includes(publication.outcome)
@@ -85,7 +97,7 @@ export function byAge(a: Execution, b: Execution): number {
 
 export interface CompletedRelease {
 	repositoryId: number;
-	stream: string;
+	stream: StreamName;
 	group?: string;
 	version: string;
 	completedAt: number;
@@ -96,36 +108,42 @@ export function needingUser(
 	completed: readonly CompletedRelease[] = [],
 ): ReadonlySet<string> {
 	const keys = new Map(
-		executions.map(run => [run, JSON.stringify([run.repositoryId, run.stream, run.operation, target(run)])]),
+		executions.map(
+			execution => [
+				execution,
+				JSON.stringify([execution.repositoryId, execution.stream, execution.operation, target(execution)]),
+			],
+		),
 	);
 	const newest = new Map<string, Execution>();
-	for (const [run, key] of keys) {
+	for (const [execution, key] of keys) {
 		const current = newest.get(key);
-		if (!current || byAge(current, run) < 0) newest.set(key, run);
+		if (!current || byAge(current, execution) < 0) newest.set(key, execution);
 	}
 	const covers = (later: string | undefined, earlier: string | undefined, same: boolean) => {
 		const next = safeDecode(semVer, later), previous = safeDecode(semVer, earlier);
 		if (!next.success) return false;
 		if (!previous.success) return true;
-		const order = compare(next.data, previous.data);
+		const order = compareVersions(next.data, previous.data);
 		return order > 0 || (same && order === 0);
 	};
-	const superseded = (run: Execution) =>
+	const superseded = (execution: Execution) =>
 		completed.some(other =>
-			other.repositoryId === run.repositoryId && other.stream === run.stream && other.completedAt > run.updatedAt
-			&& other.group === run.releaseSet?.group
-			&& covers(other.version, run.version, run.operation === 'prepare')
+			other.repositoryId === execution.repositoryId && other.stream === execution.stream
+			&& other.completedAt > execution.updatedAt
+			&& other.group === execution.releaseSet?.group
+			&& covers(other.version, execution.version, execution.operation === prepareOperation)
 		);
 	const needing = new Set<string>();
-	for (const [run, key] of keys) {
-		const replaced = newest.get(key) !== run;
+	for (const [execution, key] of keys) {
+		const replaced = newest.get(key) !== execution;
 		if (
-			run.state === 'awaiting-approval'
-				? !publishesAutomatically(run)
-				: run.state === 'blocked' || run.state === 'uncertain'
+			execution.state === 'awaiting-approval'
+				? !publishesAutomatically(execution)
+				: execution.state === 'blocked' || execution.state === 'uncertain'
 				? true
-				: (run.state === 'failed' || run.state === 'cancelled') && !replaced && !superseded(run)
-		) needing.add(run.id);
+				: (execution.state === 'failed' || execution.state === 'cancelled') && !replaced && !superseded(execution)
+		) needing.add(execution.id);
 	}
 	return needing;
 }
@@ -148,11 +166,13 @@ export function releaseSummaries(
 		else groups.set(identity, [execution]);
 	}
 	return [...groups.values()].map(group => {
-		const runs = group.sort(byAge);
-		const latest = runs[runs.length - 1] ?? runs[0];
-		const required = latest.releaseSet?.required ?? latest.configuration.streams[latest.stream]?.required ?? [];
+		const executions = group.sort(byAge);
+		const latest = executions[executions.length - 1] ?? executions[0];
+		const required = latest.releaseSet?.mustPublish ?? latest.configuration.streams[latest.stream]?.mustPublish ?? [];
 		const publications = required.map(id => {
-			const reports = runs.flatMap(run => run.publications.filter(publication => matchesPublication(id, publication)));
+			const reports = executions.flatMap(execution =>
+				execution.publications.filter(publication => matchesPublication(id, publication))
+			);
 			const succeeded = reports.find(report => report.outcome === 'succeeded');
 			const registered = repositories.find(repository => repository.id === latest.repositoryId)?.inventory.packages
 				.some(pkg =>
@@ -164,21 +184,21 @@ export function releaseSummaries(
 			return { id, outcome };
 		});
 		const verified = publications.filter(p => p.outcome === 'succeeded').length;
-		const awaiting = publishing(runs, latest, publications);
+		const awaiting = publishing(executions, latest, publications);
 		return {
 			repository: latest.repository,
 			stream: latest.stream,
 			commit: latest.sourceSha,
 			version: latest.version,
-			runs,
+			executions,
 			latest,
 			publications,
 			verified,
-			updatedAt: Math.max(...runs.map(run => run.updatedAt)),
+			updatedAt: Math.max(...executions.map(execution => execution.updatedAt)),
 			publishing: awaiting,
-			unfinished: awaiting || runs.some(run => unfinishedStates.includes(run.state)),
-			attention: runs.some(run => needing.has(run.id)),
-			needing: runs.filter(run => needing.has(run.id)).map(run => run.id),
+			unfinished: awaiting || executions.some(execution => unfinishedStates.includes(execution.state)),
+			attention: executions.some(execution => needing.has(execution.id)),
+			needing: executions.filter(execution => needing.has(execution.id)).map(execution => execution.id),
 		};
 	}).sort((a, b) =>
 		listOrder(
@@ -188,38 +208,67 @@ export function releaseSummaries(
 	);
 }
 
-export type ReleaseSetState = 'succeeded' | 'needs attention' | 'waiting for you to publish' | 'in progress';
+export type ReleaseSummary = ReturnType<typeof releaseSummaries>[number];
+
+export type ReleaseProgress =
+	| { kind: 'publishing-automatically' }
+	| { kind: 'awaiting-approval' }
+	| { kind: 'attention' }
+	| { kind: 'in-progress' }
+	| { kind: 'waiting-to-start' }
+	| { kind: 'verified' }
+	| { kind: 'publishing' }
+	| { kind: 'prepared' }
+	| { kind: 'execution'; state: Execution['state'] };
+
+export function releaseProgress(release: ReleaseSummary): ReleaseProgress {
+	const { latest } = release;
+	if (publishesAutomatically(latest)) return { kind: 'publishing-automatically' };
+	if (latest.state === 'awaiting-approval') return { kind: 'awaiting-approval' };
+	if (release.attention) return { kind: 'attention' };
+	if (activeStates.includes(latest.state)) return { kind: 'in-progress' };
+	if (latest.state === 'pending') return { kind: 'waiting-to-start' };
+	if (release.publications.length && release.verified === release.publications.length) return { kind: 'verified' };
+	if (release.publishing) return { kind: 'publishing' };
+	if (latest.state === 'succeeded' && latest.operation === prepareOperation) return { kind: 'prepared' };
+	return { kind: 'execution', state: latest.state };
+}
+
+export const releaseSetStates = ['succeeded', 'attention', 'awaiting-approval', 'in-progress'] as const;
+export type ReleaseSetState = (typeof releaseSetStates)[number];
 
 /** Group the operations of one frozen monorepo release, including independent versions. */
 export function releaseSetSummaries(executions: Execution[]) {
-	const sets = new Map<string, { first: Execution; operationCount?: number; runs: Execution[] }>();
+	const sets = new Map<string, { first: Execution; operationCount?: number; executions: Execution[] }>();
 	for (const execution of executions) {
 		const id = execution.releaseSet?.workflowId;
 		if (!id) continue;
 		const set = sets.get(id);
-		if (set) set.runs.push(execution);
-		else sets.set(id, { first: execution, operationCount: execution.releaseSet?.operationCount, runs: [execution] });
+		if (set) set.executions.push(execution);
+		else {
+			sets.set(id, { first: execution, operationCount: execution.releaseSet?.operationCount, executions: [execution] });
+		}
 	}
-	return [...sets].map(([id, { first, operationCount, runs }]) => {
-		const total = operationCount ?? runs.length;
-		const complete = runs.filter(run => run.state === 'succeeded').length;
-		const error = runs.find(run => run.releaseSet?.workflowError)?.releaseSet?.workflowError;
+	return [...sets].map(([id, { first, operationCount, executions }]) => {
+		const total = operationCount ?? executions.length;
+		const complete = executions.filter(execution => execution.state === 'succeeded').length;
+		const error = executions.find(execution => execution.releaseSet?.workflowError)?.releaseSet?.workflowError;
 		const attention = Boolean(error)
-			|| runs.some(run => ['blocked', 'failed', 'cancelled', 'uncertain'].includes(run.state));
+			|| executions.some(execution => statesNeedingAttention.includes(execution.state));
 		const state: ReleaseSetState = complete === total
 			? 'succeeded'
 			: attention
-			? 'needs attention'
-			: runs.some(run => run.state === 'awaiting-approval' && !publishesAutomatically(run))
-			? 'waiting for you to publish'
-			: 'in progress';
+			? 'attention'
+			: executions.some(execution => execution.state === 'awaiting-approval' && !publishesAutomatically(execution))
+			? 'awaiting-approval'
+			: 'in-progress';
 		return {
 			id,
 			repository: first.repository,
 			sourceSha: first.sourceSha,
 			total,
 			complete,
-			runs,
+			executions,
 			error,
 			recoveryId: first.id,
 			state,

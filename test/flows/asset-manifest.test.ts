@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
-import { parseAssetManifest } from '@/actions/asset-manifest.ts';
+import { assetManifestFormat, parseAssetManifest } from '@/actions/asset-manifest.ts';
 
 const digest = 'ab'.repeat(32);
-const first = { asset: 'dist/pkg,1.zip', sha256: digest, displayname: 'Linux "x86"', name: 'linux.zip' };
+const first = { asset: 'dist/pkg,1.zip', sha256: digest, label: 'Linux "x86"', name: 'linux.zip' };
 const second = { asset: 'dist/pkg 2.zip' };
 
 test('all structured manifests retain paths, digest, display label and optional filename', () => {
@@ -16,7 +16,7 @@ test('all structured manifests retain paths, digest, display label and optional 
 	expect(parseAssetManifest(JSON.stringify(expected), 'json')).toEqual(expected);
 	expect(parseAssetManifest(expected.map(item => JSON.stringify(item)).join('\r\n'), 'ndjson')).toEqual(expected);
 	expect(parseAssetManifest('dist/a,,Mac binary\ndist/b', 'csv')).toEqual([
-		{ asset: 'dist/a', displayname: 'Mac binary' },
+		{ asset: 'dist/a', label: 'Mac binary' },
 		{ asset: 'dist/b' },
 	]);
 	expect(parseAssetManifest(`\n${first.asset}\r\n${second.asset}\n`, 'nl-sv')).toEqual([
@@ -40,11 +40,23 @@ test('invalid records and duplicate output names fail before upload', () => {
 			['json', '[]'],
 			['tsv', '\n'],
 			['json', '{"asset":"file"}'],
-			['invalid', 'a'],
 		] as const
 	) {
 		expect(() => parseAssetManifest(source, format)).toThrow();
 	}
+	expect(() => assetManifestFormat('invalid')).toThrow('Unknown asset manifest format: invalid');
+	expect(assetManifestFormat(undefined)).toBe('auto');
+	expect(assetManifestFormat('tsv')).toBe('tsv');
+});
+
+test('a label column names the display label, and the deprecated displayname column still does', () => {
+	expect(parseAssetManifest('asset,label\ndist/a,Linux', 'csv')).toEqual([{ asset: 'dist/a', label: 'Linux' }]);
+	expect(parseAssetManifest('[{"asset":"dist/a","displayname":"Linux"}]', 'json')).toEqual([
+		{ asset: 'dist/a', label: 'Linux' },
+	]);
+	expect(() => parseAssetManifest('[{"asset":"dist/a","label":"A","displayname":"B"}]', 'json')).toThrow(
+		'Set either label or displayname for dist/a',
+	);
 });
 
 test('inline asset manifests infer the format and keep labels and digests', () => {
@@ -56,10 +68,10 @@ test('inline asset manifests infer the format and keep labels and digests', () =
 			['asset', 'sha256', 'displayname'].join(delimiter),
 			['dist/pkg', digest, 'Linux binary'].join(delimiter),
 		].join('\n');
-		expect(parseAssetManifest(source)).toEqual([{ asset: 'dist/pkg', sha256: digest, displayname: 'Linux binary' }]);
+		expect(parseAssetManifest(source)).toEqual([{ asset: 'dist/pkg', sha256: digest, label: 'Linux binary' }]);
 	}
 	expect(parseAssetManifest('dist/archive,,Compressed archive')).toEqual([
-		{ asset: 'dist/archive', displayname: 'Compressed archive' },
+		{ asset: 'dist/archive', label: 'Compressed archive' },
 	]);
 	expect(parseAssetManifest('dist/pkg 1.zip\r\ndist/pkg 2.zip\n')).toEqual([{ asset: 'dist/pkg 1.zip' }, second]);
 	expect(() => parseAssetManifest('[{"asset": "missing closing bracket"}')).toThrow();
@@ -69,7 +81,7 @@ test('recognized manifest extensions select the parser and an explicit format ov
 	const source = 'dist/build,,Linux binary';
 	expect(parseAssetManifest(source, 'auto', 'dist/assets.nl-sv')).toEqual([{ asset: source }]);
 	expect(parseAssetManifest(source, 'csv', 'dist/assets.nl-sv')).toEqual([
-		{ asset: 'dist/build', displayname: 'Linux binary' },
+		{ asset: 'dist/build', label: 'Linux binary' },
 	]);
 	expect(() => parseAssetManifest('dist/not-json', 'auto', 'dist/assets.json')).toThrow();
 	expect(parseAssetManifest(JSON.stringify([second]), 'auto', 'dist/manifest')).toEqual([second]);
@@ -87,7 +99,7 @@ test('single-column CSV quoting survives automatic detection across records', ()
 		{ asset: 'part "two".zip' },
 	]);
 	expect(parseAssetManifest('"dist/pkg,1.zip"\t\tLinux binary')).toEqual([
-		{ asset: 'dist/pkg,1.zip', displayname: 'Linux binary' },
+		{ asset: 'dist/pkg,1.zip', label: 'Linux binary' },
 	]);
 	expect(parseAssetManifest(quoted, 'nl-sv')).toEqual([{ asset: quoted }]);
 	expect(() => parseAssetManifest('"unclosed')).toThrow();

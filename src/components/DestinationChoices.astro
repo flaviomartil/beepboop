@@ -1,6 +1,9 @@
 ---
-import type { NotificationKind } from '@/domain/catalog.ts';
-import { notificationKindLabels, notificationKinds } from '@/domain/catalog.ts';
+import type { NotificationKind } from '@/domain/notification-kinds.ts';
+import {
+	notificationKindLabels,
+	notificationKinds,
+} from '@/domain/notification-kinds.ts';
 
 interface Props {
 	secrets: readonly { alias: string }[];
@@ -20,9 +23,9 @@ const { secrets, kind, credential } = Astro.props;
 	</select>
 </label>
 <label>
-	Webhook URL secret
+	Webhook URL credential
 	<select name="credential" required>
-		{credential === undefined && <option value="">Choose a secret</option>}
+		{credential === undefined && <option value="">Choose a credential</option>}
 		{secrets.map(secret => (
 			<option value={secret.alias} selected={secret.alias === credential}>
 				{secret.alias}

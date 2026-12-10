@@ -1,29 +1,30 @@
 import { expect, spyOn, test } from 'bun:test';
-import { call, cliTransport, discoveredWidget } from '@root/test/support/client';
-import { durableObjectState } from '@root/test/support/do-storage';
-import { widget } from '@root/test/support/repositories';
-import type { World } from '@root/test/support/world';
-import { adminSubject, eachWorld, epoch, issuer, origin } from '@root/test/support/world';
+import { call, cliTransport, discoveredWidget } from '@root/test/support/client.ts';
+import { durableObjectState } from '@root/test/support/do-storage.ts';
+import { widget } from '@root/test/support/repositories.ts';
+import type { World } from '@root/test/support/world.ts';
+import { adminSubject, eachWorld, epoch, issuer, origin } from '@root/test/support/world.ts';
 import { Cause, Clock, Deferred, Effect, Exit, Fiber, Layer, Logger, Result, Schema } from 'effect';
 import { TestClock } from 'effect/testing';
 import { decodeJwt } from 'jose';
-import { exchange, failureOf } from '@/actions/protocol.ts';
-import { pullRequestTransport } from '@/actions/pull-request.ts';
+import { exchange, failureOf, modeRoutes } from '@/actions/protocol.ts';
+import { pullRequestGitHub } from '@/actions/pull-request.ts';
 import { workflowIdentity } from '@/auth/actions-oidc.ts';
 import { administrator } from '@/auth/admin.ts';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { Automation, applicationLayer } from '@/automation/service';
-import { routes } from '@/contract/routes';
+import { Automation, applicationLayerFromUnparsedBindings } from '@/automation/service.ts';
+import { routes } from '@/contract/routes.ts';
 import { configurationSchema } from '@/domain/configuration/schema.ts';
+import { readEach } from '@/domain/problems/decoding.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { logFailure } from '@/domain/problems/failure-log.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
 import { semVer } from '@/domain/version.ts';
-import { failure } from '@/kernel/errors/classify.ts';
-import { readEach } from '@/kernel/errors/decoding.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
-import { logFailure } from '@/kernel/logging/failure-log.ts';
 import { decodeSync, encodeSync, mapped } from '@/kernel/schema/structs.ts';
-import { encodeConfigurationV1, storedConfiguration } from '@/persistence/codecs/configuration';
+import { encodeConfigurationV1, storedConfiguration } from '@/persistence/codecs/configuration.ts';
 import { AutomationCoordinator } from '@/server/durable/automation-coordinator.ts';
+import { failure } from '@/server/failure.ts';
 
 let world: World;
 eachWorld(created => {
@@ -58,7 +59,7 @@ test('requests and durable release preparation use supplied dependencies with gl
 		new Request(`${origin}${routes.authenticatorsOptions.path}`, {
 			method: 'POST',
 			headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
-			body: JSON.stringify({ register: true }),
+			body: JSON.stringify({ kind: 'register' }),
 		}),
 	);
 	expect(security.status).toBe(200);
@@ -107,10 +108,10 @@ test('Action response readers cancel and release their locks on interruption', a
 				headers: { 'Content-Type': 'application/json' },
 			});
 			const read = path === 'success'
-				? exchange('begin', Effect.succeed(response))
+				? exchange(modeRoutes.begin, Effect.succeed(response))
 				: path === 'failure'
 				? failureOf(response)
-				: pullRequestTransport('token', () => Promise.resolve(response))('GET', '/test');
+				: pullRequestGitHub('token', () => Promise.resolve(response)).send('GET', '/test', undefined);
 			const fiber = yield* Effect.forkChild(read);
 			yield* Deferred.await(started);
 			yield* Fiber.interrupt(fiber);
@@ -124,11 +125,11 @@ test('the pull-request Action aborts an in-flight request on interruption', asyn
 	await Effect.runPromise(Effect.gen(function*() {
 		const started = yield* Deferred.make<void>();
 		let signal: AbortSignal | null | undefined;
-		const request = pullRequestTransport('token', (_url, init) => {
+		const request = pullRequestGitHub('token', (_url, init) => {
 			signal = init?.signal;
 			Deferred.doneUnsafe(started, Exit.void);
 			return new Promise<Response>(() => {});
-		})('GET', '/test');
+		}).send('GET', '/test', undefined);
 		const fiber = yield* Effect.forkChild(request);
 		yield* Deferred.await(started);
 		yield* Fiber.interrupt(fiber);
@@ -201,7 +202,7 @@ test('authentication caches JWKS across application layers, isolates transports,
 			service.authentication.workflowKeys,
 		));
 	const run = <A, E>(effect: Effect.Effect<A, E, Automation>, http = transport) =>
-		Effect.runPromise(effect.pipe(Effect.provide(applicationLayer(world.env, undefined, http))));
+		Effect.runPromise(effect.pipe(Effect.provide(applicationLayerFromUnparsedBindings(world.env, undefined, http))));
 	expect(await run(admin)).toBe(adminSubject);
 	expect((await run(workflow)).runId).toBe(1);
 	unavailable = true;
@@ -250,7 +251,7 @@ test('concurrent JWKS fetches retain independent cancellation and successful key
 					? administrator(adminRequest, world.env, service.authentication).pipe(Effect.asVoid)
 					: workflowIdentity(workflowRequest, origin, Number(world.env.OWNER_ID), service.authentication.workflowKeys)
 						.pipe(Effect.asVoid));
-			const check = verify.pipe(Effect.provide(applicationLayer(world.env, undefined, transport)));
+			const check = verify.pipe(Effect.provide(applicationLayerFromUnparsedBindings(world.env, undefined, transport)));
 			const interrupted = yield* Effect.forkChild(check);
 			yield* Deferred.await(first);
 			const successful = yield* Effect.forkChild(check);
@@ -275,7 +276,7 @@ test('normalization codecs validate their output and round-trip canonical persis
 	const configuration = decodeSync(configurationSchema, {
 		streams: {
 			main: {
-				promote: {
+				release: {
 					workflow: {
 						file: 'publish.yml',
 						setup: { existingTriggers: 'replace-with-dispatch', commands: 'npm publish' },
@@ -303,13 +304,14 @@ test('unreadable stored data stays recoverable while decoder defects escape', as
 	expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
 	const repository = widget(world.github);
 	const instance = world.coordinators.instance(String(repository.id));
+	await instance.startupFinished();
 	const value = {
 		get id() {
 			throw bug;
 		},
 	};
 	spyOn(instance.storage, 'list').mockResolvedValue(new Map([['execution:broken', value]]));
-	const rejected: unknown = await instance.object.preparationResults('main', '1.0.0').catch(error => error);
+	const rejected: unknown = await instance.object.preparationResults(defaultStreamName, '1.0.0').catch(error => error);
 	expect(rejected).toBeInstanceOf(Error);
 	expect(rejected instanceof Error && Cause.isCause(rejected.cause) && Cause.hasDies(rejected.cause)).toBe(true);
 });

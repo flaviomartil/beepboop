@@ -9,7 +9,6 @@ app-manifest.json
 
 # Generated application bundles
 /dist/
-/src/**/dist/
 /packages/actions/actions/**/dist/
 
 .astro/

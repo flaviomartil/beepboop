@@ -1,12 +1,13 @@
 import { Clock, Context, Effect, Layer, Ref, Schema, Semaphore } from 'effect';
-import type { ProjectedEntity } from '@/contract/changes';
-import { projectedEntities } from '@/contract/changes';
-import { recover } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { logFailure } from '@/kernel/logging/failure-log.ts';
+import type { ProjectedEntity } from '@/domain/change-feed.ts';
+import { projectedEntities } from '@/domain/change-feed.ts';
+import { executionStates } from '@/domain/execution-states.ts';
+import { recover } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { logFailure } from '@/domain/problems/failure-log.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
 import { looseStruct, mutableStruct, safeDecode } from '@/kernel/schema/structs.ts';
-import type { Projection } from '@/persistence/d1/projection';
+import type { Projection } from '@/persistence/d1/projection.ts';
 import type { Singleton, Write } from '@/persistence/durable/keyspace.ts';
 import { Keyspace } from '@/persistence/durable/keyspace.ts';
 import { DurableStorage } from '@/persistence/durable/storage.ts';
@@ -35,7 +36,7 @@ export interface JournalLayout {
 	readonly outbox: Keyspace<OutboxEntry>;
 	readonly sequence: Singleton<number>;
 }
-const projectedExecution = looseStruct({ state: Schema.String, updatedAt: Schema.Finite });
+const projectedExecution = looseStruct({ state: Schema.Literals(executionStates), updatedAt: Schema.Finite });
 
 function projection(entry: OutboxEntry, value: unknown, now: number): Projection | undefined {
 	if (value === undefined) return undefined;

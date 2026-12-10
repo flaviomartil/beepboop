@@ -1,43 +1,42 @@
-import { Context, Effect, Layer, Option, Schema } from 'effect';
+import { Context, Effect, Layer, Option } from 'effect';
 import type { RunIdentity } from '@/auth/actions-oidc.ts';
 import { requireImmutableReleases } from '@/automation/immutable-release.ts';
 import { Automation } from '@/automation/service.ts';
 import { TagSigning } from '@/automation/tag-signing.ts';
-import type { PackageTagPage } from '@/contract/views';
+import type { PackageTagPage } from '@/contract/views.ts';
+import type { Actor } from '@/domain/audit.ts';
+import { canVerifyPublication } from '@/domain/catalog.ts';
+import { retiredStates, statesAfterDispatch } from '@/domain/execution-state-groups.ts';
 import { packageId, publicationIdentity, publishablePackages } from '@/domain/package-identity.ts';
+import type { PackageTagView } from '@/domain/package-tag-page.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { logFailure, logRecovered } from '@/domain/problems/failure-log.ts';
 import type { RefPlan, RefState } from '@/domain/refs.ts';
 import { tagObjectId } from '@/domain/refs.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import type { StreamName } from '@/domain/stream-name.ts';
 import { semVer, tagFor } from '@/domain/version.ts';
-import {
-	comparisonSchema,
-	gitRefSchema,
-	releaseSchema,
-	workflowRunSchema,
-	workflowRunsSchema,
-} from '@/github/resources.ts';
+import { compareCommits } from '@/github/commit-resources.ts';
+import { readExistingGitRef } from '@/github/git-ref-resources.ts';
+import { readReleaseByTag } from '@/github/release-resources.ts';
 import { TagSigner } from '@/github/signing.ts';
-import { decodeError } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import { logFailure, logRecovered } from '@/kernel/logging/failure-log.ts';
+import { listWorkflowRunsForCommit, readWorkflowRunById } from '@/github/workflow-run-resources.ts';
 import { safeDecode } from '@/kernel/schema/structs.ts';
-import type { Publication } from '@/publication/publication.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import { verifiedPublication } from '@/publication/registries/verification.ts';
-import {
-	canVerifyPublication,
-	verifyPublication,
-	verifySecondaryPublications,
-} from '@/publication/registries/verify.ts';
+import { verifyPublication, verifySecondaryPublications } from '@/publication/registries/verify.ts';
 import { readDistributionArtifact } from '@/release/distribution/artifact.ts';
 import { createDistribution, readDistributionFile, readDistributionMode } from '@/release/distribution/validation.ts';
-import { mergePublications } from '@/release/domain/execution/execution.ts';
+import { mergePublications, withPublications } from '@/release/domain/execution/execution.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
-import type { PackageTagResult, PackageTagRow, Release } from '@/release/domain/package-tags.ts';
+import type { PackageTagRow, TaggedVersion } from '@/release/domain/package-tags.ts';
 import {
+	checkPackageTagPage,
+	checkPackageTagPages,
 	frozenPackageTagRows,
 	packageTagGroups,
-	packageTagPage,
-	packageTagPages,
 	packageTagRows,
 	taggedReleases,
 } from '@/release/domain/package-tags.ts';
@@ -68,13 +67,13 @@ export class RefPublication extends Context.Service<RefPublication, {
 		plan: RefPlan,
 		refs: RefState[],
 	) => Effect.Effect<string | undefined, DomainError>;
-	readonly promoted: (execution: Execution) => Effect.Effect<boolean, DomainError>;
+	readonly releaseCompleted: (execution: Execution) => Effect.Effect<boolean, DomainError>;
 	readonly modulePrefixes: (execution: Execution) => Effect.Effect<string[], DomainError>;
 	readonly versionTagged: (execution: Execution) => Effect.Effect<boolean, DomainError>;
 	readonly tagProblem: (execution: Execution, registries?: boolean) => Effect.Effect<string | undefined, DomainError>;
 	readonly reclaimable: (
 		repositoryId: number,
-		stream: string,
+		stream: StreamName,
 		version: string,
 		primary: string,
 		conflicts: RefState[],
@@ -82,10 +81,10 @@ export class RefPublication extends Context.Service<RefPublication, {
 	) => Effect.Effect<RefState[], DomainError>;
 	readonly packageTags: (
 		repositoryId: number,
-		stream: string,
+		stream: StreamName,
 		apply: boolean,
 		after: string | undefined,
-		actor: string,
+		actor: Actor,
 	) => Effect.Effect<PackageTagPage, DomainError>;
 	readonly tagPackagesLater: (committed: ExecutionCommitted) => Effect.Effect<void, DomainError>;
 }>()('beepboop/automation/RefPublication') {
@@ -108,15 +107,15 @@ export class RefPublication extends Context.Service<RefPublication, {
 				);
 			});
 
-			const promoted = (execution: Execution): Effect.Effect<boolean, DomainError> => {
-				if (execution.operation === 'promote') return Effect.succeed(true);
+			const releaseCompleted = (execution: Execution): Effect.Effect<boolean, DomainError> => {
+				if (execution.operation === releaseOperation) return Effect.succeed(true);
 				const visited = new Set<string>();
 				const approved = (current: Execution): Effect.Effect<boolean, DomainError> =>
 					Effect.gen(function*() {
 						if (visited.has(current.id)) return false;
 						visited.add(current.id);
 						if (current.state !== 'succeeded' || current.sourceSha !== execution.sourceSha) return false;
-						if (current.operation === 'promote') return true;
+						if (current.operation === releaseOperation) return true;
 						for (const dependency of current.dependencies) {
 							if (yield* approved(yield* executions.get(dependency))) return true;
 						}
@@ -157,16 +156,14 @@ export class RefPublication extends Context.Service<RefPublication, {
 				) return 'Distribution refs did not land';
 				const gateway = automation.gateway;
 				const token = yield* gateway.token(execution.repository, execution.repositoryId, { contents: 'read' });
-				const branch = yield* gateway.read(
-					gitRefSchema,
-					`/repos/${execution.repository}/git/ref/heads/${encodeURIComponent(evidence.branch)}`,
-					token,
-				);
+				const branch = yield* readExistingGitRef(gateway, execution.repository, 'heads', evidence.branch, token);
 				if (branch.object.type !== 'commit') return 'Distribution ancestry did not land';
 				if (branch.object.sha !== evidence.ancestryCommit) {
-					const compared = yield* gateway.read(
-						comparisonSchema,
-						`/repos/${execution.repository}/compare/${evidence.ancestryCommit}...${branch.object.sha}`,
+					const compared = yield* compareCommits(
+						gateway,
+						execution.repository,
+						evidence.ancestryCommit,
+						branch.object.sha,
 						token,
 					);
 					if (compared.status !== 'ahead' || compared.merge_base_commit.sha !== evidence.ancestryCommit) {
@@ -186,11 +183,11 @@ export class RefPublication extends Context.Service<RefPublication, {
 				const version = release.version;
 				if (!version || !conflicts.length || conflicts.some(tag => tag.name !== primary)) return [];
 				const releases = (yield* executions.all).filter(execution =>
-					execution.operation === 'promote' && execution.stream === release.stream
+					execution.operation === releaseOperation && execution.stream === release.stream
 					&& execution.version === version && execution.id !== release.id
 				);
 				const shipped = releases.some(execution =>
-					['succeeded', 'dispatching', 'running', 'uncertain', 'verifying'].includes(execution.state)
+					statesAfterDispatch.includes(execution.state)
 					|| execution.publications.some(publication =>
 						publication.outcome === 'succeeded' && !publication.id.startsWith('refs:')
 					)
@@ -199,10 +196,10 @@ export class RefPublication extends Context.Service<RefPublication, {
 				const owned: RefState[] = [];
 				for (const execution of releases) {
 					if (
-						!['failed', 'cancelled'].includes(execution.state)
+						!retiredStates.includes(execution.state)
 						|| (restartId !== undefined && restartId !== execution.id)
 						|| !execution.publications.some(publication =>
-							publication.id === 'refs:promote' && publication.outcome === 'succeeded'
+							publication.id === `refs:${releaseOperation}` && publication.outcome === 'succeeded'
 						)
 					) continue;
 					for (const change of execution.refPlan?.changes ?? []) {
@@ -234,30 +231,24 @@ export class RefPublication extends Context.Service<RefPublication, {
 				});
 				for (const execution of releases) {
 					if (execution.runId === undefined) continue;
-					const run = yield* gateway.read(
-						workflowRunSchema,
-						`/repos/${release.repository}/actions/runs/${execution.runId}`,
-						token,
-					);
+					const run = yield* readWorkflowRunById(gateway, release.repository, execution.runId, token);
 					if (run.status !== 'completed') return [];
 				}
 				for (const commit of new Set(owned.map(tag => tag.commit))) {
 					for (let page = 1;; page++) {
-						const { workflow_runs: runs } = yield* gateway.read(
-							workflowRunsSchema,
-							`/repos/${release.repository}/actions/runs?head_sha=${commit}&per_page=100&page=${page}`,
+						const { workflow_runs: runs } = yield* listWorkflowRunsForCommit(
+							gateway,
+							release.repository,
+							commit,
 							token,
+							page,
 						);
 						if (runs.some(run => run.status !== 'completed')) return [];
 						if (runs.length < 100) break;
 					}
 				}
 				for (const tag of owned) {
-					const published = yield* gateway.read(
-						Schema.NullOr(releaseSchema),
-						`/repos/${release.repository}/releases/tags/${encodeURIComponent(tag.name)}`,
-						token,
-					);
+					const published = yield* readReleaseByTag(gateway, release.repository, tag.name, token);
 					if (
 						published
 						&& !(published.draft
@@ -288,7 +279,7 @@ export class RefPublication extends Context.Service<RefPublication, {
 					const frozen = execution.configuration.streams[execution.stream];
 					const references = [
 						...(frozen?.packages ?? []),
-						...(frozen?.required ?? []),
+						...(frozen?.mustPublish ?? []),
 						...(execution.workflow?.publications ?? []),
 					];
 					for (const reference of references) {
@@ -332,7 +323,7 @@ export class RefPublication extends Context.Service<RefPublication, {
 				const context = gateway.verification(repository, repositoryId);
 				const create = (row: PackageTagRow) =>
 					signing.createTag(repository, repositoryId, { name: row.tag, commit: row.commit });
-				const check = (row: PackageTagRow): Effect.Effect<PackageTagResult> =>
+				const check = (row: PackageTagRow): Effect.Effect<PackageTagView> =>
 					Effect.gen(function*() {
 						const base = { tag: row.tag, version: row.version, commit: row.commit };
 						if (row.state === 'exists') return { ...base, outcome: 'exists' };
@@ -340,7 +331,7 @@ export class RefPublication extends Context.Service<RefPublication, {
 							return {
 								...base,
 								outcome: 'conflict',
-								reason: `${row.tag} already targets ${(row.target ?? '').slice(0, 12)}`,
+								reason: `${row.tag} already targets ${row.target.slice(0, 12)}`,
 							};
 						}
 						let published = false;
@@ -381,8 +372,8 @@ export class RefPublication extends Context.Service<RefPublication, {
 				const policy = workflow.refs;
 				const version = execution.version;
 				if (!policy || !version) return yield* precondition('No configured ref operation');
-				if (!(yield* promoted(execution))) {
-					return yield* precondition('Ref operation requires completed promotion');
+				if (!(yield* releaseCompleted(execution))) {
+					return yield* precondition('Ref operation requires a completed release');
 				}
 				const gateway = automation.gateway;
 				const complete = request._tag === 'CompleteRefs';
@@ -413,7 +404,8 @@ export class RefPublication extends Context.Service<RefPublication, {
 						);
 					}
 				}
-				if (!execution.refPlan) {
+				let plan = execution.refPlan;
+				if (!plan) {
 					if (complete) return yield* precondition('Ref plan has not been authorized');
 					const read = yield* gateway.token(execution.repository, execution.repositoryId, { contents: 'read' });
 					yield* requireImmutableReleases({
@@ -474,16 +466,15 @@ export class RefPublication extends Context.Service<RefPublication, {
 						yield* modulePrefixes(execution),
 						execution.reclaims ?? [],
 					);
-					execution.refPlan = yield* signing.sign({
+					plan = yield* signing.sign({
 						repository: execution.repository,
 						executionId: id,
 						version,
 						changes,
 						...(distribution ? { distribution } : {}),
 					});
-					yield* executions.put(execution);
+					yield* executions.put({ ...execution, refPlan: plan });
 				}
-				const plan = execution.refPlan;
 				if (!complete && plan.distribution && policy.distribution) {
 					if (
 						files.length !== policy.distribution.files.length
@@ -524,8 +515,8 @@ export class RefPublication extends Context.Service<RefPublication, {
 				if (complete) {
 					const problem = yield* distributionProblem(execution, plan, refs);
 					if (problem) return yield* precondition(problem);
-					if (request.versionTag) {
-						const tag = request.versionTag;
+					const tag = request.versionTag;
+					if (tag) {
 						const primary = plan.changes[0];
 						if (
 							policy.phase !== 'version' || tag.name !== `${policy.prefix}${version}`
@@ -538,17 +529,19 @@ export class RefPublication extends Context.Service<RefPublication, {
 						if (execution.confirmedTagOid && execution.confirmedTagOid !== tag.oid) {
 							return yield* precondition('Confirmed version tag changed');
 						}
-						execution.confirmedTagOid = tag.oid;
 					}
-					execution.publications = yield* mergePublications(execution.publications, [{
-						id: `refs:${execution.operation}`,
-						manager: 'workflow',
-						name: execution.repository,
-						version,
-						outcome: 'succeeded',
-						required: true,
-					}]);
-					yield* executions.put(execution);
+					const confirmed: Execution = tag ? { ...execution, confirmedTagOid: tag.oid } : execution;
+					yield* executions.put(withPublications(
+						confirmed,
+						yield* mergePublications(confirmed.publications, [{
+							id: `refs:${confirmed.operation}`,
+							manager: 'workflow',
+							name: confirmed.repository,
+							version,
+							outcome: 'succeeded',
+							required: true,
+						}]),
+					));
 				}
 				return plan;
 			});
@@ -556,7 +549,7 @@ export class RefPublication extends Context.Service<RefPublication, {
 			return RefPublication.of({
 				refs: publishRefs,
 				distributionProblem,
-				promoted,
+				releaseCompleted,
 				modulePrefixes,
 				versionTagged: Effect.fnUntraced(function*(execution: Execution) {
 					const policy = execution.workflow?.refs;
@@ -568,7 +561,7 @@ export class RefPublication extends Context.Service<RefPublication, {
 				tagProblem: Effect.fnUntraced(function*(execution: Execution, registries = false) {
 					const policy = execution.workflow?.refs;
 					const version = safeDecode(semVer, execution.version);
-					if (execution.operation !== 'promote' || !policy || !version.success) return undefined;
+					if (execution.operation !== releaseOperation || !policy || !version.success) return undefined;
 					const refs = yield* automation.gateway.tagRefs(execution.repository, execution.repositoryId);
 					const conflict = tagConflict(
 						policy,
@@ -589,7 +582,7 @@ export class RefPublication extends Context.Service<RefPublication, {
 				}),
 				reclaimable: Effect.fnUntraced(function*(
 					repositoryId: number,
-					stream: string,
+					stream: StreamName,
 					version: string,
 					primary: string,
 					conflicts: RefState[],
@@ -602,10 +595,10 @@ export class RefPublication extends Context.Service<RefPublication, {
 				}),
 				packageTags: Effect.fnUntraced(function*(
 					repositoryId: number,
-					stream: string,
+					stream: StreamName,
 					apply: boolean,
 					after: string | undefined,
-					actor: string,
+					actor: Actor,
 				) {
 					const record = yield* automation.store.repositories.get(repositoryId);
 					if (!record?.configuration) return yield* precondition('Repository not configured');
@@ -613,7 +606,7 @@ export class RefPublication extends Context.Service<RefPublication, {
 					if (!configured) return yield* precondition(`Unknown stream ${stream}`);
 					const references = configured.packageTags ?? [];
 					if (!references.length) return yield* precondition(`Stream ${stream} names no packageTags`);
-					const policy = configured.promote.workflow?.refs;
+					const policy = configured.release.workflow?.refs;
 					if (policy?.phase !== 'version') {
 						return yield* precondition(`Stream ${stream} pushes no version tag, so its packages get no tags`);
 					}
@@ -624,7 +617,7 @@ export class RefPublication extends Context.Service<RefPublication, {
 						refs => packageTagRows(groups, taggedReleases(policy.prefix, refs), refs),
 						apply,
 					);
-					const page = yield* packageTagPage(work.rows, after, work.check);
+					const page = yield* checkPackageTagPage(work.rows, after, work.check);
 					if (apply) {
 						const created = page.results.filter(result => result.outcome === 'created').map(result => result.tag);
 						yield* automation.store.audit(
@@ -637,20 +630,20 @@ export class RefPublication extends Context.Service<RefPublication, {
 				}),
 				tagPackagesLater: Effect.fnUntraced(function*({ execution, previous }: ExecutionCommitted) {
 					if (execution.state !== 'succeeded' || previous?.state === 'succeeded') return;
-					const promotion = execution.operation === 'promote'
+					const releaseExecution = execution.operation === releaseOperation
 						? execution
 						: execution.version === undefined
 						? undefined
 						: (yield* executions.all).find(other =>
-							other.operation === 'promote' && other.state === 'succeeded' && other.stream === execution.stream
+							other.operation === releaseOperation && other.state === 'succeeded' && other.stream === execution.stream
 							&& other.version === execution.version
 						);
-					const references = promotion?.configuration.streams[promotion.stream]?.packageTags;
-					const policy = promotion?.workflow?.refs;
-					const version = promotion?.version;
-					if (!promotion || !references?.length || policy?.phase !== 'version' || !version) return;
-					const release: Release = { version, commit: promotion.sourceSha };
-					const frozen = promotion.packageTags;
+					const references = releaseExecution?.configuration.streams[releaseExecution.stream]?.packageTags;
+					const policy = releaseExecution?.workflow?.refs;
+					const version = releaseExecution?.version;
+					if (!releaseExecution || !references?.length || policy?.phase !== 'version' || !version) return;
+					const release: TaggedVersion = { version, commit: releaseExecution.sourceSha };
+					const frozen = releaseExecution.packageTags;
 					const work = Effect.gen(function*() {
 						const packages = frozen
 							? []
@@ -664,7 +657,7 @@ export class RefPublication extends Context.Service<RefPublication, {
 									: packageTagRows(packageTagGroups(references, policy.prefix, packages), [release], refs),
 							true,
 						);
-						const results = yield* packageTagPages(work.rows, work.check);
+						const results = yield* checkPackageTagPages(work.rows, work.check);
 						for (
 							const result of results.filter(result => result.outcome === 'failed' || result.outcome === 'conflict')
 						) {

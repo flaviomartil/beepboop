@@ -1,17 +1,18 @@
 import { expect, spyOn, test } from 'bun:test';
 import { runAction } from '@root/test/support/actions.ts';
 import { call, cliTransport, discoveredWidget } from '@root/test/support/client.ts';
+import { executionIdOf } from '@root/test/support/execution-ids.ts';
 import { botId } from '@root/test/support/github.ts';
 import { bearer, text } from '@root/test/support/http.ts';
 import { packedRelease } from '@root/test/support/packed-release.ts';
 import { loggedErrors } from '@root/test/support/process.ts';
-import { approvePromotion, prepareRelease } from '@root/test/support/releases.ts';
+import { approveRelease, prepareRelease } from '@root/test/support/releases.ts';
 import { passChecks } from '@root/test/support/repositories.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect, Schema, Struct } from 'effect';
-import { Store } from '@/automation/store';
-import { routes } from '@/contract/routes';
+import { Store } from '@/automation/store.ts';
+import { routes } from '@/contract/routes.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,
@@ -98,7 +99,7 @@ test('the change feed stays empty until something changes, and reindex rebuilds 
 		stream: 'main',
 		version: '1.1.0',
 	});
-	const preparedId = text(prepared.body, 'id');
+	const preparedId = executionIdOf(text(prepared.body, 'id'));
 	const first = await call(routes.changes, { since: 0, repositoryId: repository.id }, send);
 	expect(first.changes.map(entry => [entry.entity, entry.id])).toEqual([['execution', preparedId]]);
 	world.db.reset();
@@ -127,12 +128,12 @@ test('a Beepboop-dispatched run gets a token while D1 holds no rows', async () =
 	await prepareRelease(api, { repositoryId: repository.id, stream: 'main', version: '1.1.0' });
 	await world.wait(20_000);
 	const [pull] = repository.pulls;
-	if (!pull) throw new Error('No preparation pull request');
+	if (!pull) throw new Error('No version PR');
 	const merged = world.github.merge(repository, pull.number);
 	passChecks(repository, merged.sha);
 	await world.push(repository);
 	await world.wait(1_000);
-	const { promotion } = await approvePromotion(api, merged.sha);
+	const { releaseExecution } = await approveRelease(api, merged.sha);
 	await world.wait(16_000);
 	const run = repository.runs.at(-1);
 	if (!run) throw new Error('No dispatched run');
@@ -145,7 +146,7 @@ test('a Beepboop-dispatched run gets a token while D1 holds no rows', async () =
 		world,
 		'token',
 		{ repository, runId: run.id, sha: run.headSha, file: 'publish.yml', actorId: botId },
-		{ EXECUTION_ID: promotion.id, PERMISSIONS: '{"contents":"write"}' },
+		{ EXECUTION_ID: releaseExecution.id, PERMISSIONS: '{"contents":"write"}' },
 	);
 	expect(issued.outputs.token).toStartWith('ghs_');
 	expect(world.db.queries.filter(query => !query.writes)).toEqual([]);
@@ -224,7 +225,10 @@ test('a poisoned execution is quarantined while the rest of the journal advances
 	await world.wait(20_000);
 	expect(repository.pulls.length).toBe(1);
 	const listed = await call(routes.executionsList, {}, send);
-	expect(listed.map(execution => [execution.id, execution.state])).toEqual([[text(prepared.body, 'id'), 'succeeded']]);
+	expect(listed.map(execution => [execution.id, execution.state])).toEqual([[
+		executionIdOf(text(prepared.body, 'id')),
+		'succeeded',
+	]]);
 	expect(journal.snapshot().get('quarantine:poisoned')).toEqual({
 		error: expect.stringContaining('at ["state"]'),
 		at: Date.parse('2026-11-04T09:00:15.000Z'),
@@ -254,7 +258,7 @@ test('a poisoned execution is quarantined while the rest of the journal advances
 
 test('packed refs complete from the journal after the execution row is gone', async () => {
 	let seen = -1;
-	const { promotionId } = await packedRelease(world, async () => {
+	const { releaseExecutionId } = await packedRelease(world, async () => {
 		await world.db.prepare('DELETE FROM executions').run();
 		seen = decodeSync(
 			mutableStruct({ n: Schema.Finite }),
@@ -264,7 +268,7 @@ test('packed refs complete from the journal after the execution row is gone', as
 	expect(seen).toBe(0);
 	const restored = decodeSync(
 		mutableStruct({ document: Schema.String }),
-		await world.db.prepare('SELECT document FROM executions WHERE id=?').bind(promotionId).first(),
+		await world.db.prepare('SELECT document FROM executions WHERE id=?').bind(releaseExecutionId).first(),
 	);
 	const publication = decodeSync(
 		mutableStruct({
@@ -272,16 +276,16 @@ test('packed refs complete from the journal after the execution row is gone', as
 		}),
 		JSON.parse(restored.document),
 	);
-	expect(publication.publications.some(entry => entry.id === 'refs:promote' && entry.outcome === 'succeeded')).toBe(
+	expect(publication.publications.some(entry => entry.id === 'refs:release' && entry.outcome === 'succeeded')).toBe(
 		true,
 	);
 }, 30_000);
 
 test('reindex preserves a quarantined unreadable execution without blocking healthy rows or later release batches', async () => {
-	const { repository, promotionId } = await packedRelease(world);
+	const { repository, releaseExecutionId } = await packedRelease(world);
 	const coordinator = world.coordinator(repository),
 		storage = world.coordinators.instance(String(repository.id)).storage;
-	const source = await coordinator.execution(promotionId);
+	const source = await coordinator.execution(releaseExecutionId);
 	if (!source) throw new Error('Missing completed execution');
 	const corrupt = { id: '000-poisoned', repositoryId: repository.id, state: 'failed', updatedAt: 1 };
 	await storage.put('execution:000-poisoned', corrupt);

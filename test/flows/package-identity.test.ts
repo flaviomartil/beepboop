@@ -1,5 +1,13 @@
 import { expect, test } from 'bun:test';
-import { matchesPackage, packageId, packageKey, packagePurl } from '@/domain/package-identity.ts';
+import type { PackageRecord } from '@/domain/package-identity.ts';
+import {
+	identityOf,
+	matchesPackage,
+	packageId,
+	packageKey,
+	packagePurl,
+	publicationIdentity,
+} from '@/domain/package-identity.ts';
 
 const leftPad = { manager: 'npm', name: 'left-pad', version: '1.3.0' } as const;
 const scoped = {
@@ -45,4 +53,13 @@ test('package keys stay correct after the canonical cache fills', () => {
 test('an invalid package reference fails on every lookup', () => {
 	expect(() => matchesPackage('pkg:npm/', leftPad)).toThrow();
 	expect(() => matchesPackage('pkg:npm/', leftPad)).toThrow();
+});
+
+test.each<[PackageRecord, string]>([
+	[{ manager: 'goreleaser', name: 'octo/tool', version: '1.2.0' }, 'v1.2.0'],
+	[{ manager: 'goreleaser', name: 'octo/tool', version: 'v1.2.0' }, 'v1.2.0'],
+	[{ manager: 'github-release', name: 'octo/tool', version: '1.2.0' }, '1.2.0'],
+])('a %j GitHub release identity carries version %s', (pkg, version) => {
+	expect(identityOf(pkg).version).toBe(version);
+	expect(publicationIdentity(pkg, '1.2.0').version).toBe(version);
 });

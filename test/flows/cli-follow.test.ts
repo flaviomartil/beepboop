@@ -2,24 +2,26 @@ import { afterEach, expect, mock, spyOn, test } from 'bun:test';
 import { createCaptureOutput } from '@kjanat/dreamcli/testkit';
 import { Duration, Effect } from 'effect';
 import { TestClock } from 'effect/testing';
-import { Client } from '@/cli/client/api';
-import { followInterval, followLimit, followRelease } from '@/cli/render/follow';
-import { temporaryDirectory } from '@/tooling/runtime';
+import { Client } from '@/cli/client/api.ts';
+import { followInterval, followLimit, followRelease } from '@/cli/render/follow.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { temporaryDirectory } from '@/tooling/runtime.ts';
 
 afterEach(() => mock.restore());
 
 const running = {
-	id: 'promote-1',
+	id: 'release-1',
 	repositoryId: 1,
 	repository: 'octo/widget',
 	stream: 'main',
-	operation: 'promote',
+	operation: 'release',
 	state: 'running',
 	version: '1.0.1',
 	sourceSha: 'a'.repeat(40),
 	approvedBy: 'start',
 	updatedAt: 1,
 	publications: [{ id: 'pkg:npm/widget', name: 'widget', manager: 'npm', version: '1.0.1', outcome: 'pending' }],
+	requiredPublications: 1,
 };
 
 function follow(executions: unknown[], poll: Duration.Duration) {
@@ -41,7 +43,7 @@ function follow(executions: unknown[], poll: Duration.Duration) {
 				repository: 'octo/widget',
 				repositoryId: 1,
 				defaultBranch: 'main',
-				stream: 'main',
+				stream: defaultStreamName,
 				version: '1.0.1',
 				execution: { id: 'prepare-1' },
 				bumped: false,
@@ -52,7 +54,7 @@ function follow(executions: unknown[], poll: Duration.Duration) {
 }
 
 const stopped =
-	'Stopped following 1.0.1 after 60 minutes. The release goes on in Beepboop. Follow it with beepboop runs list --repository octo/widget.';
+	'Stopped following 1.0.1 after 60 minutes. The release goes on in Beepboop. Follow it with beepboop executions list --repository octo/widget.';
 
 test('follow stops polling after 60 minutes while the release has not started', async () => {
 	const { pauses, requests, captured, exit } = await follow([], Duration.millis(followInterval));

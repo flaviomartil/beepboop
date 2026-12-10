@@ -2,17 +2,17 @@
 
 import { resolve } from 'node:path';
 import { Effect, Schema } from 'effect';
-import { discover } from '@/discovery/discover.ts';
-import { inferReleaseGraph } from '@/discovery/release-graph/graph.ts';
+import { discover } from '@/discovery/domain/discover.ts';
+import { inferReleaseGraph } from '@/discovery/domain/release-graph/graph.ts';
 import { buildSnapshot } from '@/discovery/snapshot/builder.ts';
-import { toDomainError } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { toDomainError } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import type { Contract } from '@/kernel/schema/structs.ts';
 import { mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
 import { resolvePublished } from '@/publication/registries/verify.ts';
-import { adoptionChoices, adoptionMarkdown } from '@/setup/adoption.ts';
-import type { ToolFailure } from '@/tooling/runtime';
-import { attempt, main, parse, refuse } from '@/tooling/runtime';
+import { adoptionChoices, releaseGraphMarkdown } from '@/setup/adoption.ts';
+import type { ToolFailure } from '@/tooling/runtime.ts';
+import { attempt, main, parse, refuse } from '@/tooling/runtime.ts';
 
 function command(args: string[]): Effect.Effect<string, ToolFailure> {
 	return attempt(() => Bun.spawnSync(args)).pipe(
@@ -130,7 +130,7 @@ await main(
 					sha: snapshot.sha,
 					inventory,
 					streams: adoptionChoices(graph, inventory),
-					releasePlan: adoptionMarkdown(graph, snapshot).join('\n'),
+					releasePlan: releaseGraphMarkdown(graph, snapshot).join('\n'),
 				},
 				null,
 				2,

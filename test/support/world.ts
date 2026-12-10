@@ -5,6 +5,7 @@ import { deferBackground, drainBackground, executionContext, MemoryStorage } fro
 import type { Repository } from '@root/test/support/github.ts';
 import { appId, FakeGitHub, ownerId } from '@root/test/support/github.ts';
 import { Network } from '@root/test/support/network.ts';
+import { FakeNotificationQueue } from '@root/test/support/queues.ts';
 import { FakeNpm } from '@root/test/support/registries.ts';
 import { FakeNamespace } from '@root/test/support/rpc.ts';
 import type { StorageTrace } from '@root/test/support/storage-trace.ts';
@@ -13,18 +14,19 @@ import { FakeWorkflow } from '@root/test/support/workflows.ts';
 import { Effect, Layer, Schedule } from 'effect';
 import type { JWK } from 'jose';
 import { exportJWK, exportPKCS8, generateKeyPair, SignJWT } from 'jose';
-import type { Automation, AutomationBindings } from '@/automation/service';
-import { applicationLayer } from '@/automation/service';
+import { cliToken } from '@/auth/session-secrets.ts';
+import type { ReleaseSetWorkflowParams } from '@/automation/release-set-workflow-launcher.ts';
+import type { Automation, AutomationBindings } from '@/automation/service.ts';
+import { applicationLayerFromUnparsedBindings } from '@/automation/service.ts';
+import { sha256Hex } from '@/kernel/crypto/sha256.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
 import * as fetcher from '@/kernel/http/fetcher.ts';
 import { TransientBackoff } from '@/kernel/http/retry.ts';
-import { cliToken, sha256Hex } from '@/kernel/schema/ids.ts';
 import type { CoordinatorBindings } from '@/server/durable/automation-coordinator.ts';
 import { AutomationCoordinator } from '@/server/durable/automation-coordinator.ts';
 import { PublishBudget } from '@/server/durable/publish-budget.ts';
-import type { ReleaseWorkflowParams } from '@/server/durable/release-workflow.ts';
-import { ReleaseWorkflow } from '@/server/durable/release-workflow.ts';
-import { serve } from '@/server/endpoint';
+import { ReleaseSetWorkflow } from '@/server/durable/release-set-workflow.ts';
+import { serve } from '@/server/endpoint.ts';
 
 const productionFetch = fetcher.platformFetch;
 
@@ -50,7 +52,7 @@ const keys = Promise.all([
 	generateKeyPair('RS256', { extractable: true }).then(pair => exportPKCS8(pair.privateKey)),
 ]);
 
-export interface RunIdentity {
+export interface FakeWorkflowRunIdentity {
 	repository: Repository;
 	runId: number;
 	attempt?: number;
@@ -61,18 +63,22 @@ export interface RunIdentity {
 	actorId?: number;
 }
 
-export type Environment = Omit<Cloudflare.Env, 'DB' | 'SIGNER'> & AutomationBindings & CoordinatorBindings;
+export type Environment =
+	& Omit<Cloudflare.Env, 'DB' | 'SIGNER' | 'NOTIFICATION_QUEUE'>
+	& AutomationBindings
+	& CoordinatorBindings;
 
 export class World {
 	readonly network = new Network();
 	readonly github = new FakeGitHub();
 	readonly npm = new FakeNpm();
 	readonly db = new TestD1();
-	readonly releaseWorkflow: FakeWorkflow<ReleaseWorkflowParams>;
+	readonly notificationQueue = new FakeNotificationQueue();
+	readonly releaseWorkflow: FakeWorkflow<ReleaseSetWorkflowParams>;
 	readonly coordinators: FakeNamespace<AutomationCoordinator>;
 	readonly budgets: FakeNamespace<PublishBudget>;
 	readonly env: Environment;
-	readonly application: ReturnType<typeof applicationLayer>;
+	readonly application: ReturnType<typeof applicationLayerFromUnparsedBindings>;
 	private constructor(
 		private readonly actions: SigningKey,
 		private readonly openauth: SigningKey,
@@ -101,9 +107,10 @@ export class World {
 			OPENAUTH_ISSUER: issuer,
 			OPENAUTH_CLIENT_ID: 'beepboop',
 			ADMIN_SUBJECT: adminSubject,
+			NOTIFICATION_QUEUE: this.notificationQueue,
 		};
 		this.application = Layer.merge(
-			applicationLayer(this.env, deferBackground, this.network.fetch),
+			applicationLayerFromUnparsedBindings(this.env, deferBackground, this.network.fetch),
 			Layer.succeed(TransientBackoff, () => Schedule.forever),
 		);
 		this.network.serve('api.github.com', request => this.github.handle(request));
@@ -162,7 +169,7 @@ export class World {
 		setSystemTime(new Date(Date.now() + milliseconds));
 	}
 	runReleaseWorkflows(): void {
-		this.releaseWorkflow.runs((event, step) => new ReleaseWorkflow(executionContext(), this.env).run(event, step));
+		this.releaseWorkflow.runs((event, step) => new ReleaseSetWorkflow(executionContext(), this.env).run(event, step));
 	}
 	coordinator(repository: Repository): AutomationCoordinator {
 		return this.coordinators.instance(String(repository.id)).object;
@@ -194,7 +201,7 @@ export class World {
 		return token;
 	}
 	async elevate(): Promise<void> {
-		await this.db.prepare('INSERT INTO sessions(id,kind,document,expires_at) VALUES(?,?,?,?)')
+		await this.db.prepare('INSERT INTO ephemeral_documents(id,kind,document,expires_at) VALUES(?,?,?,?)')
 			.bind(
 				'proof',
 				'elevation',
@@ -219,7 +226,7 @@ export class World {
 			.sign(this.openauth.privateKey);
 		return `__Host-beepboop_access=${access}`;
 	}
-	async runToken(run: RunIdentity): Promise<string> {
+	async runToken(run: FakeWorkflowRunIdentity): Promise<string> {
 		const ref = run.ref ?? `refs/heads/${run.repository.defaultBranch}`;
 		const workflowRef = `${run.repository.name}/.github/workflows/${run.file}@${ref}`;
 		return new SignJWT({

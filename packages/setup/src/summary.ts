@@ -1,11 +1,14 @@
+import type { ManagerName } from '@/domain/catalog.ts';
 import { registryLabel } from '@/domain/catalog.ts';
-import { publicationStages } from '@/domain/publication-stages';
+import type { SetupChoices } from '@/domain/setup-choices-and-requests.ts';
+import type { SetupPlan } from '@/domain/setup-plan.ts';
+import { tagPrefix } from '@/domain/version-tags.ts';
+import { dependencyStages } from '@/kernel/collections/dependency-stages.ts';
 import { listed } from '@/kernel/text/listing.ts';
-import type { SetupChoices, SetupPlan } from '@/setup/types.ts';
 
 type Stream = SetupChoices['streams'][number];
 
-const registries: Record<string, string> = {
+const registries: Partial<Record<ManagerName, string>> = {
 	cargo: registryLabel('cargo'),
 	npm: registryLabel('npm'),
 	jsr: registryLabel('jsr'),
@@ -32,7 +35,7 @@ export function streamSummary(
 		const release = ids.some(id => /^(?:pkg:github\/|github-release:)/.test(id));
 		for (const id of ids.filter(id => !/^(?:pkg:github\/|github-release:)/.test(id))) {
 			const pkg = packages.get(id);
-			const registry = pkg ? registries[pkg.manager ?? ''] ?? pkg.manager ?? 'its registry' : 'its registry';
+			const registry = pkg?.manager ? registries[pkg.manager] ?? pkg.manager : 'its registry';
 			groups.set(registry, [...groups.get(registry) ?? [], pkg?.name ?? id]);
 		}
 		return listed([
@@ -60,17 +63,18 @@ export function streamSummary(
 	const delegated = new Set(
 		stream.operations?.filter(entry => !entry.backfill).flatMap(entry => entry.publications) ?? [],
 	);
-	const promote = stream.promote;
-	if (promote) {
+	const releaseWorkflow = stream.release;
+	if (releaseWorkflow) {
 		const own = stream.packages.filter(id => !observed.has(id) && !delegated.has(id));
 		const registered = own.filter(id => packages.get(id)?.manager !== 'go');
-		const tags = promote.tagPrefix
+		const tags = releaseWorkflow.tagPrefix
 			? [
-				`${promote.tagPrefix}<version>`,
+				`${releaseWorkflow.tagPrefix}<version>`,
 				...[...new Set([...own, ...(stream.companionModules ?? [])])].flatMap(id => {
-					const source = packages.get(id)?.manager === 'go' ? packages.get(id)?.versionSource ?? '' : '';
-					const prefix = source.startsWith('tags:') ? source.slice('tags:'.length) : '';
-					return prefix && prefix !== promote.tagPrefix ? [`${prefix}<version>`] : [];
+					const pkg = packages.get(id);
+					const source = pkg?.manager === 'go' ? pkg.versionSource : undefined;
+					const prefix = source === undefined ? '' : tagPrefix(source) ?? '';
+					return prefix && prefix !== releaseWorkflow.tagPrefix ? [`${prefix}<version>`] : [];
 				}),
 			]
 			: [];
@@ -79,7 +83,7 @@ export function streamSummary(
 			...(tags.length ? [`pushes the ${tags.length === 1 ? 'tag' : 'tags'} ${listed(tags)}`] : []),
 		];
 		lines.push(
-			`When a release publishes, ${named(promote.file)} ${
+			`When a release publishes, ${named(releaseWorkflow.file)} ${
 				steps.length ? steps.join(', then ') : 'runs the publishing commands'
 			}.`,
 		);
@@ -138,19 +142,25 @@ export function streamSummary(
 				commands.length ? `runs ${listed(commands.map(command => `\`${command}\``))}` : 'runs its existing jobs'
 			} in the version PR.`,
 		);
-	} else if (stream.promote && stream.packages.length) {
+	} else if (stream.release && stream.packages.length) {
 		lines.push(
-			stream.bump === 'commit' ? 'Beepboop pushes the version commit itself.' : 'Beepboop opens the version PR itself.',
+			stream.versionLands === 'via-direct-commit'
+				? 'Beepboop pushes the version commit itself.'
+				: 'Beepboop opens the version PR itself.',
 		);
 	}
 	const versionFiles = stream.versionFiles?.map(file => file.path) ?? [];
 	if (versionFiles.length) {
-		lines.push(`The version ${stream.bump === 'commit' ? 'commit' : 'PR'} also updates ${listed(versionFiles)}.`);
+		lines.push(
+			`The version ${stream.versionLands === 'via-direct-commit' ? 'commit' : 'PR'} also updates ${
+				listed(versionFiles)
+			}.`,
+		);
 	}
-	const needs = stream.needs ?? {};
-	if (Object.keys(needs).length) {
+	const publicationNeeds = stream.publicationNeeds ?? {};
+	if (Object.keys(publicationNeeds).length) {
 		const ids = [...stream.packages, ...(stream.observe ?? []).flatMap(entry => entry.publications)];
-		const stages = publicationStages(ids, needs);
+		const stages = dependencyStages(ids, publicationNeeds);
 		lines.push(
 			`Publication order:\n${
 				stages.map((stage, index) => `  ${index + 1}. ${stage.length > 1 ? 'In parallel: ' : ''}${publishes(stage)}`)

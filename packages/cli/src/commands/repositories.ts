@@ -1,10 +1,10 @@
 import { group } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
-import { base, connected, enrolled, repository, repositoryArg } from '@/cli/command';
-import { adoptCommand } from '@/cli/commands/adopt/index';
-import { lookOf, step } from '@/cli/render/look';
-import { repositoryTable, repositoryView } from '@/cli/render/views';
-import { routes } from '@/contract/routes';
+import { base, connected, enrolled, repository, repositoryArg } from '@/cli/command.ts';
+import { adoptCommand } from '@/cli/commands/adopt/index.ts';
+import { lookOf, step } from '@/cli/render/look.ts';
+import { repositoryTable, repositoryView } from '@/cli/render/views.ts';
+import { routes } from '@/contract/routes.ts';
 
 export const repositories = group('repositories').alias('repo').description('Inspect and configure repository releases')
 	.command(

@@ -1,9 +1,12 @@
 import { Context, Effect, Layer } from 'effect';
 import { Automation } from '@/automation/service.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import type { Publication } from '@/publication/publication.ts';
+import type { ManagerName } from '@/domain/catalog.ts';
+import { canVerifyPublication } from '@/domain/catalog.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { structurallyEqual } from '@/kernel/collections/structural-equality.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import { verifiedPublication } from '@/publication/registries/verification.ts';
-import { canVerifyPublication, verifyPublication } from '@/publication/registries/verify.ts';
+import { verifyPublication } from '@/publication/registries/verify.ts';
 import {
 	publishedAfterFailure,
 	recheckable,
@@ -12,6 +15,7 @@ import {
 	recoverable,
 	unreported,
 	verifiableCancellation,
+	withPublications,
 } from '@/release/domain/execution/execution.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 import { referenceProbe } from '@/release/domain/reference-probe.ts';
@@ -23,8 +27,12 @@ export function unresolved(execution: Execution): boolean {
 
 export class PublicationRecheck extends Context.Service<PublicationRecheck, {
 	readonly recheck: (execution: Execution) => Effect.Effect<boolean, DomainError>;
-	readonly probe: (execution: Execution) => Effect.Effect<void, DomainError>;
-	readonly packagePublished: (manager: string, name: string, version: string) => Effect.Effect<void, DomainError>;
+	readonly probe: (execution: Execution) => Effect.Effect<Execution, DomainError>;
+	readonly packagePublished: (
+		manager: ManagerName,
+		name: string,
+		version: string,
+	) => Effect.Effect<void, DomainError>;
 }>()('beepboop/automation/PublicationRecheck') {
 	static readonly layer = Layer.effect(
 		PublicationRecheck,
@@ -67,26 +75,31 @@ export class PublicationRecheck extends Context.Service<PublicationRecheck, {
 					return false;
 				}),
 				probe: Effect.fnUntraced(function*(execution: Execution) {
-					for (let i = 0; i < execution.publications.length; i++) {
-						const publication = execution.publications[i];
-						if (publication && (recheckable(publication) || verifiableCancellation(publication))) {
-							execution.publications[i] = recheckedPublication(
-								publication,
-								verifiedPublication(
-									publication,
-									yield* verify(publication, execution.repository, execution.repositoryId),
-								),
+					const verified = withPublications(
+						execution,
+						yield* Effect.forEach(
+							execution.publications,
+							publication =>
+								recheckable(publication) || verifiableCancellation(publication)
+									? verify(publication, execution.repository, execution.repositoryId).pipe(
+										Effect.map(checked => recheckedPublication(publication, verifiedPublication(publication, checked))),
+									)
+									: Effect.succeed(publication),
+						),
+					);
+					const discovered = yield* Effect.forEach(
+						unreported(verified),
+						(reference): Effect.Effect<Publication[], DomainError> => {
+							const probe = referenceProbe(reference, verified.version);
+							if (!probe || !canVerifyPublication(probe.manager)) return Effect.succeed([]);
+							return verify(probe, verified.repository, verified.repositoryId).pipe(
+								Effect.map(checked => checked._tag === 'Published' ? [verifiedPublication(probe, checked)] : []),
 							);
-						}
-					}
-					for (const reference of unreported(execution)) {
-						const probe = referenceProbe(reference, execution.version);
-						if (!probe || !canVerifyPublication(probe.manager)) continue;
-						const checked = yield* verify(probe, execution.repository, execution.repositoryId);
-						if (checked._tag === 'Published') execution.publications.push(verifiedPublication(probe, checked));
-					}
+						},
+					);
+					return withPublications(verified, [...verified.publications, ...discovered.flat()]);
 				}),
-				packagePublished: Effect.fnUntraced(function*(manager: string, name: string, version: string) {
+				packagePublished: Effect.fnUntraced(function*(manager: ManagerName, name: string, version: string) {
 					for (const execution of yield* executions.all) {
 						const matches = (publication: Publication) =>
 							verifiableCancellation(publication) && publication.manager === manager && publication.name === name
@@ -102,7 +115,7 @@ export class PublicationRecheck extends Context.Service<PublicationRecheck, {
 									: Effect.succeed(publication),
 						);
 						const next = rechecked({ ...execution, publications });
-						if (JSON.stringify(next) !== JSON.stringify(execution)) yield* executions.put(next);
+						if (!structurallyEqual(next, execution)) yield* executions.put(next);
 					}
 				}),
 			});

@@ -1,12 +1,53 @@
 import { Schema } from 'effect';
-import type { NotificationKind, WatchedRegistry } from '@/domain/catalog.ts';
-import { watchedRegistries } from '@/domain/catalog.ts';
+import { packageVersionChangedEvent } from '@/domain/automation-events.ts';
+import type { DeliveryProblem, VersionChangedPayload } from '@/domain/notification-delivery-payloads.ts';
+import type { NotificationKind } from '@/domain/notification-kinds.ts';
+import type { WatchedPackageReference } from '@/domain/watched-registries.ts';
 import { mutableStruct } from '@/kernel/schema/structs.ts';
-import { watchedPackageHref } from '@/publication/links.ts';
+import { packagePageHref } from '@/publication/domain/links.ts';
 
-export const deliveryStates = ['pending', 'sending', 'delivered', 'failed'] as const;
+export const deliveryStates = ['pending', 'delivered', 'failed'] as const;
 export type DeliveryState = (typeof deliveryStates)[number];
-export type DeliveryOutcome = { state: 'delivered' } | { state: 'pending' | 'failed'; error: string };
+
+// Matches max_retries of the beepboop-notifications consumer in wrangler.toml.
+export const notificationQueueMaxRetries = 4;
+
+export function notificationRetryDelaySeconds(attempts: number): number {
+	return Math.min(3600, 30 * 2 ** (attempts - 1));
+}
+
+export type DeliveryOutcome =
+	| { state: 'delivered' }
+	| { state: 'failed'; problem: DeliveryProblem }
+	| { state: 'retryable'; problem: DeliveryProblem };
+
+export type DeliveryRecord =
+	| { readonly state: 'delivered' }
+	| { readonly state: 'pending'; readonly problem: DeliveryProblem }
+	| { readonly state: 'failed'; readonly problem: DeliveryProblem };
+
+export type DeliveryDecision =
+	| { readonly kind: 'retry'; readonly record: DeliveryRecord; readonly delaySeconds: number }
+	| { readonly kind: 'settle'; readonly record: DeliveryRecord };
+
+export function deliveryDecision(outcome: DeliveryOutcome, attempts: number): DeliveryDecision {
+	if (outcome.state !== 'retryable') return { kind: 'settle', record: outcome };
+	if (attempts <= notificationQueueMaxRetries) {
+		return {
+			kind: 'retry',
+			record: { state: 'pending', problem: outcome.problem },
+			delaySeconds: notificationRetryDelaySeconds(attempts),
+		};
+	}
+	return { kind: 'settle', record: { state: 'failed', problem: outcome.problem } };
+}
+
+export interface NotificationDeliveryMessage {
+	deliveryId: string;
+}
+export const notificationDeliveryMessage: Schema.Codec<NotificationDeliveryMessage, unknown> = mutableStruct({
+	deliveryId: Schema.String.check(Schema.isMinLength(1)),
+});
 
 export interface NotificationDestination {
 	id: string;
@@ -17,17 +58,13 @@ export interface NotificationDestination {
 	enabled: boolean;
 	createdAt: number;
 }
-export interface NotificationSubscription {
-	destinationId: string;
-	registry: WatchedRegistry;
-	name: string;
+export type RevisedDestination = NotificationDestination & { revision: number };
+export type DestinationSettings = Pick<NotificationDestination, 'kind' | 'credential' | 'enabled'>;
+export function changesDeliveryTarget(previous: DestinationSettings, next: DestinationSettings): boolean {
+	return previous.kind !== next.kind || previous.credential !== next.credential || previous.enabled !== next.enabled;
 }
-export interface VersionChangedPayload {
-	id: string;
-	type: 'package.version.changed';
-	package: { registry: WatchedRegistry; name: string };
-	version: { previous: string | null; current: string };
-	url: string;
+export interface NotificationSubscription extends WatchedPackageReference {
+	destinationId: string;
 }
 export interface DeliveryFields {
 	id: string;
@@ -42,75 +79,34 @@ export interface DeliveryFields {
 export type NotificationDelivery =
 	& DeliveryFields
 	& (
-		| { state: 'pending' | 'sending'; error?: string }
-		| { state: 'delivered'; error?: never }
-		| { state: 'failed'; error: string }
+		| { state: 'pending'; problem?: DeliveryProblem }
+		| { state: 'delivered'; problem?: never }
+		| { state: 'failed'; problem: DeliveryProblem }
 	);
 
-export const versionChangedPayload: Schema.Codec<VersionChangedPayload, unknown> = mutableStruct({
-	id: Schema.String,
-	type: Schema.Literal('package.version.changed'),
-	package: mutableStruct({ registry: Schema.Literals(watchedRegistries), name: Schema.String }),
-	version: mutableStruct({ previous: Schema.NullOr(Schema.String), current: Schema.String }),
-	url: Schema.String,
-});
+export interface ClaimedDelivery {
+	readonly kind: 'claimed';
+	readonly delivery: NotificationDelivery;
+	readonly lease: string;
+	readonly leaseUntil: number;
+}
+
+export type DeliveryClaim =
+	| ClaimedDelivery
+	| { readonly kind: 'busy'; readonly delaySeconds: number }
+	| { readonly kind: 'settled' };
 
 export function versionChanged(
 	id: string,
-	registry: WatchedRegistry,
-	name: string,
+	reference: WatchedPackageReference,
 	previous: string | null,
 	current: string,
 ): VersionChangedPayload {
 	return {
 		id,
-		type: 'package.version.changed',
-		package: { registry, name },
+		type: packageVersionChangedEvent,
+		package: { registry: reference.registry, name: reference.name },
 		version: { previous, current },
-		url: watchedPackageHref(registry, name),
-	};
-}
-
-function escapeSlack(value: string): string {
-	return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-}
-
-function slackUrl(value: string): string {
-	return new URL(value).toString().replaceAll('&', '&amp;').replaceAll('|', '%7C').replaceAll('<', '%3C')
-		.replaceAll('>', '%3E');
-}
-
-export function slackMessage(payload: VersionChangedPayload) {
-	const name = escapeSlack(payload.package.name);
-	const registry = escapeSlack(payload.package.registry);
-	const current = escapeSlack(payload.version.current);
-	const previous = payload.version.previous === null ? 'Unpublished' : escapeSlack(payload.version.previous);
-	const mrkdwn = (text: string) => ({ type: 'mrkdwn', text, verbatim: true });
-	return {
-		text: payload.version.previous === null
-			? `Beepboop: ${registry} package ${name} first released at ${current}.`
-			: `Beepboop: ${registry} package ${name} changed from ${previous} to ${current}.`,
-		unfurl_links: false,
-		blocks: [
-			{
-				type: 'header',
-				text: {
-					type: 'plain_text',
-					text: payload.version.previous === null ? 'Package first released' : 'Package version changed',
-					emoji: true,
-				},
-			},
-			{
-				type: 'section',
-				fields: [
-					mrkdwn(`*Package*\n${name}`),
-					mrkdwn(`*Registry*\n${registry}`),
-					mrkdwn(`*Previous version*\n${previous}`),
-					mrkdwn(`*Current version*\n${current}`),
-				],
-			},
-			{ type: 'section', text: mrkdwn(`<${slackUrl(payload.url)}|View package>`) },
-			{ type: 'context', elements: [mrkdwn(`Event ID: ${escapeSlack(payload.id)}`)] },
-		],
+		url: packagePageHref(reference.registry, reference.name),
 	};
 }

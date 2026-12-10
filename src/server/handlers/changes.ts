@@ -1,11 +1,11 @@
 import { Effect } from 'effect';
-import { routes } from '@/contract/routes';
-import { notFound } from '@/kernel/errors/domain-error.ts';
-import { admin, elevated } from '@/server/handlers/kit';
+import { routes } from '@/contract/routes.ts';
+import { notFound } from '@/domain/problems/domain-error.ts';
+import { admin, elevated } from '@/server/handlers/kit.ts';
 
 export const changeEndpoints = {
 	changes: admin(routes.changes, (input, { service }) => service.changes.since(input.since, input.repositoryId)),
-	adminReindex: elevated(routes.adminReindex, (input, { service, actor }) =>
+	adminReindex: elevated(routes.adminReindex, (input, { service, adminActor }) =>
 		Effect.gen(function*() {
 			const known = (yield* service.store.repositories.read()).map(entry =>
 				entry.kind === 'readable' ? entry.value.id : entry.id
@@ -17,7 +17,7 @@ export const changeEndpoints = {
 			return {
 				commit: Effect.gen(function*() {
 					const counts = yield* Effect.forEach(targets, id => service.coordinators.reindex(id));
-					yield* service.store.audit(actor, 'admin.reindex', targets.join(','));
+					yield* service.store.audit(adminActor, 'admin.reindex', targets.join(','));
 					return { queued: counts.reduce((sum, count) => sum + count, 0) };
 				}),
 			};

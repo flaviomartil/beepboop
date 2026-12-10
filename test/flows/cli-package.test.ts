@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Effect, Exit } from 'effect';
-import { generatedJsr, leakedSpecifiers } from '@/tooling/cli/manifest';
+import { generatedJsr, leakedSpecifiers } from '@/tooling/cli/manifest.ts';
 
 test('the CLI bundle check finds workspace specifiers in every import form', () => {
 	const bundle = [
@@ -8,7 +8,7 @@ test('the CLI bundle check finds workspace specifiers in every import form', () 
 		"import { Effect } from 'effect';",
 		"import { routes } from '@/contract/routes';",
 		'export * from "@beepboop/kernel";',
-		"const views = await import('@beepboopbot/discovery/contract.ts');",
+		"const views = await import('@beepboopbot/discovery/snapshot/builder.ts');",
 		"require('@/cli/main');",
 		"import '@/contract/views';",
 		'import x from"@/a";export{y}from"@/b";',
@@ -19,7 +19,7 @@ test('the CLI bundle check finds workspace specifiers in every import form', () 
 	expect(leakedSpecifiers(bundle)).toEqual([
 		'@/contract/routes',
 		'@beepboop/kernel',
-		'@beepboopbot/discovery/contract.ts',
+		'@beepboopbot/discovery/snapshot/builder.ts',
 		'@/cli/main',
 		'@/contract/views',
 		'@/a',

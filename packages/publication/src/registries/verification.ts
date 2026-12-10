@@ -1,11 +1,12 @@
 import type { Scope } from 'effect';
 import { Effect, Result } from 'effect';
-import { semver } from '@/domain/semver.ts';
-import { fromPromise } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { fromPromise } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { Outcome } from '@/domain/publication-outcomes.ts';
+import { parseSemVer } from '@/domain/version.ts';
 import { ResponseReadError, responseJson, responseText, scopedResponse } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
-import type { Outcome, Publication } from '@/publication/publication.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import type { LookupOutcome } from '@/publication/registries/outcome.ts';
 import { CheckOutcome, VerificationOutcome } from '@/publication/registries/outcome.ts';
 
@@ -15,10 +16,10 @@ export interface RegistryRequest {
 	body?: string;
 }
 export interface RegistryEntry {
-	name: unknown;
-	version: unknown;
-	digest: unknown;
-	withdrawn?: boolean;
+	readonly name: string;
+	readonly version: string;
+	readonly digest: string;
+	readonly withdrawn: boolean;
 }
 export function registryRequest(
 	request: Fetcher,
@@ -75,13 +76,14 @@ export function verifiedPublication(publication: Publication, outcome: CheckOutc
 	});
 }
 export const verificationFailure = 'verification request failed';
+export const invalidRegistryResponse = 'invalid registry response';
 /** Transport handling is shared; registry response semantics belong to each adapter. */
 export function verifyRegistry(
 	publication: Publication,
 	request: Fetcher,
 	url: string,
-	decode: (body: unknown) => RegistryEntry,
-	channel?: string,
+	decode: (body: unknown) => RegistryEntry | undefined,
+	distTagsUrl?: string,
 ): Effect.Effect<CheckOutcome> {
 	const result = checkOutcomes(publication, url);
 	return Effect.gen(function*() {
@@ -90,22 +92,21 @@ export function verifyRegistry(
 		if (missing) return missing;
 		const body: unknown = yield* responseJson(response);
 		const entry = decode(body);
-		const digest = entry.digest;
 		if (
-			entry.name !== publication.name || entry.version !== publication.version || entry.withdrawn === true
-			|| typeof digest !== 'string' || !digest || (publication.digest && publication.digest !== digest)
+			!entry || entry.name !== publication.name || entry.version !== publication.version || entry.withdrawn
+			|| !entry.digest || (publication.digest && publication.digest !== entry.digest)
 		) {
 			return result.rejected();
 		}
-		if (channel) {
-			const tagged = yield* registryRequest(request, channel);
+		if (distTagsUrl) {
+			const tagged = yield* registryRequest(request, distTagsUrl);
 			if (!tagged.ok) return result.pending();
 			const tags: unknown = yield* responseJson(tagged);
-			if (!tags || typeof tags !== 'object' || Reflect.get(tags, publication.channel ?? '') !== publication.version) {
+			if (!tags || typeof tags !== 'object' || Reflect.get(tags, publication.distTag ?? '') !== publication.version) {
 				return result.pending();
 			}
 		}
-		return result.published(digest);
+		return result.published(entry.digest);
 	}).pipe(Effect.scoped, Effect.orElseSucceed(() => result.failed(verificationFailure)));
 }
 export const unpublished: unique symbol = Symbol('unpublished');
@@ -151,14 +152,14 @@ function lookup(
 		const version = yield* read(response).pipe(Effect.mapError(error => {
 			const cause = error instanceof ResponseReadError ? error.cause : error;
 			if (cause instanceof Error && cause.name === 'TimeoutError') return 'request timed out';
-			return cause instanceof SyntaxError ? 'invalid registry response' : 'registry response could not be read';
+			return cause instanceof SyntaxError ? invalidRegistryResponse : 'registry response could not be read';
 		}));
 		if (version === unpublished) return VerificationOutcome.Missing({ url });
 		if (version instanceof LookupFailure) {
 			return VerificationOutcome.LookupFailed({ url, reason: version.reason });
 		}
-		return Result.match(semver(version), {
-			onSuccess: (value): LookupOutcome => VerificationOutcome.Published({ version: value.replace(/^v/, '') }),
+		return Result.match(parseSemVer(version), {
+			onSuccess: (value): LookupOutcome => VerificationOutcome.Published({ version: value }),
 			onFailure: (): LookupOutcome => VerificationOutcome.LookupFailed({ url, reason: 'no valid version' }),
 		});
 	}).pipe(

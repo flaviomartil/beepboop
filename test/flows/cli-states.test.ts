@@ -1,12 +1,53 @@
 import { expect, test } from 'bun:test';
-import { buildState, packageTagState, stateOf } from '@/cli/render/states';
-import type { BinaryProgress } from '@/contract/views';
+import {
+	buildState,
+	executionLookState,
+	inventoryState,
+	packageTagState,
+	publicationLookState,
+} from '@/cli/render/states.ts';
+import type { BinaryProgress } from '@/contract/views.ts';
+import { executionStates, executionTone, publicationTone } from '@/contract/views.ts';
 
 const leg: BinaryProgress['legs'][number] = { build: 'cli', target: 'linux-x64', job: 'build', state: 'running' };
 
-test('a cancelled build fails while a cancelled run or publication is skipped', () => {
-	expect(stateOf('execution', 'cancelled')).toBe('skipped');
-	expect(stateOf('publication', 'cancelled')).toBe('skipped');
+test('the CLI shows every execution state with the tone the dashboard gives it', () => {
+	expect(executionStates.map(state => [state, executionTone[state], executionLookState(state)])).toEqual([
+		['pending', 'waiting', 'waiting'],
+		['awaiting-approval', 'warn', 'attention'],
+		['blocked', 'warn', 'attention'],
+		['ready', 'active', 'waiting'],
+		['dispatching', 'active', 'waiting'],
+		['running', 'active', 'waiting'],
+		['verifying', 'waiting', 'waiting'],
+		['succeeded', 'ok', 'published'],
+		['failed', 'error', 'failed'],
+		['cancelled', 'error', 'failed'],
+		['uncertain', 'warn', 'attention'],
+	]);
+});
+
+test('the CLI shows every publication outcome with the tone the dashboard gives it', () => {
+	const outcomes = [
+		'waiting',
+		'pending',
+		'rate-limited',
+		'succeeded',
+		'failed',
+		'cancelled',
+		'uncertain',
+		'skipped',
+	] as const;
+	expect(outcomes.map(outcome => [outcome, publicationTone[outcome], publicationLookState(outcome)])).toEqual([
+		['waiting', 'waiting', 'waiting'],
+		['pending', 'waiting', 'waiting'],
+		['rate-limited', 'waiting', 'waiting'],
+		['succeeded', 'ok', 'published'],
+		['failed', 'error', 'failed'],
+		['cancelled', 'error', 'failed'],
+		['uncertain', 'warn', 'attention'],
+		['skipped', 'neutral', 'skipped'],
+	]);
 	expect(buildState({ ...leg, kind: 'cancelled' })).toBe('failed');
 });
 
@@ -23,10 +64,11 @@ test('a build without a GitHub job kind takes its state from the leg', () => {
 	expect(buildState({ ...leg, state: 'skipped' })).toBe('skipped');
 });
 
-test('unlisted outcomes fall back per subject', () => {
-	expect(stateOf('execution', 'awaiting-approval')).toBe('waiting');
-	expect(stateOf('execution', 'constructor')).toBe('waiting');
-	expect(stateOf('inventory', undefined)).toBe('skipped');
-	expect(stateOf('inventory', 'missing')).toBe('waiting');
+test('inventory outcomes map to states, and an unchecked package is skipped', () => {
+	expect(inventoryState(undefined)).toBe('skipped');
+	expect(inventoryState('unchecked')).toBe('skipped');
+	expect(inventoryState('failed')).toBe('skipped');
+	expect(inventoryState('missing')).toBe('waiting');
+	expect(inventoryState('published')).toBe('published');
 	expect(packageTagState('conflict')).toBe('failed');
 });

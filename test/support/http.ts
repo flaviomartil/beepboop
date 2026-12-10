@@ -1,7 +1,7 @@
 import type { World } from '@root/test/support/world.ts';
 import { origin } from '@root/test/support/world.ts';
-import type { Outgoing } from '@/contract/client';
-import { bearerHeaders } from '@/contract/http';
+import type { Outgoing } from '@/contract/client.ts';
+import { bearerHeaders } from '@/kernel/http/json-requests.ts';
 
 export interface Reply {
 	status: number;
@@ -27,10 +27,13 @@ export function bearerRequest(world: World, token: string, outgoing: Outgoing): 
 	);
 }
 
-export type Api = (path: string, body?: unknown) => Promise<Reply>;
+export interface Api {
+	(path: string, body?: unknown): Promise<Reply>;
+	readonly world: World;
+}
 
 export function bearer(world: World, token: string): Api {
-	return async (path, body) =>
+	const call = async (path: string, body?: unknown) =>
 		reply(
 			await bearerRequest(
 				world,
@@ -40,6 +43,7 @@ export function bearer(world: World, token: string): Api {
 					: { method: 'POST', path, body: JSON.stringify(body) },
 			),
 		);
+	return Object.assign(call, { world });
 }
 
 export function field(value: unknown, name: string): unknown {

@@ -1,14 +1,16 @@
-import { Effect, Result } from 'effect';
-import { cargoDiscoverer } from '@/discovery/managers/cargo.ts';
-import { object } from '@/discovery/managers/manifest-editing.ts';
+import { Effect, Result, Schema } from 'effect';
+import { cargoDiscoverer } from '@/discovery/domain/managers/cargo.ts';
+import { object } from '@/discovery/domain/managers/manifest-editing.ts';
 import { compareVersions, isPrerelease } from '@/domain/semver.ts';
 import { responseText } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
-import type { Publication } from '@/publication/publication.ts';
+import { mutableStruct, safeDecode } from '@/kernel/schema/structs.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import type { CheckOutcome } from '@/publication/registries/outcome.ts';
 import type { Adapter } from '@/publication/registries/registry.ts';
 import {
 	checkOutcomes,
+	invalidRegistryResponse,
 	LookupFailure,
 	latestText,
 	latestVersion,
@@ -18,6 +20,11 @@ import {
 	verificationFailure,
 	verifyRegistry,
 } from '@/publication/registries/verification.ts';
+
+const crateVersionEntry = mutableStruct({
+	version: mutableStruct({ crate: Schema.String, num: Schema.String, yanked: Schema.Boolean, checksum: Schema.String }),
+});
+
 export function crateIndexUrl(name: string): string {
 	const lower = name.toLowerCase();
 	const path = lower.length <= 2
@@ -29,7 +36,7 @@ export function crateIndexUrl(name: string): string {
 }
 function indexLatest(body: string): unknown {
 	const entries = body.split('\n').filter(line => line.trim()).map(line => Result.try(() => object(JSON.parse(line))));
-	if (entries.some(Result.isFailure)) return new LookupFailure('invalid registry response');
+	if (entries.some(Result.isFailure)) return new LookupFailure(invalidRegistryResponse);
 	const versions = entries.flatMap(entry =>
 		Result.isSuccess(entry) && entry.success.yanked === false && typeof entry.success.vers === 'string'
 			? [entry.success.vers]
@@ -51,7 +58,7 @@ function verifyIndex(publication: Publication, request: Fetcher): Effect.Effect<
 		if (missing) return missing;
 		const lines = (yield* responseText(response)).split('\n').filter(line => line.trim());
 		const entries = lines.map(line => Result.try(() => object(JSON.parse(line))));
-		if (entries.some(Result.isFailure)) return result.failed('invalid registry response');
+		if (entries.some(Result.isFailure)) return result.failed(invalidRegistryResponse);
 		const entry =
 			entries.flatMap(parsed =>
 				Result.isSuccess(parsed) && parsed.success.vers === publication.version ? [parsed.success] : []
@@ -89,8 +96,8 @@ export const cargoManager = {
 			encodeURIComponent(publication.version)
 		}`;
 		return verifyRegistry(publication, request, url, body => {
-			const entry = object(object(body).version);
-			return { name: entry.crate, version: entry.num, withdrawn: entry.yanked !== false, digest: entry.checksum };
+			const entry = safeDecode(crateVersionEntry, body).data?.version;
+			return entry && { name: entry.crate, version: entry.num, withdrawn: entry.yanked, digest: entry.checksum };
 		}).pipe(
 			Effect.filterOrElse(
 				verified => verified._tag !== 'LookupFailed',

@@ -23,7 +23,7 @@ runs:
   using: composite
   steps:
     - name: Setup Bun
-      id: bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
       uses: $/packages/actions/actions/deps/bun
     - name: Generate cask
       id: generate

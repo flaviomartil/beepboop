@@ -9,7 +9,7 @@ import { Effect, Schema } from 'effect';
 import type { HTMLDetailsElement } from 'happy-dom';
 import { Window } from 'happy-dom';
 import { decodeSync, mutableStruct } from '@/kernel/schema/structs.ts';
-import { loaders } from '@/server/loaders';
+import { loaders } from '@/server/loaders.ts';
 
 type Component = Parameters<experimental_AstroContainer['renderToString']>[0];
 const componentModule = mutableStruct({
@@ -75,7 +75,7 @@ async function settled(check: () => boolean) {
 }
 
 test('the repository page lists the release gates of a stream and switches one off and on again', async () => {
-	const repository = widget(world.github, { approval: 'push' });
+	const repository = widget(world.github, { publishWhen: 'version-commit-pushed' });
 	world.npm.publish('widget', '1.0.0');
 	const api = bearer(world, await world.cliSession());
 	expect((await api('/api/repositories/discover', { repository: repository.name })).status).toBe(200);
@@ -88,7 +88,7 @@ test('the repository page lists the release gates of a stream and switches one o
 	expect((await world.push(repository)).status).toBe(202);
 	await world.wait(16_000);
 
-	const data = await world.run(loaders.repositories({ env: world.env, actor: adminSubject }));
+	const data = await world.run(loaders.repositories({ env: world.env, actor: adminSubject, query: {} }));
 	const loaded: unknown = await import(join(import.meta.dir, '../../src/components/Repositories.astro'));
 	const container = await experimental_AstroContainer.create();
 	window.document.body.innerHTML = await container.renderToString(decodeSync(componentModule, loaded).default, {

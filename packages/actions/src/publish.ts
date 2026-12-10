@@ -1,26 +1,35 @@
 import { existsSync } from 'node:fs';
 import { Clock, Effect, Schema } from 'effect';
-import type { Invalid } from '@/actions/protocol.ts';
-import { attempt, required } from '@/actions/protocol.ts';
+import type { Environment, Invalid } from '@/actions/protocol.ts';
+import { attempt, executionIdFrom, required } from '@/actions/protocol.ts';
 import { call, serviceOrigin } from '@/actions/session.ts';
+import { githubSecretNamePattern } from '@/domain/credential-names.ts';
+import { textSchema } from '@/domain/parsing/schema-result.ts';
 import { runMain } from '@/host/main.ts';
-import { githubSecretNamePattern } from '@/kernel/schema/ids.ts';
-import { textSchema } from '@/kernel/schema/result.ts';
+import { runWarning } from '@/host/workflow-commands.ts';
 import { decodeSync, matchesPattern, mutableRecord } from '@/kernel/schema/structs.ts';
 import type { RunnerFailure } from '@/publication/runner/publish.ts';
 import { command, publicRepository, publishPackages, requireAll } from '@/publication/runner/publish.ts';
 
-const credentials = mutableRecord(Schema.String.check(matchesPattern(githubSecretNamePattern)), textSchema);
+const credentialEnvironment = mutableRecord(Schema.String.check(matchesPattern(githubSecretNamePattern)), textSchema);
+
+export function credentialEnvironmentInput(environment: Environment): string {
+	if (!environment.DEPRECATED_CREDENTIALS) return environment.CREDENTIAL_ENV || '{}';
+	Effect.runSync(runWarning('The credentials input of actions/publish is deprecated; use credential-env'));
+	return environment.CREDENTIAL_ENV && environment.CREDENTIAL_ENV !== '{}'
+		? environment.CREDENTIAL_ENV
+		: environment.DEPRECATED_CREDENTIALS;
+}
 
 export const main: Effect.Effect<void, Invalid | RunnerFailure> = Effect.gen(function*() {
 	const clock = yield* Clock.Clock;
 	const environment = process.env;
 	const origin = yield* serviceOrigin;
 	const executionId = yield* Effect.fromResult(
-		required({ EXECUTION_ID: environment.EXECUTION_ID || environment.BEEPBOOP_EXECUTION_ID }, 'EXECUTION_ID'),
+		required({ EXECUTION_ID: executionIdFrom(environment) }, 'EXECUTION_ID'),
 	);
 	const mapping = yield* Effect.fromResult(
-		attempt(() => decodeSync(credentials, JSON.parse(environment.CREDENTIALS || '{}'))),
+		attempt(() => decodeSync(credentialEnvironment, JSON.parse(credentialEnvironmentInput(environment)))),
 	);
 	const entries = yield* publishPackages({
 		executionId,

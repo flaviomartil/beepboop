@@ -1,18 +1,20 @@
-import { staticGuard } from '@/discovery/release-graph/bindings.ts';
-import type { ReleaseGraph, StreamProposal, StreamWorkflow, Target } from '@/discovery/release-graph/graph.ts';
-import { code } from '@/discovery/release-graph/graph.ts';
-import type { Destination } from '@/discovery/release-graph/workflows.ts';
-import { literalPrefix } from '@/discovery/release-graph/workflows.ts';
+import { staticGuard } from '@/discovery/domain/release-graph/bindings.ts';
+import type { ReleaseGraph, StreamProposal, StreamWorkflow, Target } from '@/discovery/domain/release-graph/graph.ts';
+import { code } from '@/discovery/domain/release-graph/graph.ts';
+import type { ObservedDestination } from '@/discovery/domain/release-graph/workflows.ts';
+import { literalPrefix } from '@/discovery/domain/release-graph/workflows.ts';
 import type { Inventory, Snapshot } from '@/domain/inventory.ts';
 import { packageId } from '@/domain/package-identity.ts';
 import { publishable } from '@/domain/package-publication.ts';
-import { latestTag } from '@/domain/version-tags.ts';
+import { observedWorkflowPrefix, reservedOperations } from '@/domain/release-operation.ts';
+import type { SetupChoices } from '@/domain/setup-choices-and-requests.ts';
+import { latestTag, tagPrefix as sourceTagPrefix } from '@/domain/version-tags.ts';
 import { identifierPattern } from '@/kernel/schema/ids.ts';
 import { slug, unusedName } from '@/kernel/text/naming.ts';
 import { escapeRegExp } from '@/kernel/text/patterns.ts';
-import type { SetupChoices } from '@/setup/types.ts';
+import { releasePlanHeading } from '@/setup/blocks.ts';
 
-const labels: Record<Destination, string> = {
+const labels: Record<ObservedDestination, string> = {
 	npm: 'npm',
 	jsr: 'JSR',
 	'crates-io': 'crates.io',
@@ -35,7 +37,9 @@ function list(values: string[]): string {
 }
 function bindingName(file: string, taken: Set<string>): string {
 	const stem = slug(file.replace(/\.ya?ml$/, ''));
-	let name = identifierPattern.test(stem) && stem !== 'prepare' && stem !== 'promote' ? stem : `observe-${stem}`;
+	let name = identifierPattern.test(stem) && !reservedOperations.some(operation => operation === stem)
+		? stem
+		: `${observedWorkflowPrefix}${stem}`;
 	name = name.slice(0, 64);
 	const candidate = unusedName(name, index => `${name.slice(0, 60)}-${index}`, used => taken.has(used));
 	taken.add(candidate);
@@ -57,23 +61,23 @@ export function adoptionChoices(
 	const known = new Map(inventory.packages.filter(publishable).map(pkg => [packageId(pkg), pkg]));
 	const fileVersioned = (id: string) => {
 		const pkg = known.get(id);
-		return !!pkg && !pkg.versionSource.startsWith('tags:');
+		return !!pkg && sourceTagPrefix(pkg.versionSource) === undefined;
 	};
 	return graph.streams.map(stream => {
 		const verifiable = stream.targets.filter(target => target.destination !== 'open-vsx');
 		const packages = [...new Set(verifiable.flatMap(target => target.packages))].filter(id => known.has(id));
 		const optional = new Set(
-			verifiable.flatMap(target => target.required ? target.optionalVariants : target.packages),
+			verifiable.flatMap(target => target.mustPublish ? target.optionalVariants : target.packages),
 		);
 		const required = packages.filter(id => {
 			const pkg = known.get(id);
 			return !!pkg && !pkg.optional && !optional.has(pkg.name) && !optional.has(id);
 		});
 		const fileVersions = packages.some(fileVersioned);
-		const versioning: SetupChoices['streams'][number]['versioning'] = stream.versionGroup.lockstep === 'conflicting'
-			? 'independent'
+		const versionScope: SetupChoices['streams'][number]['versionScope'] = stream.versionGroup.lockstep === 'conflicting'
+			? 'per-package'
 			: packages.length || stream.trigger.kind === 'tags'
-			? 'workspace'
+			? 'one-for-stream'
 			: 'none';
 		const taken = new Set<string>();
 		const tagPrefix = stream.trigger.kind === 'tags'
@@ -92,11 +96,11 @@ export function adoptionChoices(
 			const visit = (file: string) => {
 				const member = members.get(file);
 				if (!member || reached.has(file)) return;
-				if (file !== self.file && (member.role === 'entry' || member.role === 'channel')) return;
+				if (file !== self.file && (member.role === 'entry' || member.role === 'cadence')) return;
 				reached.add(file);
 				for (const next of member.starts) {
 					const child = members.get(next);
-					if (child && member.completions.includes(next) && child.role !== 'entry' && child.role !== 'channel') {
+					if (child && member.completions.includes(next) && child.role !== 'entry' && child.role !== 'cadence') {
 						downstream.push(child);
 					} else visit(next);
 				}
@@ -106,8 +110,8 @@ export function adoptionChoices(
 			const families = [
 				...new Set(entry.tagPatterns.filter(pattern => !pattern.startsWith('!')).map(literalPrefix)),
 			].filter(Boolean);
-			const compatible = (operation: string, prefix: string | undefined) => {
-				const [file = '', job = '', ...guard] = operation.split('#');
+			const compatible = (jobReference: string, prefix: string | undefined) => {
+				const [file = '', job = '', ...guard] = jobReference.split('#');
 				const parts = [members.get(file)?.conditions[job], guard.join('#')].filter(Boolean);
 				const condition = parts.join(' ');
 				if (prefix === undefined || !condition || families.length < 2) return true;
@@ -135,17 +139,17 @@ export function adoptionChoices(
 				const negative = mentions.filter(mention => mention.negated).map(mention => mention.family);
 				return positive.length ? positive.includes(prefix) : !negative.includes(prefix);
 			};
-			const ownOperation = (operation: string) => files.some(file => operation.startsWith(`${file}#`));
+			const ownJob = (job: string) => files.some(file => job.startsWith(`${file}#`));
 			const coveredFor = (prefix?: string) =>
 				new Set(
 					verifiable.flatMap(target =>
 						target.destination === 'github-release' && entry.events.includes('release')
 							? target.packages
 							: target.sources
-							? Object.entries(target.sources).filter(([operation]) =>
-								ownOperation(operation) && compatible(operation, prefix)
-							).flatMap(([, ids]) => ids)
-							: target.operations.some(ownOperation)
+							? Object.entries(target.sources).filter(([job]) => ownJob(job) && compatible(job, prefix)).flatMap((
+								[, ids],
+							) => ids)
+							: target.jobs.some(ownJob)
 							? target.packages
 							: []
 					),
@@ -155,11 +159,11 @@ export function adoptionChoices(
 				repository !== undefined
 				&& verifiable.some(target =>
 					target.destination === 'github-release' && target.repository === undefined
-					&& target.operations.some(operation => ownOperation(operation) && compatible(operation, prefix))
+					&& target.jobs.some(job => ownJob(job) && compatible(job, prefix))
 				);
 			const tagged = entry.tagPatterns.length > 0 || entry.events.includes('release');
 			const dispatched = entry.events.includes('workflow_dispatch') || self.events.includes('workflow_dispatch');
-			const channel = entry.role === 'channel';
+			const cadence = entry.role === 'cadence';
 			const tagPatterns = entry.tagPatterns.filter(pattern => !pattern.startsWith('!'));
 			const contexts: { ref?: string; publications: string[] }[] = [
 				...(tagged
@@ -173,11 +177,11 @@ export function adoptionChoices(
 						const scoped = coveredFor(prefix);
 						return {
 							ref: `refs/tags/${prefix}*`,
-							publications: channel ? [] : [
+							publications: cadence ? [] : [
 								...required.filter(id => {
-									const source = known.get(id)?.versionSource ?? '';
-									return scoped.has(id)
-										&& (!source.startsWith('tags:') || prefix === '' || source === `tags:${prefix}`);
+									const pkg = known.get(id);
+									const tagged = pkg === undefined ? undefined : sourceTagPrefix(pkg.versionSource);
+									return scoped.has(id) && (tagged === undefined || prefix === '' || tagged === prefix);
 								}),
 								...(released(prefix) ? [`pkg:github/${repository}`] : []),
 							],
@@ -187,14 +191,14 @@ export function adoptionChoices(
 				...(entry.branchPatterns.length
 					? [{
 						ref: branchRef(entry.branchPatterns),
-						publications: channel || !dispatched
+						publications: cadence || !dispatched
 							? []
 							: required.filter(id => covered.has(id) && fileVersioned(id)),
 					}]
 					: []),
 				...(!entry.branchPatterns.length && !tagged
 					? [{
-						publications: channel || !dispatched
+						publications: cadence || !dispatched
 							? []
 							: required.filter(id => covered.has(id) && fileVersioned(id)),
 					}]
@@ -211,7 +215,7 @@ export function adoptionChoices(
 		};
 		const merged = new Map<string, Omit<Observation, 'name'>>();
 		for (
-			const binding of stream.workflows.filter(entry => entry.role === 'entry' || entry.role === 'channel').flatMap(
+			const binding of stream.workflows.filter(entry => entry.role === 'entry' || entry.role === 'cadence').flatMap(
 				entry => collect(entry, entry),
 			)
 		) {
@@ -233,8 +237,8 @@ export function adoptionChoices(
 		return {
 			name: stream.id,
 			packages,
-			versioning,
-			required,
+			versionScope,
+			mustPublish: required,
 			...(versionSource ? { versionSource } : {}),
 			...(observe.length ? { observe } : {}),
 		};
@@ -255,12 +259,12 @@ function targetLine(target: Target): string {
 			? list(target.names)
 			: 'packages named at run time';
 	const flags = [
-		...(target.required ? [] : ['optional']),
+		...(target.mustPublish ? [] : ['optional']),
 		...(target.downstream ? ['submission; merged availability is checked separately'] : []),
 		...(target.repository ? [`published to ${code(target.repository)}`] : []),
 	];
 	return `${labels[target.destination]}: ${names}${flags.length ? ` (${flags.join('; ')})` : ''}, from ${
-		list(target.operations)
+		list(target.jobs)
 	}`;
 }
 
@@ -298,13 +302,13 @@ const roles: Record<StreamProposal['workflows'][number]['role'], string> = {
 	entry: 'starts the release',
 	called: 'runs from the release',
 	recovery: 'runs from the release and can be dispatched alone to recover a destination',
-	channel: 'publishes the scheduled channel',
+	cadence: 'publishes a scheduled cadence of the release',
 	initiator: 'prepares and starts the release',
 	maintenance: 'runs separately to maintain aliases, release notes or downstream packages',
 };
 
-export function adoptionMarkdown(graph: ReleaseGraph, snapshot: Snapshot): string[] {
-	const lines: string[] = ['## Release plan', ''];
+export function releaseGraphMarkdown(graph: ReleaseGraph, snapshot: Snapshot): string[] {
+	const lines: string[] = [releasePlanHeading, ''];
 	if (graph.mirror) {
 		lines.push(
 			`This repository publishes no builds of its own. ${
@@ -330,7 +334,7 @@ export function adoptionMarkdown(graph: ReleaseGraph, snapshot: Snapshot): strin
 		lines.push(
 			`- Workflows: ${stream.workflows.map(entry => `${code(entry.file)} ${roles[entry.role]}`).join('; ')}.`,
 		);
-		lines.push(`- Channels: ${stream.channels.join(', ')}.`);
+		lines.push(`- Cadences: ${stream.cadences.join(', ')}.`);
 		if (stream.facets.length) lines.push(`- Categories: ${stream.facets.join(', ')}.`);
 		const group = stream.versionGroup;
 		const source = group.source.kind === 'tags'
@@ -350,9 +354,9 @@ export function adoptionMarkdown(graph: ReleaseGraph, snapshot: Snapshot): strin
 		lines.push(`- Version: ${source}.${carriers}`);
 		if (stream.targets.length) {
 			lines.push('- Publication order:');
-			const phases = [...new Set(stream.targets.map(target => target.phase))].sort((a, b) => a - b);
-			phases.forEach((phase, index) => {
-				for (const target of stream.targets.filter(candidate => candidate.phase === phase)) {
+			const orders = [...new Set(stream.targets.map(target => target.order))].sort((a, b) => a - b);
+			orders.forEach((order, index) => {
+				for (const target of stream.targets.filter(candidate => candidate.order === order)) {
 					lines.push(`  ${index + 1}. ${targetLine(target)}`);
 				}
 			});
@@ -366,7 +370,6 @@ export function adoptionMarkdown(graph: ReleaseGraph, snapshot: Snapshot): strin
 		for (const item of group.evidence) {
 			lines.push(`- ${item.status === 'declared' ? 'Version evidence' : 'Version review'}: ${item.detail}`);
 		}
-		for (const gap of stream.gaps) lines.push(`- Gap: ${gap}`);
 		lines.push(`- ${startCommand(stream, snapshot)}`, '');
 	}
 	if (graph.incomplete.length) {
@@ -385,7 +388,7 @@ export function adoptionMarkdown(graph: ReleaseGraph, snapshot: Snapshot): strin
 	}
 	if (graph.omissions.length) {
 		lines.push('### Left out', '');
-		for (const omission of graph.omissions) lines.push(`- ${omission.subject}: ${omission.reason}.`);
+		for (const omission of graph.omissions) lines.push(`- ${code(omission.subject)}: ${omission.reason}.`);
 		lines.push('');
 	}
 	if (graph.notes.length) {

@@ -1,11 +1,11 @@
 import { Effect } from 'effect';
-import type { RepositoryGateway } from '@/automation/gateway.ts';
-import { callLimit, liveJobs, ownWorkflow, workflowDocuments } from '@/discovery/release-graph/calls.ts';
-import { comparisonSchema } from '@/github/resources.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { sha } from '@/kernel/schema/result.ts';
+import { callLimit, liveJobs, ownWorkflow, workflowDocuments } from '@/discovery/domain/release-graph/calls.ts';
+import { sha } from '@/domain/parsing/schema-result.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { isWorkflowPath, workflowPath } from '@/domain/workflow-path.ts';
+import { compareCommits } from '@/github/commit-resources.ts';
+import type { RepositoryGateway } from '@/github/repository-gateway.ts';
 
-const workflowDirectory = '.github/workflows/';
 export function unchangedSince(
 	gateway: RepositoryGateway,
 	repository: string,
@@ -17,21 +17,21 @@ export function unchangedSince(
 	return Effect.gen(function*() {
 		if (commit === target) return true;
 		const token = yield* gateway.token(repository, repositoryId, { contents: 'read' });
-		const comparison = yield* gateway.read(
-			comparisonSchema,
-			`/repos/${repository}/compare/${yield* Effect.fromResult(sha(commit))}...${yield* Effect.fromResult(
-				sha(target),
-			)}`,
+		const comparison = yield* compareCommits(
+			gateway,
+			repository,
+			yield* Effect.fromResult(sha(commit)),
+			yield* Effect.fromResult(sha(target)),
 			token,
 		);
 		if (comparison.status !== 'ahead' || comparison.files.length >= 300) return false;
 		const changed = comparison.files.map(file => String(file.filename));
 		if (changed.some(path => paths.has(path))) return false;
-		if (!changed.some(path => path.startsWith(workflowDirectory))) return true;
+		if (!changed.some(isWorkflowPath)) return true;
 		const called = yield* calledWorkflows(
 			gateway,
 			repository,
-			[...paths].filter(path => path.startsWith(workflowDirectory)),
+			[...paths].filter(isWorkflowPath),
 			target,
 			token,
 		);
@@ -56,7 +56,7 @@ function calledWorkflows(
 			for (const { document } of workflowDocuments([[path, source]])) {
 				for (const [, job] of liveJobs(document)) {
 					const callee = typeof job.uses === 'string' ? ownWorkflow(job.uses, repository) : undefined;
-					if (callee) queue.push(`${workflowDirectory}${callee.file}`);
+					if (callee) queue.push(workflowPath(callee.file));
 				}
 			}
 		}

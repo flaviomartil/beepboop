@@ -1,21 +1,19 @@
 import { Effect } from 'effect';
-import { applyVersionFiles } from '@/discovery/editing/version-files.ts';
-import { discoveryRegistry } from '@/discovery/managers/builtins.ts';
-import type { DiscoveryRegistry } from '@/discovery/managers/registry.ts';
+import { applyVersionFiles } from '@/discovery/domain/editing/version-files.ts';
+import { discoveryRegistry } from '@/discovery/domain/managers/builtins.ts';
+import type { DiscoveryRegistry } from '@/discovery/domain/managers/registry.ts';
 import { isLockfile } from '@/domain/catalog.ts';
 import type { Inventory, Package, Snapshot } from '@/domain/inventory.ts';
 import { matchesPackage, packageId, publishablePackages } from '@/domain/package-identity.ts';
 import { publishable } from '@/domain/package-publication.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import type { VersionFile } from '@/domain/version-files.ts';
 import { parseVersionRequest } from '@/domain/version-request.ts';
-import { tagPrefix } from '@/domain/version-tags.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { tagPrefix, versionSourceText } from '@/domain/version-tags.ts';
 import type { ReleasePlan } from '@/release/domain/execution/types.ts';
 import { alreadyPrepared, fileEdits } from '@/release/domain/planning/editors.ts';
 import { resolvePackageVersion } from '@/release/domain/version.ts';
-
-export { publicationOrder } from '@/domain/publication-order.ts';
 
 export function selectedReleasePackages(
 	inventory: Inventory,
@@ -73,21 +71,21 @@ export const planReleaseFiles = Effect.fnUntraced(function*(
 ): Effect.fn.Return<ReleasePlan, DomainError> {
 	const diagnostics: string[] = [],
 		changed = new Map<string, string>();
-	const sources = new Set(packages.map((p) => p.versionSource));
+	const sources = new Map(packages.map((p) => [versionSourceText(p.versionSource), p.versionSource]));
 	if (
 		selected
 		&& inventory.packages.some(
 			(p) =>
 				publishable(p)
-				&& sources.has(p.versionSource)
+				&& sources.has(versionSourceText(p.versionSource))
 				&& !packages.some((chosen) => chosen.manager === p.manager && chosen.name === p.name),
 		)
 	) {
 		return yield* precondition('Selected packages share a version source with packages outside the selection');
 	}
-	for (const source of sources) {
-		if (tagPrefix(source) !== undefined) continue;
-		const path = source.split('#')[0];
+	for (const source of sources.values()) {
+		if (source.kind !== 'file') continue;
+		const path = source.file;
 		if (!path) return yield* precondition('Invalid version source');
 		const before = changed.get(path) ?? snapshot.files[path];
 		if (before === undefined) return yield* precondition('Missing manifest');
@@ -103,11 +101,12 @@ export const planReleaseFiles = Effect.fnUntraced(function*(
 		&& Object.keys(snapshot.files).some(isLockfile);
 	if (requiresPreparation) {
 		diagnostics.push(
-			'Preparation workflow must regenerate lockfiles and generated version carriers before promotion',
+			'Preparation workflow must regenerate lockfiles and generated version carriers before the release',
 		);
 	}
 	if (!edits.length) diagnostics.push(alreadyPrepared(version, snapshot.sha));
 	return {
+		_tag: 'Release',
 		lockfiles: Object.keys(snapshot.files).filter(isLockfile),
 		version,
 		sourceSha: snapshot.sha,

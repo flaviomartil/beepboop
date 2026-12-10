@@ -1,8 +1,10 @@
 import { Effect, Schema } from 'effect';
-import type { RepositoryGateway } from '@/automation/gateway.ts';
+import { isGitFileMode } from '@/domain/git-file-modes.ts';
+import { shaSchema } from '@/domain/parsing/schema-result.ts';
 import type { RefPlan, RefState } from '@/domain/refs.ts';
+import { isWorkflowPath, workflowPath } from '@/domain/workflow-path.ts';
+import type { RepositoryGateway } from '@/github/repository-gateway.ts';
 import { gitCommitSchema, gitRefSchema, repositorySchema, workflowRunSchema } from '@/github/resources.ts';
-import { shaSchema } from '@/kernel/schema/result.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 
 const tree = Schema.Struct({
@@ -58,7 +60,7 @@ export function observedDistribution(
 		const run = yield* gateway.read(workflowRunSchema, `${base}/actions/runs/${execution.runId}`, token);
 		if (
 			run.status !== 'completed' || run.conclusion !== 'success' || run.repository.id !== execution.repositoryId
-			|| run.path !== `.github/workflows/${workflow.file}` || run.head_sha !== execution.workflowSha
+			|| run.path !== workflowPath(workflow.file) || run.head_sha !== execution.workflowSha
 			|| run.run_attempt !== execution.runAttempt
 		) return undefined;
 		const source = yield* gateway.read(gitCommitSchema, `${base}/git/commits/${execution.sourceSha}`, token);
@@ -84,14 +86,14 @@ export function observedDistribution(
 				!path || path.startsWith('/') || path.includes('\\')
 				|| path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')
 				|| path.toLowerCase() === '.github' || path.toLowerCase() === '.github/workflows'
-				|| path.toLowerCase().startsWith('.github/workflows/')
+				|| isWorkflowPath(path.toLowerCase())
 			)
 		) return undefined;
 		const old = new Map(before.tree.filter(entry => entry.type !== 'tree').map(entry => [entry.path, entry]));
 		const current = new Map(after.tree.filter(entry => entry.type !== 'tree').map(entry => [entry.path, entry]));
 		for (const path of paths) {
 			const file = current.get(path);
-			if (file?.type !== 'blob' || !['100644', '100755'].includes(file.mode) || !file.size || file.size < 0) {
+			if (file?.type !== 'blob' || !isGitFileMode(file.mode) || !file.size || file.size < 0) {
 				return undefined;
 			}
 		}

@@ -2,7 +2,7 @@ import { Effect } from 'effect';
 import type { PlatformProxy } from 'wrangler';
 import { getPlatformProxy } from 'wrangler';
 import { ProjectionBackfill } from '@/automation/projection-backfill.ts';
-import type { SqlDatabase } from '@/persistence/d1/database';
+import type { SqlDatabase } from '@/persistence/d1/database.ts';
 
 // Wrangler's remote bindings require Node's undici dispatcher rather than Bun's fetch.
 const [configPath, mode, persistence] = process.argv.slice(2);

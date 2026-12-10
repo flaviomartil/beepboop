@@ -1,6 +1,6 @@
 import type { FakeGitHub, Repository } from '@root/test/support/github.ts';
 import { Effect, Schema, Struct } from 'effect';
-import { publishWhenNames } from '@/domain/setup-terms.ts';
+import type { PublishWhen } from '@/domain/setup-terms.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,
@@ -37,24 +37,24 @@ jobs:
         with:
           execution-id: \${{ inputs.beepboop_execution_id }}
           stream: ${stream}
-          operation: promote
+          operation: release
 ${steps}`;
 }
 
 export const publishWorkflow = dispatchedPublishWorkflow(
 	'Publish',
 	'main',
-	'release',
+	'begin',
 	`      - run: npm publish
       - uses: kjanat/beepboop/actions/report@actions
         with:
-          execution-id: \${{ steps.release.outputs.execution-id }}
-          publications: '[{"id":"pkg:npm/widget","manager":"npm","name":"widget","version":"\${{ fromJSON(steps.release.outputs.context).version }}","outcome":"succeeded"}]'
+          execution-id: \${{ steps.begin.outputs.execution-id }}
+          publications: '[{"id":"pkg:npm/widget","manager":"npm","name":"widget","version":"\${{ fromJSON(steps.begin.outputs.context).version }}","outcome":"succeeded"}]'
 `,
 );
 
 export function workflowJob(on: string, steps: string, job = ''): string {
-	return `on: ${on}\njobs:\n  release:\n    runs-on: ubuntu-latest\n${job}    steps:\n${steps}`;
+	return `on: ${on}\njobs:\n  publish:\n    runs-on: ubuntu-latest\n${job}    steps:\n${steps}`;
 }
 
 export function runWorkflow(on: string, ...runs: string[]): string {
@@ -73,7 +73,7 @@ jobs:
 `;
 
 export interface WidgetOptions {
-	approval?: 'required' | 'merge' | 'push';
+	publishWhen?: PublishWhen;
 	configured?: boolean;
 	version?: string;
 }
@@ -97,7 +97,7 @@ export function npmManifest(name: string, version: string, fields: Record<string
 	return jsonFile({ name, version, ...npmMetadata, ...fields });
 }
 
-export function widgetConfiguration(approval: 'required' | 'merge' | 'push' = 'required'): string {
+export function widgetConfiguration(publishWhen: PublishWhen = 'approved-in-beepboop'): string {
 	return jsonFile({
 		$schema: 'https://beepboop.kjanat.dev/schema/v1.json',
 		managers: ['npm', 'workflow'],
@@ -107,8 +107,8 @@ export function widgetConfiguration(approval: 'required' | 'merge' | 'push' = 'r
 				mustPublish: ['pkg:npm/widget'],
 				credentials: ['npm-token'],
 				prepare: { strategy: 'managed' },
-				promote: {
-					publishWhen: publishWhenNames[approval],
+				release: {
+					publishWhen,
 					workflow: { file: 'publish.yml', publications: ['pkg:npm/widget'] },
 				},
 			},
@@ -116,12 +116,12 @@ export function widgetConfiguration(approval: 'required' | 'merge' | 'push' = 'r
 	}, '\t');
 }
 
-const promotedConfiguration = looseStruct({
-	streams: looseStruct({ main: looseStruct({ promote: looseStruct({ workflow: looseStruct({}) }) }) }),
+const releasedConfiguration = looseStruct({
+	streams: looseStruct({ main: looseStruct({ release: looseStruct({ workflow: looseStruct({}) }) }) }),
 });
 
 export function editableConfiguration() {
-	return decodeSync(promotedConfiguration, JSON.parse(widgetConfiguration()));
+	return decodeSync(releasedConfiguration, JSON.parse(widgetConfiguration()));
 }
 
 export function widget(github: FakeGitHub, options: WidgetOptions = {}): Repository {
@@ -132,7 +132,7 @@ export function widget(github: FakeGitHub, options: WidgetOptions = {}): Reposit
 		'.github/workflows/publish.yml': publishWorkflow,
 		'.github/workflows/ci.yml': ciWorkflow,
 	};
-	if (options.configured !== false) files['.github/beepboop.json'] = widgetConfiguration(options.approval);
+	if (options.configured !== false) files['.github/beepboop.json'] = widgetConfiguration(options.publishWhen);
 	const repository = github.create('octo/widget', files);
 	passChecks(repository, github.head(repository));
 	return repository;

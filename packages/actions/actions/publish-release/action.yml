@@ -2,8 +2,7 @@ name: Publish GitHub release
 description: Publish the execution's GitHub release for its annotated version tag and report it
 inputs:
   service:
-    description: Beepboop service origin
-    default: https://beepboop.kjanat.dev
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
   execution-id:
     description: Execution ID from dispatch or the begin action
     required: false
@@ -15,10 +14,10 @@ runs:
   using: composite
   steps:
     - name: Setup Bun
-      id: bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
       uses: $/packages/actions/actions/deps/bun
     - name: Publish release
       id: client
       shell: bash
-      env: { SERVICE_ORIGIN: "${{ inputs.service }}", EXECUTION_ID: "${{ inputs.execution-id || env.BEEPBOOP_EXECUTION_ID }}" }
-      run: bun "${GITHUB_ACTION_PATH}/../runtime/client.ts" release
+      env: { SERVICE_ORIGIN: "${{ inputs.service }}", EXECUTION_ID: "${{ inputs.execution-id }}" }
+      run: bun "${GITHUB_ACTION_PATH}/../runtime/client.ts" publish-release

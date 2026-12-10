@@ -1,5 +1,5 @@
 import { Context, Effect, Layer, Semaphore } from 'effect';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import { Journal } from '@/persistence/durable/journal.ts';
 import { AlarmPlanner } from '@/release/services/coordinator/alarm-planner.ts';
 

@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { defined } from '@root/test/support/defined.ts';
 import type { Document } from 'happy-dom';
 import { Window } from 'happy-dom';
 
@@ -31,8 +32,8 @@ test('a reload keeps the folds the user opened and closed', async () => {
 	folds.rememberFolds(first.window.document, storage);
 	const [release, run] = [...first.window.document.querySelectorAll('details')];
 	if (!release || !run) throw new Error('No folds');
-	release.querySelector('summary')!.click();
-	run.querySelector('summary')!.click();
+	defined(release.querySelector('summary')).click();
+	defined(run.querySelector('summary')).click();
 	await new Promise(resolve => setTimeout(resolve, 0));
 	await first.window.happyDOM.close();
 
@@ -76,7 +77,7 @@ test('fold retention evicts older off-page choices and survives quota failures',
 			value = next;
 		},
 	}));
-	current.window.document.querySelector('summary')!.click();
+	defined(current.window.document.querySelector('summary')).click();
 	await new Promise(resolve => setTimeout(resolve, 0));
 	const saved = JSON.parse(value);
 	expect(Object.keys(saved)).toHaveLength(1024);
@@ -90,7 +91,7 @@ test('fold retention evicts older off-page choices and survives quota failures',
 			throw new Error('QuotaExceededError');
 		},
 	}));
-	denied.window.document.querySelector('summary')!.click();
+	defined(denied.window.document.querySelector('summary')).click();
 	await new Promise(resolve => setTimeout(resolve, 0));
 	expect(denied.state()).toEqual([true, true, false]);
 	await Promise.all([current.window.happyDOM.close(), denied.window.happyDOM.close()]);
@@ -105,7 +106,7 @@ test('initialization and programmatic toggles do not persist preferences', async
 			writes++;
 		},
 	}));
-	const release = current.window.document.querySelector('details')!;
+	const release = defined(current.window.document.querySelector('details'));
 	release.dispatchEvent(new current.window.Event('toggle'));
 	release.open = false;
 	release.dispatchEvent(new current.window.Event('toggle'));

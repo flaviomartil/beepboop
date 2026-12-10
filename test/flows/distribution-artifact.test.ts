@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Effect } from 'effect';
 import type { RunIdentity } from '@/auth/actions-oidc.ts';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { readDistributionArtifact } from '@/release/distribution/artifact.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
+import { distributionArtifactMaximumBytes, readDistributionArtifact } from '@/release/distribution/artifact.ts';
 
 const repository = 'octo/widget';
 const sourceSha = 'a'.repeat(40);
@@ -18,12 +18,14 @@ const identity: RunIdentity = {
 	ownerId: 1,
 	actorId: 1,
 	runId: 123,
-	attempt: 2,
+	runAttempt: 2,
 	sha: runSha,
 	workflowSha: runSha,
 	workflowRef: `${repository}/.github/workflows/publish.yml@refs/heads/main`,
 	ref: 'refs/heads/main',
 	event: 'workflow_dispatch',
+	reusableWorkflowSha: null,
+	deploymentEnvironment: null,
 };
 const mainPath = 'dist/main.mjs';
 const postPath = 'dist/post.mjs';
@@ -119,7 +121,7 @@ function fixture(options: {
 				return Response.json({ run_started_at: options.startedAt ?? '2026-11-17T12:00:00Z' });
 			}
 			if (url.pathname === `/repos/${repository}/actions/runs/123`) {
-				return Response.json({ run_attempt: options.currentAttempt ?? identity.attempt });
+				return Response.json({ run_attempt: options.currentAttempt ?? identity.runAttempt });
 			}
 			if (url.pathname.includes('/contents/')) {
 				expect(url.searchParams.get('ref')).toBe(sourceSha);
@@ -340,11 +342,11 @@ test('distribution downloads reject insecure redirect destinations without sendi
 		const location of ['http://artifact-storage.example/file', 'https://user:password@artifact-storage.example/file']
 	) {
 		const scenario = fixture({ location });
-		await expect(scenario.run()).rejects.toThrow('Invalid distribution artifact download URL');
+		await expect(scenario.run()).rejects.toThrow('Invalid workflow artifact download URL');
 		expect(scenario.calls.some(call => call.url === signedUrl)).toBe(false);
 	}
 	await expect(fixture({ redirectStatus: 200 }).run()).rejects.toThrow(
-		'did not provide a distribution artifact download URL',
+		'did not provide a workflow artifact download URL',
 	);
 });
 
@@ -361,7 +363,11 @@ test('distribution downloads stop and cancel the response stream at the size lim
 		},
 	});
 	const scenario = fixture({ download: stream });
-	await expect(Effect.runPromise(scenario.gateway.downloadWorkflowArtifact(repository, 456, 'synthetic')))
-		.rejects.toThrow('exceeds 8 MiB');
+	await expect(
+		Effect.runPromise(
+			scenario.gateway.downloadWorkflowArtifact(repository, 456, 'synthetic', distributionArtifactMaximumBytes),
+		),
+	)
+		.rejects.toThrow(`Workflow artifact exceeds ${distributionArtifactMaximumBytes} bytes`);
 	expect(cancelled).toBe(true);
 });

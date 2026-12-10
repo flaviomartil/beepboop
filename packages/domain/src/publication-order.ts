@@ -6,6 +6,10 @@ import { dependencyOrder } from '@/kernel/collections/dependency-order.ts';
 
 export type PublicationOrder = { kind: 'ordered'; order: string[] } | { kind: 'cycle'; message: string };
 
+export function publicationDependencyCycle(reference: string): string {
+	return `Publication dependency cycle at ${reference}`;
+}
+
 export function publicationOrder(packages: Package[]): PublicationOrder {
 	const byName = new Map(packages.map((p) => [packageId(p), p]));
 	const ordered = dependencyOrder(
@@ -22,7 +26,7 @@ export function publicationOrder(packages: Package[]): PublicationOrder {
 		key => Result.fail(key),
 	);
 	if (Result.isFailure(ordered)) {
-		return { kind: 'cycle', message: `Publication dependency cycle at ${ordered.failure}` };
+		return { kind: 'cycle', message: publicationDependencyCycle(ordered.failure) };
 	}
 	return {
 		kind: 'ordered',

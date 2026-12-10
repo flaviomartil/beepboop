@@ -8,10 +8,10 @@ import { virtualTime } from '@root/test/support/time.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect, Option } from 'effect';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { Automation } from '@/automation/service';
-import { repositorySnapshot } from '@/automation/snapshot';
+import { Automation } from '@/automation/service.ts';
+import { repositorySnapshot } from '@/discovery/snapshot/repository-snapshot.ts';
 import { rawFile } from '@/github/raw.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
 
 let world: World;
 eachWorld(created => {

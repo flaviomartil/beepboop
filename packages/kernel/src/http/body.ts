@@ -1,6 +1,7 @@
 import { Data, Effect } from 'effect';
 
 export class ResponseReadError extends Data.TaggedError('ResponseReadError')<{ readonly cause: unknown }> {}
+export class BodyTooLarge extends Data.TaggedError('BodyTooLarge')<{ readonly maxBytes: number }> {}
 const readFailure = (cause: unknown) => new ResponseReadError({ cause });
 
 type Body = Pick<Response, 'body'>;
@@ -77,6 +78,15 @@ export function responseBytes(
 		}
 		return bytes;
 	}));
+}
+
+export function boundedBytes(
+	body: Body,
+	maxBytes: number,
+): Effect.Effect<Uint8Array<ArrayBuffer>, ResponseReadError | BodyTooLarge> {
+	return responseBytes(body, { maxBytes: maxBytes + 1 }).pipe(
+		Effect.filterOrFail(bytes => bytes.byteLength <= maxBytes, () => new BodyTooLarge({ maxBytes })),
+	);
 }
 
 export function responseJson(response: Body): Effect.Effect<unknown, ResponseReadError> {

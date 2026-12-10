@@ -1,12 +1,25 @@
 import { Cause, Effect, Schema } from 'effect';
-import { routes } from '@/contract/routes';
-import type { NotificationKind, WatchedRegistry } from '@/domain/catalog.ts';
-import { notificationKinds, watchedRegistries } from '@/domain/catalog.ts';
+import type { Route } from '@/contract/routes.ts';
+import { routes } from '@/contract/routes.ts';
+import type { Tone } from '@/contract/views.ts';
+import { releaseSetRequest, tones } from '@/contract/views.ts';
+import type { RepositoryWorkflowChoices } from '@/contract/workflow-choices.ts';
+import { repositoryWorkflowChoices } from '@/contract/workflow-choices.ts';
+import { streamNameSchema } from '@/domain/stream-name.ts';
+import { versionInput } from '@/domain/version-request.ts';
 import { awaitWith } from '@/kernel/errors/refusal.ts';
-import type { Contract, Decoded } from '@/kernel/schema/structs.ts';
-import { looseStruct, mutableArray, mutableRecord, mutableStruct, safeDecode } from '@/kernel/schema/structs.ts';
-import { api, elevatedApi } from '@/ui/browser/api';
-import { chooseChecks } from '@/ui/browser/checks';
+import type { Contract, Decoded, Encoded } from '@/kernel/schema/structs.ts';
+import {
+	looseStruct,
+	mutableArray,
+	mutableRecord,
+	mutableStruct,
+	numberFromInput,
+	safeDecode,
+} from '@/kernel/schema/structs.ts';
+import { sectionPages } from '@/server/sections.ts';
+import { api, elevatedApi } from '@/ui/browser/api.ts';
+import { chooseChecks } from '@/ui/browser/checks.ts';
 import {
 	element,
 	FieldError,
@@ -15,7 +28,6 @@ import {
 	findAll,
 	listen,
 	node,
-	oneOf,
 	Refused,
 	refuse,
 	report,
@@ -24,24 +36,14 @@ import {
 	showError,
 	watchValidity,
 } from '@/ui/browser/dom.ts';
-import { rememberFolds } from '@/ui/browser/folds';
-import { gates } from '@/ui/browser/gates';
-import { pollChanges } from '@/ui/browser/polling';
-import { submitRelease } from '@/ui/browser/release';
-import { canApplySetup, setup } from '@/ui/browser/setup';
+import { rememberFolds } from '@/ui/browser/folds.ts';
+import { gates } from '@/ui/browser/gates.ts';
+import { pollChanges } from '@/ui/browser/polling.ts';
+import { submitRelease } from '@/ui/browser/release.ts';
+import type { FormStrings } from '@/ui/browser/route-request-from-form-strings.ts';
+import { decodeRouteRequestFromFormStrings } from '@/ui/browser/route-request-from-form-strings.ts';
+import { canApplySetup, setup } from '@/ui/browser/setup.ts';
 
-interface Choice {
-	stream: string;
-	operation: string;
-	file: string;
-	ref: string;
-	credentials: string[];
-}
-interface RepositoryChoice {
-	id: number;
-	name: string;
-	workflows: Choice[];
-}
 const credentialDescriptor = looseStruct({
 	id: Schema.String,
 	type: Schema.String,
@@ -75,15 +77,6 @@ const creationOptions: Schema.Codec<PublicKeyCredentialCreationOptionsJSON, unkn
 	timeout: Schema.optional(Schema.Finite),
 	user: looseStruct({ displayName: Schema.String, id: Schema.String, name: Schema.String }),
 });
-function recovery(value: string | undefined): 'retry' | 'reconcile' {
-	return value === 'retry' ? 'retry' : 'reconcile';
-}
-function registry(value: string | undefined): Effect.Effect<WatchedRegistry, Refused> {
-	return oneOf(watchedRegistries, value, 'Choose npm or JSR.');
-}
-function notificationKind(value: string | undefined): Effect.Effect<NotificationKind, Refused> {
-	return oneOf(notificationKinds, value, 'Choose a destination type.');
-}
 function storedVersions(form: HTMLFormElement): Effect.Effect<Record<string, number>, Refused> {
 	return dataset(mutableRecord(Schema.String, Schema.Finite), form.dataset.versions, '{}');
 }
@@ -99,7 +92,7 @@ function overwriteConfirmed(form: HTMLFormElement, alias: string, versions: Reco
 	panel.dataset.overwrite = '';
 	panel.className = 'confirm';
 	panel.setAttribute('role', 'alertdialog');
-	panel.append(node('p', `Overwrite secret ${alias} (version ${version})?`));
+	panel.append(node('p', `Overwrite credential ${alias} (version ${version})?`));
 	const cancel = node('button', 'Cancel');
 	cancel.type = 'button';
 	const overwrite = node('button', 'Overwrite');
@@ -118,17 +111,7 @@ function overwriteConfirmed(form: HTMLFormElement, alias: string, versions: Reco
 }
 const revealTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
 
-const repositoryChoice: Schema.Codec<RepositoryChoice, unknown> = mutableStruct({
-	id: Schema.Finite.check(Schema.isInt()).check(Schema.isGreaterThan(0)),
-	name: Schema.String,
-	workflows: mutableArray(mutableStruct({
-		stream: Schema.String,
-		operation: Schema.String,
-		file: Schema.String,
-		ref: Schema.String,
-		credentials: mutableArray(Schema.String),
-	})),
-});
+const releaseTarget = mutableStruct({ repositoryId: numberFromInput.check(Schema.isInt()), stream: streamNameSchema });
 function decoded<S extends Contract>(schema: S, value: unknown, message: string): Effect.Effect<Decoded<S>, Refused> {
 	const parsed = safeDecode(schema, value);
 	return parsed.success ? Effect.succeed(parsed.data) : refuse(message);
@@ -140,26 +123,37 @@ function dataset<S extends Contract>(schema: S, source: string | undefined, fall
 		catch: () => new Refused({ message: malformed }),
 	}).pipe(Effect.flatMap(value => decoded(schema, value, malformed)));
 }
-function repositoryChoices(form: HTMLFormElement): Effect.Effect<RepositoryChoice[], Refused> {
-	return dataset(mutableArray(repositoryChoice), form.dataset.repositories, '[]');
+function repositoryChoices(form: HTMLFormElement): Effect.Effect<RepositoryWorkflowChoices[], Refused> {
+	return dataset(mutableArray(repositoryWorkflowChoices), form.dataset.repositories, '[]');
 }
 function fields(form: HTMLFormElement): Record<string, string> {
-	return Object.fromEntries(
+	const submitted: Record<string, string> = Object.fromEntries(
 		[...new FormData(form)].filter((entry): entry is [string, string] =>
 			typeof entry[1] === 'string' && entry[1] !== ''
 		),
 	);
+	for (const checkbox of findAll(form, 'input[type="checkbox"][name][value="true"]', HTMLInputElement)) {
+		if (!checkbox.checked && submitted[checkbox.name] === undefined) submitted[checkbox.name] = 'false';
+	}
+	return submitted;
 }
 const browser = awaitWith(message => new Refused({ message }));
+function routeRequestFromFormOrRefusal<Q extends Contract, S extends Contract>(
+	route: Route<Q, S>,
+	strings: FormStrings,
+	message: string,
+): Effect.Effect<Encoded<Q>, Refused> {
+	return decodeRouteRequestFromFormStrings(route, strings).pipe(Effect.mapError(() => new Refused({ message })));
+}
 function elevated(form: HTMLFormElement) {
 	return Effect.gen(function*() {
-		show('Touch your enrolled security key to approve this action.', form);
-		const challenge = yield* api(routes.authenticatorsOptions, { register: false });
+		show('Touch your enrolled authenticator to approve this action.', form);
+		const challenge = yield* api(routes.authenticatorsOptions, { kind: 'authenticate' });
 		const options = yield* decoded(requestOptions, challenge.options, 'The server sent invalid security-key options.');
 		const credential = yield* browser(() =>
 			navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options) })
 		);
-		if (!(credential instanceof PublicKeyCredential)) return yield* refuse('Security key authentication cancelled.');
+		if (!(credential instanceof PublicKeyCredential)) return yield* refuse('Authenticator verification cancelled.');
 		const { proof } = yield* api(routes.authenticatorsVerify, { id: challenge.id, response: credential.toJSON() });
 		if (!proof) return yield* refuse('The server returned no security-key proof.');
 		return proof;
@@ -176,32 +170,38 @@ window.addEventListener('pagehide', clearRevealed);
 document.addEventListener('visibilitychange', () => {
 	if (document.hidden) clearRevealed();
 });
+function toneOf(value: string | undefined): Tone {
+	return tones.find(tone => tone === value) ?? 'neutral';
+}
+function showTone(badge: HTMLElement, tone: Tone): void {
+	badge.dataset.tone = tone;
+}
 function inspecting(form: HTMLFormElement, name: string): () => void {
 	const card = form.closest('article');
 	if (!card) return () => {};
 	if (form.querySelector('input[type="hidden"][name="repository"]')) {
 		const badge = find(card, 'summary .badge', HTMLElement);
-		const previous = { label: badge?.textContent ?? '', tone: badge?.dataset.tone ?? 'neutral' };
-		card.classList.add('pending');
+		const previous = { label: badge?.textContent ?? '', tone: toneOf(badge?.dataset.tone) };
+		card.classList.add('busy');
 		if (badge) {
 			badge.textContent = 'Inspecting…';
-			badge.dataset.tone = 'active';
+			showTone(badge, 'active');
 		}
 		return () => {
-			card.classList.remove('pending');
+			card.classList.remove('busy');
 			if (badge) {
 				badge.textContent = previous.label;
-				badge.dataset.tone = previous.tone;
+				showTone(badge, previous.tone);
 			}
 		};
 	}
 	const placeholder = node('article', '');
-	placeholder.className = 'pending';
+	placeholder.className = 'busy';
 	const heading = node('div', '');
 	heading.className = 'section-heading';
 	const badge = node('span', 'Inspecting…');
 	badge.className = 'badge';
-	badge.dataset.tone = 'active';
+	showTone(badge, 'active');
 	heading.append(node('h2', name), badge);
 	placeholder.append(heading);
 	card.after(placeholder);
@@ -209,16 +209,16 @@ function inspecting(form: HTMLFormElement, name: string): () => void {
 }
 function selectedWorkflow(form: HTMLFormElement) {
 	return Effect.gen(function*() {
-		const repositoryId = yield* field(form, 'repositoryId'), choiceField = yield* field(form, 'choice');
+		const repositoryId = yield* field(form, 'repositoryId'), workflowField = yield* field(form, 'workflow');
 		const repository = (yield* repositoryChoices(form)).find(r => String(r.id) === repositoryId.value);
-		const choice = repository?.workflows[Number(choiceField.value)];
-		if (!choice) {
+		const workflow = repository?.workflows.find((_, index) => String(index) === workflowField.value);
+		if (!workflow) {
 			return yield* new FieldError({
 				message: 'Choose a repository and workflow.',
-				fields: [repositoryId, choiceField],
+				fields: [repositoryId, workflowField],
 			});
 		}
-		return choice;
+		return workflow;
 	});
 }
 function each<E>(selector: string, setup: (form: HTMLFormElement) => Effect.Effect<void, E>): void {
@@ -244,7 +244,12 @@ each('form[data-action="winget-submit"]', form =>
 					release.replaceChildren(new Option('Choose a repository first', ''));
 					return;
 				}
-				yield* api(routes.wingetReleases, { repositoryId: Number(repositoryId.value) }).pipe(
+				yield* routeRequestFromFormOrRefusal(
+					routes.wingetReleases,
+					{ repositoryId: repositoryId.value },
+					'Choose a repository.',
+				).pipe(
+					Effect.flatMap(request => api(routes.wingetReleases, request)),
 					Effect.matchCause({
 						onSuccess: rows => {
 							if (revision !== current) return;
@@ -264,29 +269,30 @@ each('form[data-action="winget-submit"]', form =>
 each('form[data-action="grant-save"]', form =>
 	Effect.gen(function*() {
 		const repositories = yield* repositoryChoices(form);
-		const repository = yield* field(form, 'repositoryId'), choice = yield* selectField(form, 'choice');
+		const repository = yield* field(form, 'repositoryId'), workflow = yield* selectField(form, 'workflow');
 		const delivery = yield* selectField(form, 'delivery'), alias = yield* field(form, 'alias');
 		const secretName = yield* field(form, 'secretName'), environment = yield* field(form, 'environment');
 		const updateScope = () => {
 			const scope = find(form, '.workflow-scope', HTMLElement);
-			const selected = choice.value === ''
+			const selected = workflow.value === ''
 				? undefined
-				: repositories.find(r => String(r.id) === repository.value)?.workflows[Number(choice.value)];
+				: repositories.find(r => String(r.id) === repository.value)?.workflows.find((_, index) =>
+					String(index) === workflow.value
+				);
 			if (scope) {
 				scope.replaceChildren();
 				if (selected) {
 					const details = node('dl', '');
 					details.className = 'metadata-grid';
-					for (
-						const [label, value] of [
-							['Stream', selected.stream],
-							['Operation', selected.operation],
-							['Workflow', selected.file],
-							['Allowed ref', selected.ref],
-						]
-					) {
+					const rows: [string, string][] = [
+						['Stream', selected.stream],
+						['Operation', selected.operation],
+						['Workflow', selected.file],
+						['Allowed ref', selected.ref],
+					];
+					for (const [label, value] of rows) {
 						const entry = node('div', '');
-						entry.append(node('dt', label ?? ''), node('dd', value ?? ''));
+						entry.append(node('dt', label), node('dd', value));
 						details.append(entry);
 					}
 					scope.append(details);
@@ -298,19 +304,19 @@ each('form[data-action="grant-save"]', form =>
 			if (help) {
 				help.textContent = selected && !selected.credentials.includes(alias.value)
 					? 'Runtime retrieval is unavailable until this name is added to this release stream’s credentials list in .github/beepboop.json. You can choose GitHub delivery instead.'
-					: 'Runtime retrieval uses the credentials Action. GitHub delivery is copied separately after saving access.';
+					: 'Runtime retrieval uses the credentials Action. GitHub delivery is copied separately after saving the grant.';
 			}
 		};
 		repository.addEventListener('change', () => {
 			const selected = repositories.find(r => String(r.id) === repository.value);
-			choice.replaceChildren(new Option('Choose a workflow', ''));
+			workflow.replaceChildren(new Option('Choose a workflow', ''));
 			selected?.workflows.forEach((w, index) => {
-				choice.add(new Option(`${w.stream} / ${w.operation} (${w.file})`, String(index)));
+				workflow.add(new Option(`${w.stream} / ${w.operation} (${w.file})`, String(index)));
 			});
-			choice.disabled = !selected;
+			workflow.disabled = !selected;
 			updateScope();
 		});
-		choice.addEventListener('change', updateScope);
+		workflow.addEventListener('change', updateScope);
 		delivery.addEventListener('change', () => {
 			const label = find(form, '[data-secret-name]', HTMLElement);
 			if (label) label.hidden = delivery.value === 'runtime';
@@ -338,7 +344,7 @@ each(
 				}), form)
 		),
 );
-each('form[data-action="approve"]', form =>
+each('form[data-action="publish"]', form =>
 	Effect.gen(function*() {
 		const status = find(form, '.approval-status', HTMLElement);
 		const approve = find(form, 'button', HTMLButtonElement);
@@ -348,11 +354,11 @@ each('form[data-action="approve"]', form =>
 		const override = () => {
 			force.value = 'true';
 			if (!approve) return;
-			approve.textContent = `${automatic ? 'Release now' : approve.textContent?.trim() ?? 'Publish'} anyway`;
+			approve.textContent = `${automatic ? 'Publish now' : approve.textContent?.trim() ?? 'Publish'} anyway`;
 			approve.hidden = false;
 		};
 		yield* Effect.forkDetach(
-			api(routes.executionsApproval, { id }).pipe(
+			api(routes.executionsApprovalReadiness, { id }).pipe(
 				Effect.matchCause({
 					onSuccess: ({ problems, blocked }) => {
 						status?.replaceChildren(
@@ -381,26 +387,36 @@ each('form[data-action="approve"]', form =>
 	}));
 const repositorySelection = find(document, '.selection select[name="repository"]', HTMLSelectElement);
 repositorySelection?.addEventListener('change', () => {
-	location.assign(`/releases?repository=${encodeURIComponent(repositorySelection.value)}`);
+	location.assign(`${sectionPages.releases.path}?repository=${encodeURIComponent(repositorySelection.value)}`);
 });
 
 rememberFolds(document, () => sessionStorage);
 for (const details of findAll(document, 'details[data-gates]', HTMLDetailsElement)) {
 	Effect.runFork(report(gates(details)));
 }
-const runsLatest = find(document, '[data-runs-latest]', HTMLElement);
-if (runsLatest) {
-	pollChanges({
-		rendered: Number(runsLatest.dataset.runsLatest),
-		load: signal =>
-			Effect.runPromise(
-				api(routes.executionsList, { repository: runsLatest.dataset.runsRepository }).pipe(
-					Effect.map(runs => Math.max(0, ...runs.map(run => run.updatedAt))),
+const executionsLatest = find(document, '[data-executions-latest]', HTMLElement);
+const executionsPolling = mutableStruct({ rendered: numberFromInput });
+if (executionsLatest) {
+	const polling = safeDecode(executionsPolling, { rendered: executionsLatest.dataset.executionsLatest });
+	const filter = routeRequestFromFormOrRefusal(
+		routes.executionsList,
+		{ repository: executionsLatest.dataset.executionsRepository },
+		'The dashboard sent a malformed execution filter.',
+	);
+	if (polling.success) {
+		pollChanges({
+			rendered: polling.data.rendered,
+			load: signal =>
+				Effect.runPromise(
+					filter.pipe(
+						Effect.flatMap(request => api(routes.executionsList, request)),
+						Effect.map(executions => Math.max(0, ...executions.map(execution => execution.updatedAt))),
+					),
+					{ signal },
 				),
-				{ signal },
-			),
-		changed: () => location.reload(),
-	});
+			changed: () => location.reload(),
+		});
+	}
 }
 
 const reload = Effect.sync(() => location.reload());
@@ -416,14 +432,17 @@ function submitted(form: HTMLFormElement, action: string | undefined, clicked: s
 			yield* api(routes.wingetRefresh, {});
 			yield* reload;
 		} else if (action === 'winget-retry') {
-			yield* api(routes.wingetSubmit, {
-				repositoryId: Number(data.repositoryId),
-				releaseId: Number(data.releaseId),
-				digest: data.digest ?? '',
-			});
+			yield* api(
+				routes.wingetSubmit,
+				yield* routeRequestFromFormOrRefusal(routes.wingetSubmit, data, 'The WinGet retry form is incomplete.'),
+			);
 			yield* reload;
 		} else if (action === 'winget-submit') {
-			const selection = { repositoryId: Number(data.repositoryId), releaseId: Number(data.releaseId) };
+			const selection = yield* routeRequestFromFormOrRefusal(
+				routes.wingetPreview,
+				data,
+				'Choose a repository and a release.',
+			);
 			if (clicked === 'preview') {
 				const plan = yield* api(routes.wingetPreview, selection);
 				if (
@@ -453,12 +472,7 @@ function submitted(form: HTMLFormElement, action: string | undefined, clicked: s
 				yield* reload;
 			}
 		} else if (action === 'release-prepare' || action === 'release-set') {
-			const common = { repositoryId: Number(data.repositoryId), stream: data.stream ?? '' };
-			const version = data.versionMode === 'explicit'
-				? data.version
-				: data.versionMode === 'prerelease'
-				? { bump: 'prerelease', base: data.base, identifier: data.identifier }
-				: { bump: data.versionMode };
+			const common = yield* decoded(releaseTarget, data, 'Choose a repository and a release stream.');
 			const chosen = findAll(form, 'fieldset[data-group]', HTMLFieldSetElement).filter(group => {
 				const selected = group.querySelector('input[type=checkbox]');
 				return selected instanceof HTMLInputElement && selected.checked;
@@ -491,63 +505,109 @@ function submitted(form: HTMLFormElement, action: string | undefined, clicked: s
 					fields: unversioned.map(entry => entry.versionField),
 				});
 			}
-			let run: { id: string };
+			let execution: { id: string };
 			if (action === 'release-set') {
-				const request = { ...common, plan: { groups, operations } };
+				const plan = yield* decoded(releaseSetRequest, { groups, operations }, 'The release set is not complete.');
+				const request = { ...common, plan };
 				const reviewed = yield* api(routes.releasesPlanSet, request);
-				run = yield* api(routes.releasesPrepareSet, {
+				execution = yield* api(routes.releasesPrepareSet, {
 					...request,
 					sourceSha: reviewed.sourceSha,
 					planId: reviewed.planId,
 				});
-			} else run = yield* submitRelease({ ...common, version });
-			yield* navigate(`/runs#${encodeURIComponent(run.id)}`);
+			} else {
+				const version = yield* decoded(
+					versionInput,
+					data.versionMode === 'explicit'
+						? data.version
+						: data.versionMode === 'prerelease'
+						? { bump: 'prerelease', base: data.base, identifier: data.identifier }
+						: { bump: data.versionMode },
+					'Choose a version or a bump.',
+				);
+				execution = yield* submitRelease({ ...common, version });
+			}
+			yield* navigate(`${sectionPages.executions.path}#${encodeURIComponent(execution.id)}`);
 		} else if (action === 'discover') {
-			show(`Inspecting ${data.repository ?? 'repository'}…`, form);
-			const undo = inspecting(form, data.repository ?? '');
-			const repository = yield* api(routes.repositoriesDiscover, { repository: data.repository ?? '' }).pipe(
+			const request = yield* routeRequestFromFormOrRefusal(
+				routes.repositoriesDiscover,
+				data,
+				'Enter a repository as owner/name.',
+			);
+			show(`Inspecting ${request.repository}…`, form);
+			const undo = inspecting(form, request.repository);
+			const repository = yield* api(routes.repositoriesDiscover, request).pipe(
 				Effect.onError(() => Effect.sync(undo)),
 			);
-			yield* navigate(`/repositories?repository=${encodeURIComponent(repository.name)}`);
+			yield* navigate(`${sectionPages.repositories.path}?repository=${encodeURIComponent(repository.name)}`);
 		} else if (action === 'checks') {
-			yield* chooseChecks(data.id ?? '', clicked);
+			const { id } = yield* routeRequestFromFormOrRefusal(
+				routes.executionsCancel,
+				data,
+				'The dashboard sent no execution ID.',
+			);
+			yield* chooseChecks(id, clicked);
 			yield* reload;
 		} else if (action === 'cancel') {
-			yield* api(routes.executionsCancel, { id: data.id ?? '' });
+			yield* api(
+				routes.executionsCancel,
+				yield* routeRequestFromFormOrRefusal(routes.executionsCancel, data, 'The dashboard sent no execution ID.'),
+			);
 			yield* reload;
-		} else if (action === 'approve' || action === 'recover') {
-			if (action === 'approve') {
-				yield* api(routes.executionsApprove, {
-					id: data.id ?? '',
-					sourceSha: data.sourceSha ?? '',
-					force: data.force === 'true',
-				});
-			} else yield* api(routes.executionsRecover, { id: data.id ?? '', action: recovery(data.action) });
+		} else if (action === 'publish' || action === 'recover') {
+			if (action === 'publish') {
+				yield* api(
+					routes.executionsPublish,
+					yield* routeRequestFromFormOrRefusal(
+						routes.executionsPublish,
+						data,
+						'The dashboard sent no execution ID or commit.',
+					),
+				);
+			} else {
+				yield* api(
+					routes.executionsRecover,
+					yield* routeRequestFromFormOrRefusal(routes.executionsRecover, data, 'Choose a recovery action.'),
+				);
+			}
 			yield* reload;
 		} else if (action === 'start-set') {
-			yield* api(routes.releasesStartSet, {
-				preparationId: data.preparationId ?? '',
-				sourceSha: data.sourceSha ?? '',
-			});
-			yield* navigate('/runs');
+			yield* api(
+				routes.releasesStartSet,
+				yield* routeRequestFromFormOrRefusal(
+					routes.releasesStartSet,
+					data,
+					'The dashboard sent no release set or commit.',
+				),
+			);
+			yield* navigate(sectionPages.executions.path);
 		} else if (action === 'secret-save') {
 			const versions = yield* storedVersions(form);
-			if (!overwriteConfirmed(form, data.alias ?? '', versions)) return;
-			const value = data.value;
+			const request = yield* routeRequestFromFormOrRefusal(
+				routes.credentialsReplace,
+				data,
+				'Enter a credential name and a value.',
+			);
+			if (!overwriteConfirmed(form, request.alias, versions)) return;
 			const valueField = yield* field(form, 'value');
 			yield* elevatedApi(routes.credentialsReplace, proof => ({
-				alias: data.alias ?? '',
-				value: value ?? '',
+				alias: request.alias,
+				value: request.value,
 				proof,
-				expectedVersion: versions[data.alias ?? ''] ?? null,
+				expectedVersion: versions[request.alias] ?? null,
 			}), elevated(form));
 			valueField.value = '';
 			yield* reload;
 		} else if (action === 'secret-reveal') {
 			clearRevealed();
+			const { alias } = yield* routeRequestFromFormOrRefusal(
+				routes.credentialsReveal,
+				data,
+				'The dashboard sent no credential name.',
+			);
 			const result = yield* elevatedApi(
 				routes.credentialsReveal,
-				proof => ({ alias: data.alias ?? '', proof }),
+				proof => ({ alias, proof }),
 				elevated(form),
 			);
 			const output = find(form, '.revealed', HTMLElement);
@@ -563,93 +623,124 @@ function submitted(form: HTMLFormElement, action: string | undefined, clicked: s
 			}
 			show('Value shown for 30 seconds. It also clears when you leave this page.', form);
 		} else if (action === 'secret-sync') {
+			const { alias } = yield* routeRequestFromFormOrRefusal(
+				routes.credentialsDeliverSecrets,
+				data,
+				'The dashboard sent no credential name.',
+			);
 			const results = yield* elevatedApi(
-				routes.credentialsSync,
-				proof => ({ alias: data.alias ?? '', proof }),
+				routes.credentialsDeliverSecrets,
+				proof => ({ alias, proof }),
 				elevated(form),
 			);
 			const failed = results.filter(r => r.state !== 'succeeded').length;
 			show(
 				failed
-					? `${failed} destination(s) failed. Refresh to see which permissions need another copy.`
+					? `${failed} destination(s) failed. Refresh to see which grants need another copy.`
 					: `Latest value copied to ${results.length} GitHub destination(s). Refresh to update their status.`,
 				form,
 			);
 		} else if (action === 'grant-save') {
 			const selected = yield* selectedWorkflow(form);
-			if (data.delivery === 'runtime' && !selected.credentials.includes(data.alias ?? '')) {
-				return yield* new FieldError({
-					message: 'Add this name to the stream’s credentials list before choosing runtime delivery.',
-					fields: [yield* field(form, 'delivery')],
-				});
-			}
-			yield* elevatedApi(routes.credentialsGrant, proof => ({
+			const { selection } = yield* routeRequestFromFormOrRefusal(routes.credentialsGrant, {
 				selection: {
 					alias: data.alias,
-					repositoryId: Number(data.repositoryId),
+					repositoryId: data.repositoryId,
 					stream: selected.stream,
 					operation: selected.operation,
 					delivery: data.delivery,
 					environment: data.environment,
 					secretName: data.secretName,
 				},
-				proof,
-			}), elevated(form));
+			}, 'Choose a credential alias, a delivery and a workflow.');
+			if (selection.delivery === 'runtime' && !selected.credentials.includes(selection.alias)) {
+				return yield* new FieldError({
+					message: 'Add this name to the stream’s credentials list before choosing runtime delivery.',
+					fields: [yield* field(form, 'delivery')],
+				});
+			}
+			yield* elevatedApi(routes.credentialsGrant, proof => ({ selection, proof }), elevated(form));
 			yield* reload;
 		} else if (action === 'grant-revoke') {
 			if (
 				form.dataset.delivery !== 'runtime'
 				&& !confirm(
-					'Remove this permission? The value already copied to GitHub will remain there. Delete that GitHub secret separately to remove it.',
+					'Revoke this grant? The value already copied to GitHub will remain there. Delete that GitHub secret separately to remove it.',
 				)
 			) return;
-			yield* elevatedApi(routes.credentialsRevoke, proof => ({ grantId: data.grantId ?? '', proof }), elevated(form));
+			const { grantId } = yield* routeRequestFromFormOrRefusal(
+				routes.grantsRevoke,
+				data,
+				'The dashboard sent no grant ID.',
+			);
+			yield* elevatedApi(routes.grantsRevoke, proof => ({ grantId, proof }), elevated(form));
 			yield* reload;
 		} else if (action === 'package-add' || action === 'package-remove') {
-			const watch = { registry: yield* registry(data.registry), name: data.name ?? '' };
-			yield* api(action === 'package-add' ? routes.packagesAdd : routes.packagesRemove, watch);
+			const route = action === 'package-add' ? routes.watchedPackagesAdd : routes.watchedPackagesRemove;
+			yield* api(route, yield* routeRequestFromFormOrRefusal(route, data, 'Choose npm or JSR and a package name.'));
 			yield* reload;
 		} else if (action === 'package-subscription') {
-			yield* api(routes.packagesSubscription, {
-				destinationId: data.destinationId ?? '',
-				registry: yield* registry(data.registry),
-				name: data.name ?? '',
-				subscribed: data.subscribed === 'true',
-			});
+			yield* api(
+				routes.notificationsSubscription,
+				yield* routeRequestFromFormOrRefusal(
+					routes.notificationsSubscription,
+					data,
+					'Choose a destination and a package.',
+				),
+			);
 			yield* reload;
 		} else if (action === 'notification-save') {
-			yield* api(routes.notificationsSave, {
-				destination: {
-					...(data.id ? { id: data.id } : {}),
-					name: data.name ?? '',
-					kind: yield* notificationKind(data.kind),
-					credential: data.credential ?? '',
-					subscribeNew: data.subscribeNew === 'true',
-					enabled: data.enabled === 'true',
-				},
-			});
+			yield* api(
+				routes.notificationsSave,
+				yield* routeRequestFromFormOrRefusal(routes.notificationsSave, {
+					destination: {
+						id: data.id,
+						name: data.name,
+						kind: data.kind,
+						credential: data.credential,
+						subscribeNew: data.subscribeNew,
+						enabled: data.enabled,
+					},
+				}, 'Enter a name, a destination type and a credential.'),
+			);
 			yield* reload;
 		} else if (action === 'notification-remove') {
 			if (!confirm('Remove this destination? Its package subscriptions are removed too.')) return;
-			yield* api(routes.notificationsRemove, { id: data.id ?? '' });
+			yield* api(
+				routes.notificationsRemove,
+				yield* routeRequestFromFormOrRefusal(
+					routes.notificationsRemove,
+					data,
+					'The dashboard sent no destination ID.',
+				),
+			);
 			yield* reload;
 		} else if (action === 'key-enroll') {
 			const proof = form.dataset.first === 'true' ? undefined : yield* elevated(form);
-			const challenge = yield* api(routes.authenticatorsOptions, { register: true, label: data.label, proof });
-			show('Touch the security key you want to enroll.', form);
+			const challenge = yield* api(routes.authenticatorsOptions, { kind: 'register', label: data.label, proof });
+			show('Touch the authenticator you want to enroll.', form);
 			const options = yield* decoded(creationOptions, challenge.options, 'The server sent invalid enrollment options.');
 			const credential = yield* browser(() =>
 				navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) })
 			);
-			if (!(credential instanceof PublicKeyCredential)) return yield* refuse('Security key enrollment cancelled.');
+			if (!(credential instanceof PublicKeyCredential)) return yield* refuse('Authenticator enrollment cancelled.');
 			yield* api(routes.authenticatorsVerify, { id: challenge.id, response: credential.toJSON() });
 			yield* reload;
 		} else if (action === 'cli-revoke' || action === 'cli-revoke-all') {
-			if (action === 'cli-revoke') yield* api(routes.cliSessionsRevoke, { id: data.id ?? '' });
-			else yield* api(routes.cliSessionsRevokeAll, {});
+			if (action === 'cli-revoke') {
+				yield* api(
+					routes.cliSessionsRevoke,
+					yield* routeRequestFromFormOrRefusal(routes.cliSessionsRevoke, data, 'The dashboard sent no session ID.'),
+				);
+			} else yield* api(routes.cliSessionsRevokeAll, {});
 			yield* reload;
 		} else if (action === 'key-remove') {
-			yield* elevatedApi(routes.authenticatorsRemove, proof => ({ id: data.id ?? '', proof }), elevated(form));
+			const { id } = yield* routeRequestFromFormOrRefusal(
+				routes.authenticatorsRemove,
+				data,
+				'The dashboard sent no authenticator ID.',
+			);
+			yield* elevatedApi(routes.authenticatorsRemove, proof => ({ id, proof }), elevated(form));
 			yield* reload;
 		}
 	});

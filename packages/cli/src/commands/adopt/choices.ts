@@ -1,38 +1,51 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Ask, CLIError, Out, SelectChoice } from '@kjanat/dreamcli';
-import { Effect } from 'effect';
-import { lookOf } from '@/cli/render/look';
-import { failure, prompted } from '@/cli/render/output';
-import type { WorkflowEvidence } from '@/discovery/workflow-analysis/workflow-evidence.ts';
+import { Effect, Schema } from 'effect';
+import { lookOf } from '@/cli/render/look.ts';
+import { failure, prompted } from '@/cli/render/output.ts';
+import type { WorkflowEvidence } from '@/discovery/domain/workflow-analysis/workflow-evidence.ts';
 import type { BinaryRelease } from '@/domain/binary-platforms.ts';
 import { binaryTargets, leftOut, supportedTargets } from '@/domain/binary-platforms.ts';
 import { workflowFilePattern } from '@/domain/catalog.ts';
-import { packageLabel } from '@/domain/package-label';
-import { approvalPolicies, versionBumps } from '@/domain/release-start.ts';
+import { actionsRevisionPattern } from '@/domain/configuration/actions-revision.ts';
+import { packageLabel } from '@/domain/package-label.ts';
+import type { ReservedOperation } from '@/domain/release-operation.ts';
+import { prepareOperation, releaseOperation, reservedOperations } from '@/domain/release-operation.ts';
+import { configurableStarts } from '@/domain/release-start.ts';
+import type { SetupChoices } from '@/domain/setup-choices-and-requests.ts';
+import {
+	actionReleaseKind,
+	actionReleaseWorkflowFile,
+	choosesVersionLanding,
+	emptySetupStream,
+	setupStream,
+	startable,
+} from '@/domain/setup-choices-and-requests.ts';
+import type { SetupPlan } from '@/domain/setup-plan.ts';
 import {
 	alwaysStarted,
-	existingTriggersNames,
+	defaultExistingTriggers,
+	existingTriggersChoices,
 	existingTriggersQuestion,
 	existingTriggersSentences,
-	publishWhenNames,
 	publishWhenQuestion,
 	publishWhenSentences,
+	publishWhens,
 	startFromQuestion,
 	startFromSentences,
-	versionLandsNames,
+	versionLandings,
 	versionLandsQuestion,
 	versionLandsSentences,
 	versionPrMergeQuestion,
 	versionPrMergeSentences,
 	versionPrMerges,
-	versionScopeNames,
 	versionScopeQuestion,
 	versionScopeSentences,
+	versionScopes,
 } from '@/domain/setup-terms.ts';
-import { actionsRevisionPattern } from '@/domain/workflow-setup.ts';
+import { streamNameSchema } from '@/domain/stream-name.ts';
 import { identifierPattern } from '@/kernel/schema/ids.ts';
-import { safeDecode, schemaIssues } from '@/kernel/schema/structs.ts';
-import { bumpable, setupStream, startable } from '@/setup/contract.ts';
+import { decodeSync, safeDecode, schemaIssues } from '@/kernel/schema/structs.ts';
 import type { Selection } from '@/setup/editing/commands.ts';
 import { preparationReasons, suggestedCommands, suggestedWorkflowFile, ungenerated } from '@/setup/editing/commands.ts';
 import { jsonFields, streamEditors, streamFields } from '@/setup/editing/fields.ts';
@@ -40,22 +53,31 @@ import {
 	binaryLabel,
 	binaryTargetDefaults,
 	binaryTicked,
-	chosenApproval,
-	chosenBump,
 	chosenMerge,
-	defaultTriggers,
+	chosenPublishWhen,
+	chosenVersionLanding,
+	defaultExistingTriggersFor,
 	distributionCommands,
+	existingTriggersChoicesFor,
 	generatedJob,
 	inferredJob,
 	keptDistributionCommands,
 	offeredBinaries,
 	packageCandidates,
 	publicationStepDefault,
-	triggerChoices,
-	versioningChoices,
+	versionScopeChoicesFor,
 } from '@/setup/editing/rules.ts';
+import type { WorkflowSource } from '@/setup/editing/workflow-source.ts';
+import {
+	existingWorkflowFile,
+	generatedWorkflowFile,
+	preparationJobInReleaseWorkflow,
+	versionPrWithoutPreparationJob,
+	workflowSourceChoiceValue,
+	workflowSourceOfChoiceValue,
+} from '@/setup/editing/workflow-source.ts';
 import { streamSummary } from '@/setup/summary.ts';
-import type { SetupChoices, SetupPlan, SetupWorkflow } from '@/setup/types.ts';
+import type { SetupWorkflow } from '@/setup/types.ts';
 
 function validJson(value: string): boolean {
 	try {
@@ -96,6 +118,8 @@ function select(ask: Ask, message: string, entries: SelectChoice[]): Effect.Effe
 }
 
 const unanswered: SelectChoice = { value: '', label: 'Leave it for the setup PR' };
+const noStartFromChoiceValue = 'none';
+const keepCurrentActionReleaseChoiceValue = 'off';
 
 function preferring(entries: SelectChoice[], value: string | undefined): SelectChoice[] {
 	return [...entries.filter(entry => entry.value === value), ...entries.filter(entry => entry.value !== value)];
@@ -143,16 +167,17 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 			value: pkg.id,
 			label: `${packageLabel(pkg.id)} (${pkg.manifest})`,
 		}));
-		if (!packageChoices.length && !plan.actionRelease && !plan.choices.streams.some(stream => stream.observe?.length)) {
+		if (
+			!packageChoices.length && !plan.actionReleaseOffer && !plan.choices.streams.some(stream => stream.observe?.length)
+		) {
 			return yield* Effect.fail(
 				failure('No publishable packages discovered', 'NO_PACKAGES', 'Inspect the repository diagnostics first'),
 			);
 		}
-		const created: { choice: SetupWorkflow; stream: SetupChoices['streams'][number]; role: 'prepare' | 'promote' }[] =
-			[];
+		const created: { choice: SetupWorkflow; stream: SetupChoices['streams'][number]; role: ReservedOperation }[] = [];
 		const files = () =>
 			choices.streams.flatMap(stream =>
-				[stream.prepare?.file, stream.promote?.file].filter((file): file is string => !!file)
+				[stream.prepare?.file, stream.release?.file].filter((file): file is string => !!file)
 			);
 		const selection = (stream: SetupChoices['streams'][number]): Selection => ({
 			name: stream.name,
@@ -179,58 +204,85 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 			});
 		const chooseWorkflow = (
 			stream: SetupChoices['streams'][number],
-			role: 'prepare' | 'promote',
+			role: ReservedOperation,
 			previous?: SetupWorkflow,
 			previousPackages: readonly string[] = [],
 			rejected: ReadonlySet<string> = new Set(),
 		): Effect.Effect<SetupWorkflow | undefined, CLIError> =>
 			Effect.gen(function*() {
-				const preparing = role === 'prepare', selectedPackages = selection(stream);
+				const preparing = role === prepareOperation, selectedPackages = selection(stream);
 				const reasons = preparationReasons(plan, selectedPackages);
-				const paired = preparing && previous?.file === stream.promote?.file;
-				const canShare = preparing && (paired || created.some(entry => entry.choice === stream.promote));
+				const paired = preparing && previous?.file === stream.release?.file;
+				const canShare = preparing && (paired || created.some(entry => entry.choice === stream.release));
 				const existing = previous && plan.workflows.some(w => w.file === previous.file) ? previous.file : undefined;
-				const preferred = paired
-					? 'same'
-					: existing ?? (preparing ? reasons.length ? canShare ? 'same' : 'new' : 'managed' : 'new');
+				const preferred: WorkflowSource = paired
+					? preparationJobInReleaseWorkflow
+					: existing
+					? existingWorkflowFile(existing)
+					: !preparing
+					? generatedWorkflowFile
+					: !reasons.length
+					? versionPrWithoutPreparationJob
+					: canShare
+					? preparationJobInReleaseWorkflow
+					: generatedWorkflowFile;
 				if (preparing) {
 					out.log(look.note(
 						reasons.length
 							? reasons.join(' ')
-							: 'Beepboop can edit version files and open the release PR without a preparation job.',
+							: 'Beepboop can edit version files and open the version PR without a preparation job.',
 					));
 				}
 				const entries: SelectChoice[] = [
 					...(preparing && !reasons.length
-						? [{ value: 'managed', label: 'Beepboop opens the version PR (no preparation job)' }]
+						? [{
+							value: workflowSourceChoiceValue(versionPrWithoutPreparationJob),
+							label: 'Beepboop opens the version PR (no preparation job)',
+						}]
 						: []),
-					...(canShare ? [{ value: 'same', label: 'Add a preparation job to the publishing workflow' }] : []),
-					{ value: 'new', label: preparing ? 'Create a separate preparation workflow' : 'Create a release workflow' },
+					...(canShare
+						? [{
+							value: workflowSourceChoiceValue(preparationJobInReleaseWorkflow),
+							label: 'Add a preparation job to the release workflow',
+						}]
+						: []),
+					{
+						value: workflowSourceChoiceValue(generatedWorkflowFile),
+						label: preparing ? 'Create a separate preparation workflow' : 'Create a release workflow',
+					},
 					...plan.workflows.filter(w => !rejected.has(w.file)).map(w => ({
-						value: w.file,
+						value: workflowSourceChoiceValue(existingWorkflowFile(w.file)),
 						label: `${w.file} (${w.events.join(', ')})`,
 					})),
 				];
-				const selected = yield* select(
-					ask,
-					`${stream.name}: ${preparing ? 'prepare release changes' : 'publish packages'}`,
-					preferring(entries, preferred),
+				const selected = workflowSourceOfChoiceValue(
+					yield* select(
+						ask,
+						`${stream.name}: ${preparing ? 'prepare release changes' : 'publish packages'}`,
+						preferring(entries, workflowSourceChoiceValue(preferred)),
+					),
 				);
-				if (selected === 'managed') return undefined;
-				const file = selected === 'same' ? stream.promote?.file ?? '' : selected === 'new'
-					? previous && !existing ? previous.file : suggestedWorkflowFile(role, selectedPackages, plan, files())
-					: selected;
+				if (selected.kind === 'version-pr-without-preparation-job') return undefined;
+				const sharesReleaseWorkflow = selected.kind === 'preparation-job-in-release-workflow';
+				const generatesWorkflowFile = selected.kind === 'generated-workflow-file';
+				const file = selected.kind === 'existing-workflow-file'
+					? selected.file
+					: sharesReleaseWorkflow
+					? stream.release?.file ?? ''
+					: previous && !existing
+					? previous.file
+					: suggestedWorkflowFile(role, selectedPackages, plan, files());
 				const evidence = plan.workflows.find(w => w.file === file);
-				const taken = preparing && selected !== 'same' && file === stream.promote?.file
-					? stream.promote.job
+				const taken = preparing && !sharesReleaseWorkflow && file === stream.release?.file
+					? stream.release.job
 					: undefined;
-				const sharedTriggers = selected !== 'same' && !!evidence && evidence.jobs.length > 1 && !evidence.prepares
+				const sharedTriggers = !sharesReleaseWorkflow && !!evidence && evidence.jobs.length > 1 && !evidence.prepares
 					&& !evidence.reports
 					&& evidence.events.some(event => event !== 'workflow_dispatch');
 				const usable = sharedTriggers
 					? []
 					: evidence?.jobs.filter(name =>
-						(selected === 'same' || !obstaclesOf(evidence, name) || evidence.preparationJobs.includes(name)
+						(sharesReleaseWorkflow || !obstaclesOf(evidence, name) || evidence.preparationJobs.includes(name)
 							|| evidence.reportingJobs.includes(name)) && name !== taken
 					)
 						?? [];
@@ -263,7 +315,7 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 						`${file}: not offered, ${
 							excluded.map(name =>
 								name === taken
-									? `${name} (already the publishing job)`
+									? `${name} (already the release job)`
 									: `${name} (${obstaclesOf(evidence, name)?.join(', ')})`
 							).join('; ')
 						}.`,
@@ -277,21 +329,21 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 						usable.map(value => ({ value })),
 					)
 					: generatedJob(role));
-				out.log(`${stream.name}: ${look.heading(file)}, ${job} job${selected === 'new' ? ' (generated)' : ''}.`);
-				let triggers: SetupWorkflow['triggers'] = 'review';
-				if (selected !== 'same' && evidence?.events.some(event => event !== 'workflow_dispatch')) {
-					const prior = defaultTriggers(file, previous);
-					const entry = (value: SetupWorkflow['triggers']) => ({
+				out.log(`${stream.name}: ${look.heading(file)}, ${job} job${generatesWorkflowFile ? ' (generated)' : ''}.`);
+				let existingTriggers: SetupWorkflow['existingTriggers'] = defaultExistingTriggers;
+				if (!sharesReleaseWorkflow && evidence?.events.some(event => event !== 'workflow_dispatch')) {
+					const prior = defaultExistingTriggersFor(file, previous);
+					const entry = (value: SetupWorkflow['existingTriggers']) => ({
 						value,
-						label: `${existingTriggersNames[value]}: ${existingTriggersSentences[value]}`,
+						label: `${value}: ${existingTriggersSentences[value]}`,
 					});
-					const entries = triggerChoices(prior).map(entry);
-					const trigger = yield* select(
+					const entries = existingTriggersChoicesFor(prior).map(entry);
+					const chosen = yield* select(
 						ask,
 						`${file}: existingTriggers. ${existingTriggersQuestion}`,
 						preferring(entries, prior),
 					);
-					triggers = trigger === 'dispatchOnly' ? 'dispatchOnly' : trigger === 'preserve' ? 'preserve' : 'review';
+					existingTriggers = existingTriggersChoices.find(value => value === chosen) ?? defaultExistingTriggers;
 				}
 				const integrated = preparing ? evidence?.preparationJobs.includes(job) : evidence?.reportingJobs.includes(job);
 				const publicationSteps: Record<string, string> = {};
@@ -335,7 +387,7 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 					? keptDistributionCommands(previous)
 						?? distributionCommands(
 							previous,
-							plan.actionRelease?.commands || (yield* typedCommands(ask, 'this action', 'build')),
+							plan.actionReleaseOffer?.commands || (yield* typedCommands(ask, 'this action', 'build')),
 							suggested,
 						)
 					: integrated || (!preparing && !remaining.length)
@@ -358,13 +410,13 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 					...(binaries ? { binaries } : {}),
 					file,
 					job,
-					triggers,
+					existingTriggers,
 					commands: integrated && kept?.job === job && stream.actionRelease?.kind !== 'distribution'
 						? kept.commands
 						: commands,
 					publicationSteps,
 				};
-				if (selected === 'new') created.push({ choice, stream, role });
+				if (generatesWorkflowFile) created.push({ choice, stream, role });
 				return choice;
 			});
 		const chooseBinaries = (
@@ -410,37 +462,45 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 			});
 		const releaseMode = (stream: SetupChoices['streams'][number], all: boolean) =>
 			Effect.gen(function*() {
-				if (startable(stream) && (all || !stream.start)) {
+				if (startable(stream) && (all || !stream.startFrom)) {
 					const start = yield* select(
 						ask,
 						`${stream.name}: startFrom. ${startFromQuestion}`,
-						preferring([
-							unanswered,
-							{ value: 'action', label: `action: ${startFromSentences.action.replaceAll('`', '')}` },
-							{ value: 'none', label: `none: ${alwaysStarted.replaceAll('`', '')}` },
-						], stream.start === undefined ? '' : stream.start.includes('action') ? 'action' : 'none'),
+						preferring(
+							[
+								unanswered,
+								{ value: 'action', label: `action: ${startFromSentences.action.replaceAll('`', '')}` },
+								{ value: noStartFromChoiceValue, label: `none: ${alwaysStarted.replaceAll('`', '')}` },
+							],
+							stream.startFrom === undefined
+								? unanswered.value
+								: stream.startFrom.includes('action')
+								? 'action'
+								: noStartFromChoiceValue,
+						),
 					);
-					if (start === 'action') stream.start = ['action'];
-					else if (start === 'none') stream.start = [];
-					else delete stream.start;
+					const via = safeDecode(Schema.Literals(configurableStarts), start);
+					if (via.success) stream.startFrom = [via.data];
+					else if (start === noStartFromChoiceValue) stream.startFrom = [];
+					else delete stream.startFrom;
 				}
-				if (bumpable(stream) && (all || !stream.bump)) {
-					const bump = yield* select(
+				if (choosesVersionLanding(stream) && (all || !stream.versionLands)) {
+					const landing = yield* select(
 						ask,
 						`${stream.name}: versionLands. ${versionLandsQuestion}`,
 						preferring([
 							unanswered,
-							...versionBumps.map(value => ({
+							...versionLandings.map(value => ({
 								value,
-								label: `${versionLandsNames[value]}: ${versionLandsSentences[value].replaceAll('`', '')}`,
+								label: `${value}: ${versionLandsSentences[value].replaceAll('`', '')}`,
 							})),
-						], stream.bump ?? ''),
+						], stream.versionLands ?? ''),
 					);
-					const chosen = chosenBump(bump);
-					if (chosen) stream.bump = chosen;
-					else delete stream.bump;
+					const chosen = chosenVersionLanding(landing);
+					if (chosen) stream.versionLands = chosen;
+					else delete stream.versionLands;
 				}
-				if (bumpable(stream) && all && stream.bump !== 'commit') {
+				if (choosesVersionLanding(stream) && all && stream.versionLands !== 'via-direct-commit') {
 					const merge = yield* select(
 						ask,
 						`${stream.name}: versionPrMerge. ${versionPrMergeQuestion}`,
@@ -455,21 +515,21 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 					const chosen = chosenMerge(merge, stream.versionPrMerge);
 					if (chosen) stream.versionPrMerge = chosen;
 				}
-				if (stream.promote && (all || !stream.approval)) {
-					const approval = yield* select(
+				if (stream.release && (all || !stream.publishWhen)) {
+					const publishWhen = yield* select(
 						ask,
 						`${stream.name}: publishWhen. ${publishWhenQuestion}`,
 						preferring([
 							unanswered,
-							...approvalPolicies.map(value => ({
+							...publishWhens.map(value => ({
 								value,
-								label: `${publishWhenNames[value]}: ${publishWhenSentences[value].replaceAll('`', '')}`,
+								label: `${value}: ${publishWhenSentences[value].replaceAll('`', '')}`,
 							})),
-						], stream.approval ?? ''),
+						], stream.publishWhen ?? ''),
 					);
-					const chosen = chosenApproval(approval);
-					if (chosen) stream.approval = chosen;
-					else delete stream.approval;
+					const chosen = chosenPublishWhen(publishWhen);
+					if (chosen) stream.publishWhen = chosen;
+					else delete stream.publishWhen;
 				}
 			});
 		const advanced = (stream: SetupChoices['streams'][number]) =>
@@ -479,23 +539,23 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 				for (const field of jsonFields(streamFields, streamEditors)) {
 					entered[field] = yield* jsonInput(ask, `${stream.name}: ${field}`, stream[field]);
 				}
-				for (const role of ['prepare', 'promote'] as const) {
+				for (const role of reservedOperations) {
 					const current = stream[role];
 					if (!current) continue;
-					const tagPrefix = role === 'promote'
+					const tagPrefix = role === releaseOperation
 						? yield* prompted(() =>
 							ask({
 								kind: 'input',
 								message: `${stream.name}: version tag prefix (empty uses the default)`,
-								default: current.tagPrefix ?? '',
+								default: stream.release?.tagPrefix ?? '',
 								empty: 'accept',
 							})
 						)
-						: current.tagPrefix ?? '';
+						: '';
 					const credentials = yield* jsonInput(ask, `${stream.name}: ${role} credentials`, current.credentials);
-					const { tagPrefix: _prefix, credentials: _credentials, ...rest } = current;
+					const { credentials: _credentials, ...rest } = current;
 					entered[role] = {
-						...rest,
+						...Object.fromEntries(Object.entries(rest).filter(([field]) => field !== 'tagPrefix')),
 						...(tagPrefix ? { tagPrefix } : {}),
 						...(credentials === undefined ? {} : { credentials }),
 					};
@@ -510,51 +570,55 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 						),
 					);
 				}
-				const { prepare, promote, ...fields } = parsed.data;
+				const { prepare, release: releaseWorkflow, ...fields } = parsed.data;
 				for (const field of jsonFields(streamFields, streamEditors)) delete stream[field];
 				Object.assign(stream, fields);
-				for (const [current, next] of [[stream.prepare, prepare], [stream.promote, promote]] as const) {
-					if (!current || !next) continue;
-					delete current.tagPrefix;
-					delete current.credentials;
-					Object.assign(current, next);
+				if (stream.prepare && prepare) {
+					delete stream.prepare.credentials;
+					Object.assign(stream.prepare, prepare);
+				}
+				if (stream.release && releaseWorkflow) {
+					delete stream.release.tagPrefix;
+					delete stream.release.credentials;
+					Object.assign(stream.release, releaseWorkflow);
 				}
 			});
 		const configure = (stream: SetupChoices['streams'][number]) =>
 			Effect.gen(function*() {
 				const previousPackages = [...stream.packages];
-				if (plan.actionRelease) {
+				if (plan.actionReleaseOffer) {
 					out.log(
 						`GitHub Action metadata: ${
-							plan.actionRelease.manifests.join(', ')
+							plan.actionReleaseOffer.manifests.join(', ')
 						}. Enable immutable Releases in repository settings before publishing; major/minor refs advance after publication.`,
 					);
 					const mode = yield* select(
 						ask,
 						`${stream.name}: adopt action release refs?`,
 						preferring([
-							{ value: 'off', label: 'Keep the current release setup' },
+							{ value: keepCurrentActionReleaseChoiceValue, label: 'Keep the current release setup' },
 							{ value: 'source', label: 'Immutable patch GitHub Releases and mutable major/minor refs' },
-							...(plan.actionRelease.files.length
+							...(plan.actionReleaseOffer.files.length
 								? [{
 									value: 'distribution',
 									label: 'Also publish generated files on version refs and retain source-only default-branch history',
 								}]
 								: []),
-						], stream.actionRelease?.kind ?? 'off'),
+						], stream.actionRelease?.kind ?? keepCurrentActionReleaseChoiceValue),
 					);
+					const kind = safeDecode(actionReleaseKind, mode).data;
 					const previousDistribution = stream.actionRelease?.kind === 'distribution'
 						? stream.actionRelease.files
 						: undefined;
 					delete stream.actionRelease;
-					if (mode === 'source') stream.actionRelease = { kind: 'source' };
-					if (mode === 'distribution') {
+					if (kind === 'source') stream.actionRelease = { kind: 'source' };
+					if (kind === 'distribution') {
 						const files = yield* prompted(() =>
 							ask({
 								kind: 'input',
 								message:
 									'Distribution files, comma-separated. Include every runtime asset, chunk and license; entry points are only a starting list.',
-								default: (previousDistribution ?? plan.actionRelease?.files)?.join(', ') ?? '',
+								default: (previousDistribution ?? plan.actionReleaseOffer?.files)?.join(', ') ?? '',
 							})
 						);
 						stream.actionRelease = {
@@ -562,17 +626,17 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 							files: files.split(',').map(file => file.trim()).filter(Boolean),
 						};
 					}
-					if (stream.actionRelease && !stream.promote) {
-						stream.promote = {
-							file: 'release.yml',
-							triggers: 'dispatchOnly',
-							commands: stream.actionRelease.kind === 'distribution' ? plan.actionRelease.commands : '',
+					if (stream.actionRelease && !stream.release) {
+						stream.release = {
+							file: actionReleaseWorkflowFile,
+							existingTriggers: 'replace-with-dispatch',
+							commands: stream.actionRelease.kind === 'distribution' ? plan.actionReleaseOffer.commands : '',
 							publicationSteps: {},
 						};
 					}
 				}
 				if (stream.observe?.length) {
-					out.log(`Release group ${stream.name}:\n${streamSummary(stream, plan).map(line => `- ${line}`).join('\n')}`);
+					out.log(`Release stream ${stream.name}:\n${streamSummary(stream, plan).map(line => `- ${line}`).join('\n')}`);
 					const observe = yield* prompted(() =>
 						ask({
 							kind: 'confirm',
@@ -581,7 +645,7 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 						})
 					);
 					if (observe) {
-						stream.required = stream.required.filter(id => stream.packages.includes(id));
+						stream.mustPublish = stream.mustPublish.filter(id => stream.packages.includes(id));
 						choices.streams.push(stream);
 						return;
 					}
@@ -589,9 +653,9 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 					delete stream.versionSource;
 				}
 				stream.packages = packageChoices.length ? yield* packages(stream.name, stream.packages) : [];
-				stream.required = [...stream.packages];
+				stream.mustPublish = [...stream.packages];
 				choices.streams.push(stream);
-				stream.promote = yield* chooseWorkflow(stream, 'promote', stream.promote, previousPackages);
+				stream.release = yield* chooseWorkflow(stream, 'release', stream.release, previousPackages);
 				stream.prepare = yield* chooseWorkflow(stream, 'prepare', stream.prepare, previousPackages);
 				yield* releaseMode(stream, false);
 			});
@@ -599,48 +663,48 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 			if (
 				plan.choices.streams.length > 1
 				&& !(yield* prompted(() =>
-					ask({ kind: 'confirm', message: `Include release group ${proposed.name}?`, default: true })
+					ask({ kind: 'confirm', message: `Include release stream ${proposed.name}?`, default: true })
 				))
 			) continue;
 			yield* configure(structuredClone(proposed));
 		}
-		if (!choices.streams.length) return yield* Effect.fail(failure('Select at least one release group', 'NO_GROUPS'));
+		if (!choices.streams.length) return yield* Effect.fail(failure('Select at least one release stream', 'NO_STREAMS'));
 		if (
 			yield* prompted(() =>
 				ask({
 					kind: 'confirm',
 					message:
-						'Customize filenames, versionScope, publishWhen, release groups, advanced fields or Actions revision?',
+						'Customize filenames, versionScope, publishWhen, release streams, advanced fields or Actions revision?',
 					default: false,
 				})
 			)
 		) {
 			while (
-				yield* prompted(() => ask({ kind: 'confirm', message: 'Add another release group?', default: false }))
+				yield* prompted(() => ask({ kind: 'confirm', message: 'Add another release stream?', default: false }))
 			) {
 				const name = yield* prompted(() =>
 					ask({
 						kind: 'input',
-						message: 'Release group name',
+						message: 'Release stream name',
 						validate: value =>
 							identifierPattern.test(value) && !choices.streams.some(stream => stream.name === value)
 							|| 'Use a unique name with lowercase letters, numbers and hyphens.',
 					})
 				);
-				yield* configure({ name, packages: [], required: [], versioning: 'workspace' });
+				yield* configure(emptySetupStream(decodeSync(streamNameSchema, name)));
 			}
 			for (const stream of choices.streams) {
-				const entry = (value: SetupChoices['streams'][number]['versioning']) => ({
+				const entry = (value: SetupChoices['streams'][number]['versionScope']) => ({
 					value,
-					label: `${versionScopeNames[value]}: ${versionScopeSentences[value]}`,
+					label: `${value}: ${versionScopeSentences[value]}`,
 				});
-				const entries = versioningChoices(stream.versioning).map(entry);
-				const versioning = yield* select(
+				const entries = versionScopeChoicesFor(stream.versionScope).map(entry);
+				const versionScope = yield* select(
 					ask,
 					`${stream.name}: versionScope. ${versionScopeQuestion}`,
-					preferring(entries, stream.versioning),
+					preferring(entries, stream.versionScope),
 				);
-				stream.versioning = versioning === 'independent' ? 'independent' : versioning === 'none' ? 'none' : 'workspace';
+				stream.versionScope = versionScopes.find(value => value === versionScope) ?? 'one-for-stream';
 				yield* advanced(stream);
 			}
 			for (const { choice, stream, role } of created) {
@@ -648,14 +712,14 @@ export function chooseSetup(plan: SetupPlan, ask: Ask, out: Out): Effect.Effect<
 				choice.file = yield* prompted(() =>
 					ask({
 						kind: 'input',
-						message: `${stream.name}: ${role === 'prepare' ? 'preparation' : 'publishing'} workflow filename`,
+						message: `${stream.name}: ${role === prepareOperation ? 'preparation' : 'release'} workflow filename`,
 						default: before,
 						validate: value =>
 							workflowFilePattern.test(value) && (!files().includes(value) || value === before)
 								&& !plan.workflows.some(w => w.file === value) || 'Use an unused YAML filename.',
 					})
 				);
-				if (role === 'promote' && stream.prepare?.file === before) stream.prepare.file = choice.file;
+				if (role === releaseOperation && stream.prepare?.file === before) stream.prepare.file = choice.file;
 			}
 			const revision = yield* prompted(() =>
 				ask({

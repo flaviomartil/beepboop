@@ -1,10 +1,16 @@
 import { expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { executionIdOf } from '@root/test/support/execution-ids.ts';
+import { Effect, Option, Schema } from 'effect';
 import type { RunIdentity } from '@/auth/actions-oidc.ts';
-import type { DispatchedExecution, TokenIssuer } from '@/auth/workflow-token.ts';
-import { issueWorkflowToken } from '@/auth/workflow-token.ts';
-import { decodeExecutionV1 } from '@/release/domain/execution/codec-v1.ts';
-import { dispatchedExecution } from '@/release/domain/execution/execution.ts';
+import type { TokenIssuer } from '@/auth/workflow-token.ts';
+import { issueWorkflowToken, tokenPermissions } from '@/auth/workflow-token.ts';
+import type { DispatchedExecution } from '@/domain/dispatched-execution.ts';
+import { requestedPermissions } from '@/domain/github-app-permissions.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import { decodeExecutionV1 } from '@/release/adapters/codecs/execution-v1.ts';
+import { dispatchedExecution } from '@/release/domain/execution/dispatched-execution.ts';
+import { executionTriggerKey, parseExecutionTrigger } from '@/release/domain/execution/trigger.ts';
 
 const identity: RunIdentity = {
 	repositoryId: 1,
@@ -12,12 +18,14 @@ const identity: RunIdentity = {
 	ownerId: 7,
 	actorId: 9,
 	runId: 42,
-	attempt: 1,
+	runAttempt: 1,
 	sha: 'a'.repeat(40),
 	workflowSha: 'a'.repeat(40),
 	workflowRef: 'octo/widget/.github/workflows/release.yml@refs/heads/main',
 	ref: 'refs/heads/main',
 	event: 'workflow_dispatch',
+	reusableWorkflowSha: null,
+	deploymentEnvironment: null,
 };
 
 function issuer(title: string): TokenIssuer {
@@ -25,14 +33,18 @@ function issuer(title: string): TokenIssuer {
 		botIdentity: Effect.succeed({ login: 'beepboop[bot]', id: 9, email: 'bot@example.com' }),
 		defaultRevision: () => Effect.die('unused'),
 		revisionFiles: () => Effect.die('unused'),
-		mintToken: () => Effect.succeed('minted'),
+		freshInstallationToken: () => Effect.succeed('minted'),
 		workflowRun: () => Effect.succeed({ title, path: '.github/workflows/release.yml' }),
 	};
 }
 
 function issued(execution: DispatchedExecution | undefined, title = 'Release 1.0.0 (exec-1)') {
 	const log = { audit: () => Effect.void, execution: () => Effect.succeed(execution) };
-	const body = { permissions: { contents: 'read' }, executionId: 'exec-1' };
+	const body = {
+		permissions: { contents: 'read' },
+		executionId: executionIdOf('exec-1'),
+		includeBotIdentity: false,
+	} as const;
 	return Effect.runPromise(issueWorkflowToken(identity, body, 7, issuer(title), log).pipe(Effect.isSuccess));
 }
 
@@ -63,10 +75,10 @@ test('the token check sees the run title and workflow of the execution', () => {
 		version: '1.0.0',
 		configurationSha: 'configuration',
 		sourceSha: 'source',
-		eventId: 'manual',
+		trigger: parseExecutionTrigger('manual'),
 		configuration: { extends: [], managers: ['npm'], subscriptions: [], streams: {} },
 		publications: [],
-		operation: 'promote',
+		operation: releaseOperation,
 		presetShas: {},
 		dependencies: [],
 		attempts: 1,
@@ -89,4 +101,16 @@ test('the token check sees the run title and workflow of the execution', () => {
 		workflow: { file: 'release.yml', ref: 'refs/heads/main' },
 		runTitle: 'Release 1.0.0 (exec-1-0)',
 	});
+});
+
+test('token permissions accept read and write levels for issuable permissions only', async () => {
+	const refused = (requested: Record<string, 'read' | 'write'>) =>
+		Effect.runPromise(tokenPermissions(requested).pipe(Effect.flip, Effect.map(decodeError)));
+	expect(await Effect.runPromise(tokenPermissions({ contents: 'write', issues: 'read' }))).toEqual({
+		contents: 'write',
+		issues: 'read',
+	});
+	expect(Schema.decodeUnknownOption(requestedPermissions)({ contents: 'admin' })).toEqual(Option.none());
+	expect(await refused({ secrets: 'read' })).toBe('Invalid token permission');
+	expect(await refused({})).toBe('Token permissions required');
 });

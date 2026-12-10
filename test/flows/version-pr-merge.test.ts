@@ -3,26 +3,34 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { begin, runAction, runIdentity } from '@root/test/support/actions.ts';
+import { executionIdOf } from '@root/test/support/execution-ids.ts';
 import type { Repository } from '@root/test/support/github.ts';
 import { botId, ownerId } from '@root/test/support/github.ts';
 import { bearer, text } from '@root/test/support/http.ts';
 import { one } from '@root/test/support/lists.ts';
 import { prepareWorkflow } from '@root/test/support/packed-release.ts';
+import { loggedErrors } from '@root/test/support/process.ts';
 import { executions, only, prepareRelease } from '@root/test/support/releases.ts';
 import { editableConfiguration, passChecks, widget } from '@root/test/support/repositories.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
-import type { VersionPrMerge } from '@/domain/setup-terms.ts';
-import { versionPrMergeSentences, versionScopeNames } from '@/domain/setup-terms.ts';
-import { decodeExecutionV1 } from '@/release/domain/execution/codec-v1.ts';
+import type { VersionPrMerge, VersionScope } from '@/domain/setup-terms.ts';
+import { versionPrMergeSentences } from '@/domain/setup-terms.ts';
+import { decodeExecutionV1 } from '@/release/adapters/codecs/execution-v1.ts';
+import type { Execution } from '@/release/domain/execution/types.ts';
 import { AutomationCoordinator } from '@/server/durable/automation-coordinator.ts';
-import { runCard } from '@/server/views/runs';
+import { executionCard } from '@/server/views/executions.ts';
 import { behaviourChanges } from '@/setup/changes.ts';
 
 let world: World;
 eachWorld(created => {
 	world = created;
 });
+
+function autoMergeOf(execution: Execution) {
+	const result = execution.preparation?.result;
+	return result?.kind === 'pull-request' ? result.autoMerge : undefined;
+}
 
 async function versionPr(
 	merge: VersionPrMerge,
@@ -32,7 +40,7 @@ async function versionPr(
 ) {
 	const { repository, api, prepared } = await requested(merge, allowAutoMerge, prepare, override);
 	expect(prepared.status).toBe(200);
-	return { repository, api, executionId: text(prepared.body, 'id') };
+	return { repository, api, executionId: executionIdOf(text(prepared.body, 'id')) };
 }
 
 async function requested(
@@ -41,7 +49,7 @@ async function requested(
 	prepare: Record<string, unknown>,
 	override?: VersionPrMerge,
 	manifest = '1.0.0',
-	versioning: 'workspace' | 'independent' = 'workspace',
+	versionScope: Exclude<VersionScope, 'none'> = 'one-for-stream',
 ) {
 	const repository = widget(world.github, { version: manifest });
 	repository.allowAutoMerge = allowAutoMerge;
@@ -50,7 +58,7 @@ async function requested(
 	configuration.streams.main = {
 		...configuration.streams.main,
 		credentials: [],
-		versionScope: versionScopeNames[versioning],
+		versionScope,
 		prepare: { ...prepare, versionPrMerge: merge },
 	};
 	const head = world.github.push(repository, {
@@ -85,7 +93,7 @@ async function submitted(repository: Repository, executionId: string, api: Param
 	run.status = 'in_progress';
 	const identity = runIdentity(repository, run, 'prepare.yml');
 	await begin(world, identity, executionId, 'main', 'prepare');
-	const edits = (await only(api, 'prepare')).plan?.edits ?? [];
+	const edits = (await only(api, 'prepare')).preparation?.plan.edits ?? [];
 	const scratch = mkdtempSync(join(tmpdir(), 'beepboop-prepared-'));
 	try {
 		const file = join(scratch, 'prepared.json');
@@ -110,8 +118,8 @@ for (const merge of ['squash', 'merge', 'rebase'] as const) {
 			undefined,
 		]);
 		const preparation = await only(api, 'prepare');
-		expect(preparation.managed?.result?.autoMerge).toEqual({ method: merge, state: 'enabled' });
-		expect(runCard(preparation, Date.now()).autoMerge).toBe(versionPrMergeSentences[merge].replaceAll('`', ''));
+		expect(autoMergeOf(preparation)).toEqual({ method: merge, state: 'enabled' });
+		expect(executionCard(preparation, Date.now()).autoMerge).toBe(versionPrMergeSentences[merge].replaceAll('`', ''));
 	});
 }
 
@@ -120,7 +128,12 @@ test('versionPrMerge squash turns on auto-merge for a version PR that a preparat
 	await submitted(repository, executionId, api);
 	const pull = one(repository.pulls, 'version PR');
 	expect([pull.state, pull.autoMerge]).toEqual(['open', 'SQUASH']);
-	expect((await only(api, 'prepare')).prepared?.result?.autoMerge).toEqual({ method: 'squash', state: 'enabled' });
+	expect(autoMergeOf(await only(api, 'prepare'))).toEqual({ method: 'squash', state: 'enabled' });
+	const run = one(repository.runs.filter(entry => entry.path === '.github/workflows/prepare.yml'), 'prepare run');
+	const audited = await world.db.prepare("SELECT actor, target FROM audit WHERE action='execution.prepared'").all();
+	expect(audited.results).toEqual([
+		{ actor: `run:${repository.id}:${run.id}:1`, target: `https://github.com/${repository.name}/pull/${pull.number}` },
+	]);
 });
 
 test('versionPrMerge manual leaves the version PR for you to merge', async () => {
@@ -128,15 +141,15 @@ test('versionPrMerge manual leaves the version PR for you to merge', async () =>
 	const pull = one(repository.pulls, 'version PR');
 	expect([pull.state, pull.merged, pull.autoMerge, pull.comments]).toEqual(['open', false, undefined, undefined]);
 	const preparation = await only(api, 'prepare');
-	expect([preparation.state, preparation.managed?.result?.autoMerge]).toEqual(['succeeded', undefined]);
-	expect(runCard(preparation, Date.now()).autoMerge).toBeUndefined();
+	expect([preparation.state, autoMergeOf(preparation)]).toEqual(['succeeded', undefined]);
+	expect(executionCard(preparation, Date.now()).autoMerge).toBeUndefined();
 });
 
 test('a release auto-merges its version PR with its own method although the stream merges by hand', async () => {
 	const { repository, api } = await managed('manual', true, 'rebase');
 	expect(one(repository.pulls, 'version PR').autoMerge).toBe('REBASE');
 	const preparation = await only(api, 'prepare');
-	expect([preparation.versionPrMerge, preparation.managed?.result?.autoMerge]).toEqual([
+	expect([preparation.versionPrMerge, autoMergeOf(preparation)]).toEqual([
 		'rebase',
 		{ method: 'rebase', state: 'enabled' },
 	]);
@@ -145,7 +158,7 @@ test('a release auto-merges its version PR with its own method although the stre
 test('a release leaves its version PR for you although the stream auto-merges', async () => {
 	const { repository, api } = await managed('squash', true, 'manual');
 	expect(one(repository.pulls, 'version PR').autoMerge).toBeUndefined();
-	expect((await only(api, 'prepare')).managed?.result?.autoMerge).toBeUndefined();
+	expect(autoMergeOf(await only(api, 'prepare'))).toBeUndefined();
 });
 
 for (
@@ -190,11 +203,11 @@ test('a repository that disallows auto-merge keeps the version PR open with a no
 		'Beepboop could not turn on squash auto-merge for this version PR. GitHub said: Pull request Auto merge is not allowed for this repository. The PR stays open until you merge it.';
 	expect([pull.state, pull.merged, pull.autoMerge, pull.comments]).toEqual(['open', false, undefined, [note]]);
 	const preparation = await only(api, 'prepare');
-	expect([preparation.state, preparation.managed?.result?.autoMerge]).toEqual([
+	expect([preparation.state, autoMergeOf(preparation)]).toEqual([
 		'succeeded',
 		{ method: 'squash', state: 'refused', note },
 	]);
-	expect(runCard(preparation, Date.now()).autoMerge).toBe(note);
+	expect(executionCard(preparation, Date.now()).autoMerge).toBe(note);
 });
 
 function intercept(answer: (path: string, body: string) => Response | undefined) {
@@ -219,7 +232,7 @@ test('an HTTP 403 from GitHub refuses auto-merge with a note on the version PR',
 	const pull = one(repository.pulls, 'version PR');
 	expect([pull.state, pull.autoMerge, pull.comments]).toEqual(['open', undefined, [note]]);
 	const preparation = await only(api, 'prepare');
-	expect([preparation.state, preparation.managed?.result?.autoMerge]).toEqual([
+	expect([preparation.state, autoMergeOf(preparation)]).toEqual([
 		'succeeded',
 		{ method: 'squash', state: 'refused', note },
 	]);
@@ -245,7 +258,7 @@ for (const [kind, limit] of Object.entries(rateLimits)) {
 		const { repository, api } = await managed('squash');
 		expect(limited).toBe(false);
 		const waiting = await only(api, 'prepare');
-		expect([waiting.state, waiting.managed?.result?.autoMerge]).toEqual(['succeeded', {
+		expect([waiting.state, autoMergeOf(waiting)]).toEqual(['succeeded', {
 			method: 'squash',
 			state: 'enabled',
 		}]);
@@ -254,7 +267,7 @@ for (const [kind, limit] of Object.entries(rateLimits)) {
 		const pull = one(repository.pulls, 'version PR');
 		expect([pull.state, pull.autoMerge, pull.comments]).toEqual(['open', 'SQUASH', undefined]);
 		const preparation = await only(api, 'prepare');
-		expect([preparation.state, preparation.managed?.result?.autoMerge]).toEqual([
+		expect([preparation.state, autoMergeOf(preparation)]).toEqual([
 			'succeeded',
 			{ method: 'squash', state: 'enabled' },
 		]);
@@ -267,12 +280,14 @@ test('a refusal note that GitHub does not accept still records the refusal', asy
 			? Response.json({ message: 'Server Error' }, { status: 500 })
 			: undefined
 	);
+	const logged = loggedErrors();
 	const { repository, api } = await managed('squash', false);
+	expect(logged.events()).toContainEqual(expect.objectContaining({ event: 'pull-request.auto-merge-note-failed' }));
 	const note =
 		'Beepboop could not turn on squash auto-merge for this version PR. GitHub said: Pull request Auto merge is not allowed for this repository. The PR stays open until you merge it.';
 	expect(one(repository.pulls, 'version PR').comments).toBeUndefined();
 	const preparation = await only(api, 'prepare');
-	expect([preparation.state, preparation.managed?.result?.autoMerge]).toEqual([
+	expect([preparation.state, autoMergeOf(preparation)]).toEqual([
 		'succeeded',
 		{ method: 'squash', state: 'refused', note },
 	]);
@@ -293,8 +308,11 @@ test('a preparation rerun never receives the stored before and after lockfile co
 	const { repository, api, executionId } = await versionPr('manual', true, { workflow: { file: 'prepare.yml' } });
 	await submitted(repository, executionId, api);
 	const execution = await world.coordinator(repository).execution(executionId);
-	if (!execution?.prepared) throw new Error('Missing prepared execution');
-	execution.prepared.edits.push({ path: 'Cargo.lock', before: 'before'.repeat(50_000), after: 'after'.repeat(50_000) });
+	const preparation = execution?.preparation;
+	if (!execution || preparation?._tag !== 'Delegated' || !preparation.edits) {
+		throw new Error('Missing prepared execution');
+	}
+	preparation.edits.push({ path: 'Cargo.lock', before: 'before'.repeat(50_000), after: 'after'.repeat(50_000) });
 	await world.coordinators.instance(String(repository.id)).storage.put(`execution:${executionId}`, execution);
 	const run = one(repository.runs.filter(entry => entry.path === '.github/workflows/prepare.yml'), 'prepare run');
 	run.attempt = 2;
@@ -306,7 +324,7 @@ test('a preparation rerun never receives the stored before and after lockfile co
 		'prepare',
 	);
 	expect(begun.outputs.context?.length).toBeLessThan(2_000);
-	expect(JSON.parse(begun.context ?? '{}').prepared).toBeUndefined();
+	expect(JSON.parse(begun.context ?? '{}').preparation).toBeUndefined();
 	expect(begun.context).not.toContain('beforebeforebefore');
 });
 
@@ -319,11 +337,11 @@ for (const start of [false, true]) {
 				{ strategy: 'managed', versionLands: 'via-version-pr' },
 				initial,
 				'1.0.0',
-				start ? 'workspace' : 'independent',
+				start ? 'one-for-stream' : 'per-package',
 			);
 			expect(prepared.status).toBe(200);
 			const request = { repositoryId: repository.id, stream: 'main', version: '1.0.1' };
-			const action = start ? 'release.start' : 'release.prepare';
+			const action = start ? 'execution.start' : 'execution.prepare';
 			const audit = () => world.db.prepare('SELECT id FROM audit WHERE action = ?').bind(action).all();
 			const accepted = await audit();
 			expect(accepted.results).toHaveLength(1);
@@ -349,7 +367,7 @@ test('the prepared call answers before GitHub turns on auto-merge, and disposing
 	const run = one(repository.runs.filter(entry => entry.path === '.github/workflows/prepare.yml'), 'prepare run');
 	run.status = 'in_progress';
 	await begin(world, runIdentity(repository, run, 'prepare.yml'), executionId, 'main', 'prepare');
-	const edits = (await only(api, 'prepare')).plan?.edits ?? [];
+	const edits = (await only(api, 'prepare')).preparation?.plan.edits ?? [];
 	const reached = Promise.withResolvers<void>();
 	const held = Promise.withResolvers<void>();
 	world.network.serve('api.github.com', async request => {
@@ -370,16 +388,18 @@ test('the prepared call answers before GitHub turns on auto-merge, and disposing
 			ownerId,
 			actorId: botId,
 			runId: run.id,
-			attempt: 1,
+			runAttempt: 1,
 			sha: run.headSha,
 			workflowSha: run.headSha,
 			workflowRef: `${repository.name}/.github/workflows/prepare.yml@${ref}`,
 			ref,
 			event: 'workflow_dispatch',
+			reusableWorkflowSha: null,
+			deploymentEnvironment: null,
 		}, edits);
 		await reached.promise;
 		expect(await pending(answered, 'answered', 2_000)).toBe('answered');
-		expect((await coordinator.execution(executionId))?.prepared?.result).toEqual(await answered);
+		expect((await coordinator.execution(executionId))?.preparation?.result).toEqual(await answered);
 		const disposed = AutomationCoordinator.dispose(coordinator);
 		expect(await pending(disposed, 'disposed', 20)).toBe('pending');
 		held.resolve();
@@ -389,7 +409,7 @@ test('the prepared call answers before GitHub turns on auto-merge, and disposing
 	}
 	expect(one(repository.pulls, 'version PR').autoMerge).toBe('SQUASH');
 	const stored = await world.coordinators.instance(String(repository.id)).storage.get(`execution:${executionId}`);
-	expect(decodeExecutionV1(stored).prepared?.result?.autoMerge).toEqual({ method: 'squash', state: 'enabled' });
+	expect(autoMergeOf(decodeExecutionV1(stored))).toEqual({ method: 'squash', state: 'enabled' });
 });
 
 test('a managed version PR whose branch GitHub refused once opens later from the commit it recorded', async () => {
@@ -402,9 +422,12 @@ test('a managed version PR whose branch GitHub refused once opens later from the
 	const { repository, api } = await managed('manual');
 	expect(refused).toBe(1);
 	const stopped = await only(api, 'prepare');
-	const head = stopped.managed?.head;
+	const head = stopped.preparation?.head;
 	expect([stopped.state, typeof head, repository.pulls]).toEqual(['uncertain', 'string', []]);
 	await world.wait(61_000);
-	expect(await only(api, 'prepare')).toMatchObject({ state: 'succeeded', managed: { head, result: { head } } });
+	expect(await only(api, 'prepare')).toMatchObject({
+		state: 'succeeded',
+		preparation: { _tag: 'Managed', head, result: { head } },
+	});
 	expect(one(repository.pulls, 'version PR').head.sha).toBe(head ?? '');
 });

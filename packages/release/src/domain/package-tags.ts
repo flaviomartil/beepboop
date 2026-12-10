@@ -1,14 +1,14 @@
 import { Clock, Effect, Option } from 'effect';
-import type { PackageTagPage, PackageTagView } from '@/contract/views';
+import { canVerifyPublication } from '@/domain/catalog.ts';
 import type { Package } from '@/domain/inventory.ts';
 import { matchesPackage, packageId, publicationIdentity } from '@/domain/package-identity.ts';
 import { publishable } from '@/domain/package-publication.ts';
+import type { PackageTagPage, PackageTagView } from '@/domain/package-tag-page.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import type { RefState } from '@/domain/refs.ts';
 import { parseTag } from '@/domain/version.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import type { Publication } from '@/publication/publication.ts';
-import { canVerifyPublication } from '@/publication/registries/verify.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 
 export interface PackageTagGroup {
 	prefix: string;
@@ -23,18 +23,15 @@ export interface FrozenPackageTag {
 	prefix: string;
 	probes: PackageTagProbe[];
 }
-export interface Release {
+export interface TaggedVersion {
 	version: string;
 	commit: string;
 }
-export type PackageTagState = 'exists' | 'conflict' | 'missing';
-export interface PackageTagRow extends Release {
-	tag: string;
-	probes: PackageTagProbe[];
-	state: PackageTagState;
-	target?: string;
-}
-export type PackageTagResult = PackageTagView;
+export type PackageTagState =
+	| { readonly state: 'exists' }
+	| { readonly state: 'missing' }
+	| { readonly state: 'conflict'; readonly target: string };
+export type PackageTagRow = TaggedVersion & { tag: string; probes: PackageTagProbe[] } & PackageTagState;
 export const packageTagWindow = 10_000;
 export const packageTagBudget = 20_000;
 export const packageTagLate = 'The checks ran out of time; run beepboop tags backfill again';
@@ -80,7 +77,7 @@ export function freezePackageTags(groups: readonly PackageTagGroup[], version: s
 	return groups.map(group => ({ prefix: group.prefix, probes: packageTagProbes(group, version) }));
 }
 
-export function taggedReleases(prefix: string, refs: readonly RefState[]): Release[] {
+export function taggedReleases(prefix: string, refs: readonly RefState[]): TaggedVersion[] {
 	return refs.flatMap(ref => {
 		const version = parseTag({ prefix }, ref.name);
 		return version === undefined ? [] : [{ version, commit: ref.commit }];
@@ -90,28 +87,22 @@ export function taggedReleases(prefix: string, refs: readonly RefState[]): Relea
 function packageTagRow(
 	prefix: string,
 	probes: PackageTagProbe[],
-	release: Release,
+	release: TaggedVersion,
 	refs: readonly RefState[],
 ): PackageTagRow {
 	const tag = `${prefix}${release.version}`;
 	const existing = refs.find(ref => ref.name === tag);
 	const state: PackageTagState = existing === undefined
-		? 'missing'
+		? { state: 'missing' }
 		: existing.commit === release.commit
-		? 'exists'
-		: 'conflict';
-	return {
-		...release,
-		tag,
-		probes,
-		state,
-		...(existing && state === 'conflict' ? { target: existing.commit } : {}),
-	};
+		? { state: 'exists' }
+		: { state: 'conflict', target: existing.commit };
+	return { ...release, tag, probes, ...state };
 }
 
 export function packageTagRows(
 	groups: readonly PackageTagGroup[],
-	releases: readonly Release[],
+	releases: readonly TaggedVersion[],
 	refs: readonly RefState[],
 ): PackageTagRow[] {
 	return releases.flatMap(release =>
@@ -121,16 +112,16 @@ export function packageTagRows(
 
 export function frozenPackageTagRows(
 	frozen: readonly FrozenPackageTag[],
-	release: Release,
+	release: TaggedVersion,
 	refs: readonly RefState[],
 ): PackageTagRow[] {
 	return frozen.map(entry => packageTagRow(entry.prefix, entry.probes, release, refs));
 }
 
-export function packageTagPage<R>(
+export function checkPackageTagPage<R>(
 	rows: readonly PackageTagRow[],
 	after: string | undefined,
-	check: (row: PackageTagRow) => Effect.Effect<PackageTagResult, never, R>,
+	check: (row: PackageTagRow) => Effect.Effect<PackageTagView, never, R>,
 ): Effect.Effect<PackageTagPage, DomainError, R> {
 	return Effect.gen(function*() {
 		const start = after === undefined ? 0 : rows.findIndex(row => row.tag === after) + 1;
@@ -147,7 +138,7 @@ export function packageTagPage<R>(
 			return check(row).pipe(
 				Effect.timeoutOption(packageTagBudget - elapsed),
 				Effect.map(answer =>
-					Option.getOrElse(answer, (): PackageTagResult => ({ ...base, outcome: 'failed', reason: packageTagLate }))
+					Option.getOrElse(answer, (): PackageTagView => ({ ...base, outcome: 'failed', reason: packageTagLate }))
 				),
 			);
 		}, { concurrency: 8 });
@@ -158,15 +149,15 @@ export function packageTagPage<R>(
 	});
 }
 
-export function packageTagPages<R>(
+export function checkPackageTagPages<R>(
 	rows: readonly PackageTagRow[],
-	check: (row: PackageTagRow) => Effect.Effect<PackageTagResult, never, R>,
-): Effect.Effect<PackageTagResult[], DomainError, R> {
+	check: (row: PackageTagRow) => Effect.Effect<PackageTagView, never, R>,
+): Effect.Effect<PackageTagView[], DomainError, R> {
 	return Effect.gen(function*() {
-		const results: PackageTagResult[] = [];
+		const results: PackageTagView[] = [];
 		let after: string | undefined;
 		do {
-			const page = yield* packageTagPage(rows, after, check);
+			const page = yield* checkPackageTagPage(rows, after, check);
 			results.push(...page.results);
 			after = page.next;
 		} while (after !== undefined);

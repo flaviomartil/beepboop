@@ -1,18 +1,35 @@
-import { Context, Effect, Layer, Schema } from 'effect';
+import { Context, Effect, Layer } from 'effect';
 import type { RunIdentity } from '@/auth/actions-oidc.ts';
 import { requireImmutableReleases, verifyImmutableRelease } from '@/automation/immutable-release.ts';
 import { RefPublication } from '@/automation/ref-publication.ts';
 import { Automation } from '@/automation/service.ts';
+import { stoppedStates } from '@/domain/execution-state-groups.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import { semVer } from '@/domain/version.ts';
+import { readGitRef } from '@/github/git-ref-resources.ts';
 import { releaseNotes } from '@/github/release-notes.ts';
+import {
+	createRelease,
+	deleteRelease,
+	generateReleaseNotes,
+	listReleases,
+	readReleaseById,
+	readReleaseByTag,
+	releaseExists,
+	updateRelease,
+} from '@/github/release-resources.ts';
 import type { GitHubRelease } from '@/github/resources.ts';
-import { gitRefSchema, releaseNotesSchema, releaseSchema } from '@/github/resources.ts';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import { decodeSync, mutableArray } from '@/kernel/schema/structs.ts';
+import { decodeSync } from '@/kernel/schema/structs.ts';
 import { observedDistribution } from '@/release/distribution/observation.ts';
-import { mergePublications, publishedAfterFailure, recoverable, settle } from '@/release/domain/execution/execution.ts';
+import {
+	mergePublications,
+	publishedAfterFailure,
+	recoverable,
+	settle,
+	withoutReason,
+} from '@/release/domain/execution/execution.ts';
 import type { Execution } from '@/release/domain/execution/types.ts';
 import type { ReleaseTarget } from '@/release/domain/github-release.ts';
 import { githubRelease, publishesGithubRelease } from '@/release/domain/github-release.ts';
@@ -60,13 +77,10 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 				})));
 
 			const releaseBody = (execution: Execution, tag: string, token: string) =>
-				automation.gateway.read(
-					releaseNotesSchema,
-					`/repos/${execution.repository}/releases/generate-notes`,
-					token,
-					'POST',
-					{ tag_name: tag, target_commitish: releaseCommit(execution) },
-				).pipe(Effect.map(generated => releaseNotes(generated.body)));
+				generateReleaseNotes(automation.gateway, execution.repository, token, {
+					tag_name: tag,
+					target_commitish: releaseCommit(execution),
+				}).pipe(Effect.map(releaseNotes));
 
 			const publishDraft = Effect.fnUntraced(function*(
 				execution: Execution,
@@ -75,19 +89,14 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 				token: string,
 			) {
 				const gateway = automation.gateway;
-				const path = `/repos/${execution.repository}/releases/${draft.id}`;
-				const release = yield* gateway.read(Schema.NullOr(releaseSchema), path, token);
-				if (release === null) return yield* precondition('Draft GitHub release no longer exists');
+				const release = yield* readReleaseById(gateway, execution.repository, draft.id, token);
+				if (release === undefined) return yield* precondition('Draft GitHub release no longer exists');
 				if (draft.tag !== target.tag || release.tag_name !== target.tag || release.prerelease !== target.prerelease) {
 					return yield* precondition('Draft GitHub release does not match the release operation');
 				}
 				if (release.draft !== true) return release;
 				const bot = yield* gateway.botIdentity;
-				const listed = yield* gateway.read(
-					mutableArray(releaseSchema),
-					`/repos/${execution.repository}/releases?per_page=100`,
-					token,
-				);
+				const listed = yield* listReleases(gateway, execution.repository, token);
 				const siblings = listed.filter(other =>
 					other.draft === true && other.tag_name === target.tag && other.id !== draft.id && other.author.id === bot.id
 				);
@@ -103,9 +112,9 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 						);
 						names.add(asset.name);
 					}
-					yield* gateway.call(`/repos/${execution.repository}/releases/${other.id}`, token, 'DELETE');
+					yield* deleteRelease(gateway, execution.repository, other.id, token);
 				}
-				return yield* gateway.read(releaseSchema, path, token, 'PATCH', {
+				return yield* updateRelease(gateway, execution.repository, draft.id, token, {
 					draft: false,
 					body: yield* releaseBody(execution, target.tag, token),
 				});
@@ -119,7 +128,7 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 				const tagged = !policy
 					|| execution.publications.some(p => p.id === `refs:${execution.operation}` && p.outcome === 'succeeded');
 				if (
-					!['failed', 'blocked', 'cancelled'].includes(execution.state) || execution.runId === undefined || !version
+					!stoppedStates.includes(execution.state) || execution.runId === undefined || !version
 					|| !target
 					|| !publishesGithubRelease(execution)
 				) return execution;
@@ -145,31 +154,19 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 					return input;
 				}
 				const read = yield* gateway.token(execution.repository, execution.repositoryId, { contents: 'read' });
-				const release = yield* gateway.read(
-					Schema.NullOr(releaseSchema),
-					`/repos/${execution.repository}/releases/tags/${encodeURIComponent(tag)}`,
-					read,
-				);
+				const release = yield* readReleaseByTag(gateway, execution.repository, tag, read);
 				if (!release || release.tag_name !== tag || release.draft !== false || release.prerelease !== prerelease) {
 					return input;
 				}
 				yield* verifyImmutableRelease(release, execution.workflow?.refs?.immutable);
-				const fresh = yield* gateway.read(
-					Schema.NullOr(gitRefSchema),
-					`/repos/${execution.repository}/git/ref/tags/${encodeURIComponent(tag)}`,
-					read,
-				);
+				const fresh = yield* readGitRef(gateway, execution.repository, 'tags', tag, read);
 				if (!fresh || !refs.some(ref => ref.name === tag && ref.oid === fresh.object.sha)) return input;
 				const pinned = yield* gateway.peelTag(execution.repository, fresh.object, read);
 				if (pinned.type !== 'commit' || pinned.sha !== releaseCommit(execution)) return input;
 				if (native) {
 					for (const change of execution.refPlan?.changes ?? []) {
 						if (change.name === tag) continue;
-						const companion = yield* gateway.read(
-							Schema.NullOr(gitRefSchema),
-							`/repos/${execution.repository}/git/ref/tags/${encodeURIComponent(change.name)}`,
-							read,
-						);
+						const companion = yield* readGitRef(gateway, execution.repository, 'tags', change.name, read);
 						if (!companion || companion.object.sha !== change.expected) return input;
 						const pinnedCompanion = yield* gateway.peelTag(execution.repository, companion.object, read);
 						if (pinnedCompanion.type !== 'commit' || pinnedCompanion.sha !== releaseCommit(execution)) return input;
@@ -208,8 +205,7 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 				if (native || next.state === 'cancelled' || next.state === 'blocked') {
 					const settled = settle(next, true);
 					if (settled.state !== 'succeeded') return input;
-					delete settled.reason;
-					return settled;
+					return withoutReason(settled);
 				}
 				return publishedAfterFailure(next) ?? next;
 			});
@@ -223,8 +219,8 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 					if (!publishesGithubRelease(execution)) {
 						return yield* precondition(`Add github-release:${execution.repository} to this operation's publications`);
 					}
-					if (!(yield* refPublication.promoted(execution))) {
-						return yield* precondition('Release operation requires completed promotion');
+					if (!(yield* refPublication.releaseCompleted(execution))) {
+						return yield* precondition('Release operation requires a completed release');
 					}
 					if (
 						workflow.refs?.distribution
@@ -244,7 +240,6 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 						const problem = yield* refPublication.distributionProblem(execution, execution.refPlan, refs);
 						if (problem) return yield* precondition(problem);
 					}
-					const repository = `/repos/${execution.repository}`;
 					const read = yield* gateway.token(execution.repository, execution.repositoryId, { contents: 'read' });
 					yield* requireImmutableReleases({
 						gateway,
@@ -252,12 +247,8 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 						token: read,
 						required: workflow.refs?.immutable,
 					});
-					const ref = yield* gateway.read(
-						Schema.NullOr(gitRefSchema),
-						`${repository}/git/ref/tags/${encodeURIComponent(tag)}`,
-						read,
-					);
-					if (ref === null) return yield* precondition('Publish the release tag before the release');
+					const ref = yield* readGitRef(gateway, execution.repository, 'tags', tag, read);
+					if (ref === undefined) return yield* precondition('Publish the release tag before the release');
 					const object = ref.object;
 					if (object.type !== 'tag') return yield* precondition('Release tag must be annotated');
 					const pinned = yield* gateway.peelTag(execution.repository, object, read);
@@ -270,12 +261,8 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 					});
 					const release = execution.draftRelease
 						? yield* publishDraft(execution, execution.draftRelease, target, write)
-						: (yield* gateway.read(
-							Schema.NullOr(releaseSchema),
-							`${repository}/releases/tags/${encodeURIComponent(tag)}`,
-							read,
-						))
-							?? (yield* gateway.read(releaseSchema, `${repository}/releases`, write, 'POST', {
+						: (yield* readReleaseByTag(gateway, execution.repository, tag, read))
+							?? (yield* createRelease(gateway, execution.repository, write, {
 								tag_name: tag,
 								target_commitish: releaseCommit(execution),
 								name: tag,
@@ -309,37 +296,27 @@ export class GitHubReleases extends Context.Service<GitHubReleases, {
 						workflows: 'write',
 					});
 					if (execution.draftRelease) {
-						const kept = yield* gateway.call(
-							`/repos/${execution.repository}/releases/${execution.draftRelease.id}`,
-							write,
-						);
-						if (kept !== null) return execution.draftRelease;
+						if (yield* releaseExists(gateway, execution.repository, execution.draftRelease.id, write)) {
+							return execution.draftRelease;
+						}
 					}
 					const bot = yield* gateway.botIdentity;
-					const drafts = (yield* gateway.read(
-						mutableArray(releaseSchema),
-						`/repos/${execution.repository}/releases?per_page=100`,
-						write,
-					)).filter(release => release.draft === true && release.tag_name === target.tag);
+					const drafts = (yield* listReleases(gateway, execution.repository, write)).filter(release =>
+						release.draft === true && release.tag_name === target.tag
+					);
 					const matches = (release: GitHubRelease) =>
 						release.target_commitish === releaseCommit(execution) && release.prerelease === target.prerelease;
 					for (const stale of drafts.filter(release => !matches(release) && release.author.id === bot.id)) {
-						yield* gateway.call(`/repos/${execution.repository}/releases/${stale.id}`, write, 'DELETE');
+						yield* deleteRelease(gateway, execution.repository, stale.id, write);
 					}
 					const existing = drafts.find(matches);
-					const release = existing ?? (yield* gateway.read(
-						releaseSchema,
-						`/repos/${execution.repository}/releases`,
-						write,
-						'POST',
-						{
-							tag_name: target.tag,
-							target_commitish: releaseCommit(execution),
-							name: target.tag,
-							prerelease: target.prerelease,
-							draft: true,
-						},
-					));
+					const release = existing ?? (yield* createRelease(gateway, execution.repository, write, {
+						tag_name: target.tag,
+						target_commitish: releaseCommit(execution),
+						name: target.tag,
+						prerelease: target.prerelease,
+						draft: true,
+					}));
 					return { id: release.id, tag: target.tag };
 				}),
 			});

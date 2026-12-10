@@ -1,44 +1,38 @@
 import { Effect } from 'effect';
-import type { Grant } from '@/credentials/grant.ts';
 import { requestGrant } from '@/credentials/grant.ts';
-import type { ReadyRepository } from '@/domain/repository';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
-import { record, text } from '@/kernel/schema/result.ts';
+import { operations } from '@/domain/configuration/schema.ts';
+import type { Grant, GrantSelection } from '@/domain/credential-grants.ts';
+import { qualifiedRefName } from '@/domain/git-ref-names.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import type { ReadyRepository } from '@/domain/repository.ts';
 
 /** Resolve permissions against stored configuration, never browser-supplied scope. */
-export function configuredGrant(repository: ReadyRepository, input: unknown): Effect.Effect<Grant, DomainError> {
+export function configuredGrant(
+	repository: ReadyRepository,
+	selection: GrantSelection,
+): Effect.Effect<Grant, DomainError> {
 	return Effect.gen(function*() {
-		const data = yield* Effect.fromResult(record(input));
-		const field = (value: unknown) => Effect.fromResult(text(value));
-		const stream = repository.configuration.streams[yield* field(data.stream)];
-		if (!stream) return yield* precondition('Choose a configured release stream');
-		const operation = yield* field(data.operation);
-		const workflow = operation === 'prepare'
-			? stream.prepare.workflow
-			: operation === 'promote'
-			? stream.promote.workflow
-			: stream.workflows[operation];
+		const stream = repository.configuration.streams[selection.stream];
+		if (!stream) return yield* precondition('Choose a configured stream');
+		const workflow = operations(stream).get(selection.operation);
 		if (!workflow) return yield* precondition('Choose a configured workflow');
-		const alias = yield* field(data.alias);
-		const delivery = yield* field(data.delivery);
-		if (delivery === 'runtime' && !stream.credentials.includes(alias)) {
+		if (selection.delivery === 'runtime' && !stream.credentials.includes(selection.alias)) {
 			return yield* precondition(
-				'Add this name to the selected stream’s credentials list in .github/beepboop.json first',
+				'Add this credential alias to the selected stream’s credentials list in .github/beepboop.json first',
 			);
 		}
-		const ref = workflow.ref ?? repository.defaultBranch;
 		return yield* requestGrant({
 			id: crypto.randomUUID(),
-			alias,
+			alias: selection.alias,
 			repositoryId: repository.id,
 			repository: repository.name,
-			operation,
+			operation: selection.operation,
 			workflow: workflow.file,
-			ref: ref.startsWith('refs/') ? ref : `refs/heads/${ref}`,
-			delivery,
-			...(data.environment ? { environment: yield* field(data.environment) } : {}),
-			...(delivery !== 'runtime' && data.secretName ? { secretName: yield* field(data.secretName) } : {}),
+			ref: qualifiedRefName(workflow.ref ?? repository.defaultBranch),
+			delivery: selection.delivery,
+			...(selection.environment ? { environment: selection.environment } : {}),
+			...(selection.delivery !== 'runtime' && selection.secretName ? { secretName: selection.secretName } : {}),
 		});
 	});
 }

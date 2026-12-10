@@ -1,20 +1,22 @@
 import { expect, test } from 'bun:test';
 import { Effect, Layer } from 'effect';
-import { Secrets } from '@/credentials/vault.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition, upstream } from '@/kernel/errors/domain-error.ts';
+import { CredentialReader } from '@/credentials/vault.ts';
+import type { Actor } from '@/domain/audit.ts';
+import { formatActor } from '@/domain/audit.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition, upstream } from '@/domain/problems/domain-error.ts';
 import { registryLayer } from '@/publication/registries/registry.ts';
 import { setUpJsrPackages } from '@/publication/setup/jsr.ts';
 
 function setUp(
 	ids: string[],
-	reveal: (alias: string, actor: string) => Effect.Effect<string, DomainError>,
+	reveal: (alias: string, actor: Actor) => Effect.Effect<string, DomainError>,
 	calls: string[],
 ) {
 	return Effect.runPromise(
-		setUpJsrPackages(ids, 'octo/widget', 'setup:run').pipe(
+		setUpJsrPackages(ids, 'octo/widget', { kind: 'setup', execution: 'run' }).pipe(
 			Effect.provide(Layer.mergeAll(
-				Layer.succeed(Secrets, { reveal }),
+				Layer.succeed(CredentialReader, { reveal }),
 				registryLayer(async (input, init) => {
 					calls.push(`${init?.method ?? 'GET'} ${String(input)}`);
 					return init?.method === undefined || init.method === 'GET'
@@ -33,7 +35,7 @@ test('JSR setup reads the token once and sets up each JSR package once', async (
 	const revealed: string[] = [];
 	const failure = await setUp(
 		['pkg:npm/widget', 'pkg:jsr/%40octo/widget', 'pkg:jsr/%40octo/widget', 'pkg:jsr/%40octo/tool'],
-		(alias, actor) => Effect.sync(() => void revealed.push(`${alias} ${actor}`)).pipe(Effect.as('token')),
+		(alias, actor) => Effect.sync(() => void revealed.push(`${alias} ${formatActor(actor)}`)).pipe(Effect.as('token')),
 		calls,
 	);
 	expect(failure._tag).toBe('None');

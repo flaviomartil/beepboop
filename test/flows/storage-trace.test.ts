@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { MemoryStorage } from '@root/test/support/do-storage.ts';
 import { withEnvironment } from '@root/test/support/process.ts';
 import { startTrace, testFile } from '@root/test/support/storage-trace.ts';
-import { cliToken } from '@/kernel/schema/ids.ts';
+import { cliToken } from '@/auth/session-secrets.ts';
 
 const root = new URL('../../', import.meta.url).pathname;
 const traceFile = 'test-flows-storage-trace.test.ts.trace';

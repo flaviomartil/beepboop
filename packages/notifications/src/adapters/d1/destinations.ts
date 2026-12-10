@@ -1,15 +1,18 @@
 import { Effect, Schema } from 'effect';
-import type { WatchedRegistry } from '@/domain/catalog.ts';
-import { notificationKinds, watchedRegistries } from '@/domain/catalog.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { notificationKinds } from '@/domain/notification-kinds.ts';
+import type { DestinationInput } from '@/domain/notification-request-and-view-schemas.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { WatchedPackageReference } from '@/domain/watched-registries.ts';
+import { watchedRegistries } from '@/domain/watched-registries.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
 import { mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
-import type { DestinationInput } from '@/notifications/contract.ts';
-import type { NotificationDestination, NotificationSubscription } from '@/notifications/notification.ts';
-import type { Sql } from '@/persistence/d1/database';
-import { optionalColumn, parse } from '@/persistence/d1/database';
-
-export type RevisedDestination = NotificationDestination & { revision: number };
+import type {
+	NotificationDestination,
+	NotificationSubscription,
+	RevisedDestination,
+} from '@/notifications/notification.ts';
+import type { Sql } from '@/persistence/d1/database.ts';
+import { optionalColumn, parse } from '@/persistence/d1/database.ts';
 
 const destinationRow = mutableStruct({
 	id: Schema.String,
@@ -38,7 +41,7 @@ function destination(row: Decoded<typeof destinationRow>): NotificationDestinati
 	};
 }
 
-export class NotificationDestinations {
+export class NotificationDestinationStore {
 	constructor(private readonly sql: Sql) {}
 
 	list(): Effect.Effect<NotificationDestination[], DomainError> {
@@ -64,15 +67,14 @@ export class NotificationDestinations {
 			);
 	}
 
-	credentialStored(alias: string): Effect.Effect<boolean, DomainError> {
-		return this.sql.first('SELECT 1 FROM credentials WHERE alias=? AND active=1', alias).pipe(
-			Effect.map(saved => !!saved),
-		);
-	}
-
-	save(id: string, input: DestinationInput, createdAt: number): Effect.Effect<void, DomainError> {
+	save(
+		id: string,
+		input: DestinationInput,
+		createdAt: number,
+		revision: { readonly expected: number | null; readonly next: number },
+	): Effect.Effect<boolean, DomainError> {
 		return this.sql.run(
-			'INSERT INTO notification_destinations (id, name, kind, credential, subscribe_new, enabled, created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, credential=excluded.credential, subscribe_new=excluded.subscribe_new, enabled=excluded.enabled, revision=notification_destinations.revision + (notification_destinations.kind<>excluded.kind OR notification_destinations.credential<>excluded.credential OR notification_destinations.enabled<>excluded.enabled)',
+			'INSERT INTO notification_destinations (id, name, kind, credential, subscribe_new, enabled, created_at, revision) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, credential=excluded.credential, subscribe_new=excluded.subscribe_new, enabled=excluded.enabled, revision=excluded.revision WHERE notification_destinations.revision IS ?',
 			id,
 			input.name,
 			input.kind,
@@ -80,7 +82,9 @@ export class NotificationDestinations {
 			Number(input.subscribeNew),
 			Number(input.enabled),
 			createdAt,
-		).pipe(Effect.asVoid);
+			revision.next,
+			revision.expected,
+		).pipe(Effect.map(result => result.meta.changes === 1));
 	}
 
 	remove(id: string): Effect.Effect<void, DomainError> {
@@ -88,7 +92,7 @@ export class NotificationDestinations {
 			return this.sql.batch([
 				this.sql.statement('DELETE FROM notification_subscriptions WHERE destination_id=?', id),
 				this.sql.statement(
-					"UPDATE notification_deliveries SET state='failed', error='Destination removed', lease=NULL, lease_until=NULL, updated_at=? WHERE destination_id=? AND state IN ('pending','sending')",
+					"UPDATE notification_deliveries SET state='failed', problem='{\"kind\":\"destination-removed\"}', lease=NULL, lease_until=NULL, updated_at=? WHERE destination_id=? AND state='pending'",
 					clock.currentTimeMillisUnsafe(),
 					id,
 				),
@@ -108,11 +112,11 @@ export class NotificationDestinations {
 		).pipe(Effect.asVoid);
 	}
 
-	subscribeNew(registry: WatchedRegistry, name: string): Effect.Effect<void, DomainError> {
+	subscribeNew(reference: WatchedPackageReference): Effect.Effect<void, DomainError> {
 		return this.sql.run(
 			'INSERT OR IGNORE INTO notification_subscriptions (destination_id, registry, name) SELECT id, ?, ? FROM notification_destinations WHERE enabled=1 AND subscribe_new=1',
-			registry,
-			name,
+			reference.registry,
+			reference.name,
 		).pipe(Effect.asVoid);
 	}
 }

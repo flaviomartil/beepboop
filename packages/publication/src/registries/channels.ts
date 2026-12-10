@@ -1,6 +1,6 @@
 import { Effect, Schema } from 'effect';
-import type { Channel, ChannelOutcome } from '@/domain/destinations.ts';
-import { tracksBranch } from '@/domain/destinations.ts';
+import type { DownstreamManifest, DownstreamManifestOutcome } from '@/domain/destinations.ts';
+import { downstreamManifestFile, tracksBranch } from '@/domain/destinations.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
 import { mutableArray, mutableStruct, safeDecode } from '@/kernel/schema/structs.ts';
 import type { LookupOutcome } from '@/publication/registries/outcome.ts';
@@ -37,34 +37,42 @@ function formulaVersion(source: string): unknown {
 	return (url && /\/v?(\d+\.\d+\.\d+)(?:\/|\.tar|\.tgz|\.zip)/.exec(url)?.[1])
 		?? new LookupFailure('no literal version or versioned url');
 }
-function latest(channel: Channel, request: Fetcher): Effect.Effect<LookupOutcome> {
-	if (channel.destination === 'aur') {
+function latest(downstream: DownstreamManifest, request: Fetcher): Effect.Effect<LookupOutcome> {
+	if (downstream.destination === 'aur') {
 		return latestVersion(
 			request,
-			`https://aur.archlinux.org/rpc/v5/info?arg[]=${encodeURIComponent(channel.name)}`,
-			body => aurVersion(body, channel.name),
+			`https://aur.archlinux.org/rpc/v5/info?arg[]=${encodeURIComponent(downstream.name)}`,
+			body => aurVersion(body, downstream.name),
 		);
 	}
-	if (channel.destination === 'scoop') {
+	if (downstream.destination === 'scoop') {
 		return latestVersion(
 			request,
-			raw(channel.repository, channel.directory, `${channel.name}.json`),
+			raw(downstream.repository, downstream.directory, downstreamManifestFile(downstream)),
 			body => safeDecode(scoopManifest, body).data?.version,
 		);
 	}
-	return latestText(request, raw(channel.repository, channel.directory, `${channel.name}.rb`), formulaVersion);
+	return latestText(
+		request,
+		raw(downstream.repository, downstream.directory, downstreamManifestFile(downstream)),
+		formulaVersion,
+	);
 }
-export function checkChannel(
-	channel: Channel,
+export function checkDownstreamManifest(
+	downstream: DownstreamManifest,
 	request: Fetcher,
-): Effect.Effect<{ outcome: ChannelOutcome; failure?: string }> {
-	if (tracksBranch(channel)) return Effect.succeed({ outcome: { ...channel, state: 'tracking' } });
-	return latest(channel, request).pipe(Effect.map((result): { outcome: ChannelOutcome; failure?: string } => {
-		if (result._tag === 'Published') return { outcome: { ...channel, state: 'published', version: result.version } };
-		if (result._tag === 'Missing') return { outcome: { ...channel, state: 'missing' } };
-		return {
-			outcome: { ...channel, state: 'failed', reason: result.reason },
-			failure: `${result.reason} from ${result.url}`,
-		};
-	}));
+): Effect.Effect<{ outcome: DownstreamManifestOutcome; failure?: string }> {
+	if (tracksBranch(downstream)) return Effect.succeed({ outcome: { ...downstream, state: 'tracking' } });
+	return latest(downstream, request).pipe(
+		Effect.map((result): { outcome: DownstreamManifestOutcome; failure?: string } => {
+			if (result._tag === 'Published') {
+				return { outcome: { ...downstream, state: 'published', version: result.version } };
+			}
+			if (result._tag === 'Missing') return { outcome: { ...downstream, state: 'missing' } };
+			return {
+				outcome: { ...downstream, state: 'failed', reason: result.reason },
+				failure: `${result.reason} from ${result.url}`,
+			};
+		}),
+	);
 }

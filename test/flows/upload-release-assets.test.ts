@@ -28,9 +28,9 @@ function run(transport: Fetcher, extra: Record<string, string> = {}) {
 		uploadReleaseAssets({
 			GITHUB_WORKSPACE: workspace,
 			GITHUB_REPOSITORY: 'test/demo',
-			RELEASE_ID: '4',
-			DRAFT_ID: '4',
-			DRAFT_TAG: 'v1',
+			REQUESTED_RELEASE_ID: '4',
+			DRAFT_RELEASE_ID: '4',
+			DRAFT_RELEASE_TAG: 'v1',
 			GH_TOKEN: 'repo-token',
 			ASSETS: file,
 			...extra,
@@ -163,7 +163,7 @@ test('refuses an ID from a different execution before contacting GitHub', async 
 	await expect(run(async () => {
 		calls++;
 		return Response.json(null);
-	}, { DRAFT_ID: '999' })).rejects.toThrow('execution draft ID');
+	}, { DRAFT_RELEASE_ID: '999' })).rejects.toThrow("this execution's draft release");
 	expect(calls).toBe(0);
 });
 

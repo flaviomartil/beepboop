@@ -3,11 +3,13 @@ import Arrow from '@/components/Arrow.astro';
 import Badge from '@/components/Badge.astro';
 import Field from '@/components/Field.astro';
 import Time from '@/components/Time.astro';
-import { readiness } from '@/domain/repository';
-import { githubHref } from '@/publication/links.ts';
+import { routes } from '@/contract/routes.ts';
+import { readiness } from '@/domain/repository.ts';
+import { githubHref } from '@/publication/domain/links.ts';
+import { winGetSubmissionRetryable } from '@/publication/winget/submission.ts';
 import type { ViewOf } from '@/server/loaders.ts';
 import { submissionTone } from '@/server/views/tone.ts';
-import { submissionLabels } from '@/ui/destinations';
+import { submissionLabels, submissionReviewLabels } from '@/ui/destinations.ts';
 
 interface Props {
 	data: ViewOf<'winget'>;
@@ -39,7 +41,7 @@ const repositories = data.repositories.filter(repo =>
 			<form
 				data-action="winget-submit"
 				method="post"
-				action="/api/winget/preview"
+				action={routes.wingetPreview.path}
 			>
 				<div class="form-grid">
 					<label>
@@ -92,7 +94,7 @@ const repositories = data.repositories.filter(repo =>
 			<form
 				data-action="winget-refresh"
 				method="post"
-				action="/api/winget/refresh"
+				action={routes.wingetRefresh.path}
 			>
 				<button>Refresh PR status</button>
 			</form>
@@ -116,21 +118,25 @@ const repositories = data.repositories.filter(repo =>
 						 />
 					 </Field>
 					 <Field label="Updated"><Time value={item.updatedAt} /></Field>
-					 {item.checks && <Field label="Validation">{item.checks}</Field>}
+					 {'checks' in item && item.checks && (
+						 <Field label="Validation">{item.checks}</Field>
+					 )}
 				 </dl>
-				 {item.url && (
+				 {'url' in item && (
 					 <p>
 						 Submission #{item.number}
 						 <Arrow href={item.url} label={`Open submission #${item.number}`} />
 					 </p>
 				 )}
-				 {item.reviews && <p>{item.reviews}</p>}
-				 {item.reason && <p class="hint">{item.reason}</p>}
-				 {(item.state === 'failed' || item.state === 'pending') && (
+				 {'reviews' in item && item.reviews && (
+					 <p>{submissionReviewLabels[item.reviews]}</p>
+				 )}
+				 {'reason' in item && item.reason && <p class="hint">{item.reason}</p>}
+				 {winGetSubmissionRetryable(item) && (
 					 <form
 						 data-action="winget-retry"
 						 method="post"
-						 action="/api/winget/submit"
+						 action={routes.wingetSubmit.path}
 					 >
 						 <input
 							 type="hidden"

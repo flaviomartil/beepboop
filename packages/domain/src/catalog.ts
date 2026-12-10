@@ -1,3 +1,5 @@
+import type { KnownPackageType } from '@/domain/purl/identity.generated.ts';
+
 export const managerNames = [
 	'pre-commit',
 	'cargo',
@@ -20,9 +22,6 @@ export function validTagPrefix(value: string): boolean {
 	return tagPrefixPattern.test(value) && !value.includes('..');
 }
 export const winGetConfigPattern = /^[\w./-]+\.json$/;
-export function relativeWinGetConfig(value: string): boolean {
-	return !value.startsWith('/') && !value.split('/').includes('..');
-}
 export const winGetTagPrefixPattern = /^[\w.-]*$/;
 export const defaultWinGetTagPrefix = 'v';
 /** Ref patterns are deliberately limited to one trailing wildcard. */
@@ -48,9 +47,11 @@ export const managerDestinationIds = [
 	'vscode-marketplace',
 	'open-vsx',
 ] as const;
-export const channelDestinationIds = ['homebrew', 'scoop', 'aur'] as const;
-export const registryDestinationIds = [...managerDestinationIds, ...channelDestinationIds] as const;
-export const destinationIds = [...registryDestinationIds, 'winget'] as const;
+export const downstreamManifestDestinationIds = ['homebrew', 'scoop', 'aur'] as const;
+export const registryDestinationIds = [...managerDestinationIds, ...downstreamManifestDestinationIds] as const;
+export const manifestDestinationIds = ['winget'] as const;
+export type ManifestDestinationId = (typeof manifestDestinationIds)[number];
+export const destinationIds = [...registryDestinationIds, ...manifestDestinationIds] as const;
 export type ManagerDestinationId = (typeof managerDestinationIds)[number];
 export type RegistryDestinationId = (typeof registryDestinationIds)[number];
 export type DestinationId = (typeof destinationIds)[number];
@@ -76,6 +77,7 @@ export const hookConfig = /(?:^|\/)\.pre-commit-config\.ya?ml$/;
 const packageJson = /(?:^|\/)package\.json$/;
 export const jsrManifest = /(?:^|\/)(?:jsr|deno)\.jsonc?$/;
 export const jsrPackageNamePattern = /^@[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/;
+export const npmPackageNamePattern = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 export const npmTargets = /(?:^|\/)(?:targets?|platforms|build-matrix)\.json$/;
 
 export interface ManagerDestinations {
@@ -83,7 +85,7 @@ export interface ManagerDestinations {
 	secondary: readonly ManagerDestinationId[];
 }
 export interface ManagerSpec {
-	purlType: string | undefined;
+	purlType: KnownPackageType | undefined;
 	manifests: readonly RegExp[];
 	markers: readonly RegExp[];
 	lockfiles: readonly string[];
@@ -209,11 +211,17 @@ export function isLockfile(path: string): boolean {
 export function managerSpec(name: ManagerName): ManagerSpec {
 	return managerCatalog[name];
 }
+export function canVerifyPublication(manager: ManagerName): boolean {
+	return managerSpec(manager).verifiable;
+}
 type RegistryManager = {
 	[M in ManagerName]: (typeof managerCatalog)[M]['destinations'] extends undefined ? never : M;
 }[ManagerName];
 export function registryLabel(manager: RegistryManager): string {
 	return destinationLabels[managerCatalog[manager].destinations.primary];
+}
+export function managersPublishingTo(destination: string): ManagerName[] {
+	return managerNames.filter(name => managerSpec(name).destinations?.primary === destination);
 }
 export function destinationsOf(manager: ManagerName): ManagerDestinationId[] {
 	const mapped = managerSpec(manager).destinations;
@@ -235,13 +243,3 @@ export function legacyJsrIdentity(identity: {
 	return identity.type === 'generic' && identity.namespace?.startsWith('@') === true
 		&& ['https://jsr.io', 'https://jsr.io/'].includes(identity.qualifiers?.repository_url ?? '');
 }
-
-export const watchedRegistries = ['npm', 'jsr'] as const satisfies readonly ManagerDestinationId[];
-export type WatchedRegistry = (typeof watchedRegistries)[number];
-export const watchedPackagePattern = new RegExp(`^(?:${watchedRegistries.join('|')}):.+$`);
-export const notificationKinds = ['slack', 'http'] as const;
-export type NotificationKind = (typeof notificationKinds)[number];
-export const notificationKindLabels = {
-	slack: 'Slack',
-	http: 'HTTP webhook',
-} as const satisfies Record<NotificationKind, string>;

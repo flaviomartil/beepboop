@@ -2,53 +2,69 @@ import type { CronExpression } from 'cron-parser';
 import { CronExpressionParser } from 'cron-parser';
 import { Effect, Result, Schema } from 'effect';
 import {
+	automationEventKinds,
+	packageVersionChangedEvent,
+	releaseAutomationEvent,
+} from '@/domain/automation-events.ts';
+import {
 	defaultWinGetTagPrefix,
 	jobKeyPattern,
 	managerNames,
-	relativeWinGetConfig,
 	winGetConfigPattern,
 	winGetTagPrefixPattern,
 	workflowFilePattern,
 } from '@/domain/catalog.ts';
+import { actionsRevisionPattern } from '@/domain/configuration/actions-revision.ts';
+import { configurationPath } from '@/domain/configuration/path.ts';
 import { distributionPathProblem } from '@/domain/distribution-validation.ts';
 import { inputSchema, outputSchema, platformSchema } from '@/domain/outputs.ts';
-import { parseReleaseIdentity } from '@/domain/package-identity.ts';
+import { parseIdentityUpgradingLegacyTypes } from '@/domain/package-identity.ts';
+import { textSchema as nonempty, stringsSchema as strings } from '@/domain/parsing/schema-result.ts';
 import { presetReferencePattern } from '@/domain/preset.ts';
+import type { Diagnostic, DiagnosticCode } from '@/domain/problems/diagnostics.ts';
+import { isDiagnosticCode } from '@/domain/problems/diagnostics.ts';
 import { purl } from '@/domain/purl/index.ts';
-import { approvalPolicies, releaseStart, releaseStarts, versionBump } from '@/domain/release-start.ts';
+import { refPolicyValue } from '@/domain/refs.ts';
+import type { Operation } from '@/domain/release-operation.ts';
 import {
-	approvalOfPublishWhen,
-	bumpOfVersionLands,
+	operationName,
+	parseOperation,
+	prepareOperation,
+	releaseOperation,
+	reservedOperations,
+} from '@/domain/release-operation.ts';
+import { configurableStartsOnly, releaseStarts, storedReleaseStarts } from '@/domain/release-start.ts';
+import {
 	companionModulesSentence,
+	defaultPublishWhen,
+	defaultVersionScope,
+	legacyApprovalPolicies,
+	legacyVersionings,
+	legacyVersionLandingSchema,
 	mustPublishSentence,
 	packageTagsSentence,
-	publishWhen,
+	publicationNeedsSentence,
 	publishWhenDescription,
-	reservedOperations,
-	streamVersioning,
-	versioningOfVersionScope,
-	versionLands,
+	publishWhenOfLegacyApproval,
+	publishWhenSchema,
+	versionLandingOfLegacyBump,
+	versionLandingSchema,
 	versionLandsDescription,
-	versionPrMerge,
 	versionPrMergeDescription,
-	versionPrMerges,
-	versionScope,
+	versionPrMergeSchema,
 	versionScopeDescription,
+	versionScopeOfLegacyVersioning,
+	versionScopeSchema,
 } from '@/domain/setup-terms.ts';
+import { streamEntries, streamNameSchema } from '@/domain/stream-name.ts';
 import { versionFileSchema } from '@/domain/version-files.ts';
-import {
-	actionsRevisionPattern,
-	tagPrefixSchema,
-	workflowRefSchema,
-	workflowSetup,
-	workflowSetupValue,
-} from '@/domain/workflow-setup.ts';
+import { tagVersionSourceSchema } from '@/domain/version-tags.ts';
+import { executionIdInput } from '@/domain/workflow-inputs.ts';
+import { tagPrefixSchema, workflowRefSchema, workflowSetup, workflowSetupValue } from '@/domain/workflow-setup.ts';
 import { dependencyOrder } from '@/kernel/collections/dependency-order.ts';
-import type { Diagnostic, DiagnosticCode } from '@/kernel/errors/diagnostics.ts';
-import { isDiagnosticCode } from '@/kernel/errors/diagnostics.ts';
+import { repositoryRelativePath } from '@/kernel/path/relative-path.ts';
 import { identifierPattern } from '@/kernel/schema/ids.ts';
-import { textSchema as nonempty, stringsSchema as strings } from '@/kernel/schema/result.ts';
-import type { Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
+import type { Decoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	mapped,
 	matchesPattern,
@@ -61,26 +77,18 @@ import {
 	withValidation,
 } from '@/kernel/schema/structs.ts';
 
-const managerName = Schema.Literals(managerNames);
+export const bindingModes = ['observe', 'dispatch'] as const;
+export type BindingMode = (typeof bindingModes)[number];
+export const observeMode: BindingMode = 'observe';
+export const dispatchMode: BindingMode = 'dispatch';
+export const managerNameSchema = Schema.Literals(managerNames);
 
-export const refPolicyValue = refined(
-	mutableStruct({
-		phase: Schema.Literals(['version', 'aliases']),
-		prefix: Schema.String,
-		aliases: mutableArray(Schema.Literals(['major', 'minor'])),
-		signed: Schema.Boolean,
-		immutable: Schema.optional(Schema.Boolean),
-		distribution: Schema.optional(mutableStruct({ files: strings, ancestry: Schema.Literal('ours') })),
-	}),
-	value => !value.distribution || (value.phase === 'version' && value.signed && value.immutable === true),
-	'Distribution publication requires signed version refs and immutable Releases',
-);
 const binding = {
 	outputs: Schema.optional(mutableArray(outputSchema)),
 	artifactInputs: Schema.optional(mutableArray(inputSchema)),
 	platform: Schema.optional(platformSchema),
 	refs: Schema.optional(refPolicyValue),
-	mode: Schema.optional(Schema.Literals(['observe', 'dispatch'])),
+	mode: Schema.optional(Schema.Literals(bindingModes)),
 	backfill: Schema.optional(Schema.Boolean),
 	each: Schema.optional(Schema.Literal('package')),
 	needs: Schema.optional(strings),
@@ -96,35 +104,38 @@ const binding = {
 	setup: Schema.optional(workflowSetupValue),
 };
 export const bindingValue = mutableStruct(binding);
-export const streamValue = mutableStruct({
+export const streamPrepareFields = {
+	strategy: Schema.optional(Schema.Literals(['managed', 'workflow'])),
+	workflow: Schema.optional(bindingValue),
+	versionLands: Schema.optional(versionLandingSchema),
+	versionPrMerge: Schema.optional(versionPrMergeSchema),
+};
+export const streamReleaseFields = {
+	publishWhen: publishWhenSchema,
+	workflow: Schema.optional(bindingValue),
+};
+const streamValue = mutableStruct({
 	versionFiles: Schema.optional(mutableArray(versionFileSchema)),
-	versionSource: Schema.optional(mutableStruct({ kind: Schema.Literal('tags'), prefix: Schema.String })),
+	versionSource: Schema.optional(tagVersionSourceSchema),
 	packages: Schema.optional(strings),
 	companionModules: Schema.optional(strings),
 	packageTags: Schema.optional(strings),
-	versioning: Schema.Literals(streamVersioning),
+	versionScope: versionScopeSchema,
 	concurrency: Schema.Literals(['queue', 'supersede-pending']),
-	prepare: mutableStruct({
-		strategy: Schema.optional(Schema.Literals(['managed', 'workflow'])),
-		version: Schema.Literal('manual'),
-		workflow: Schema.optional(bindingValue),
-		bump: Schema.optional(versionBump),
-		versionPrMerge: Schema.optional(Schema.Literals(versionPrMerges)),
-	}),
-	promote: mutableStruct({
-		approval: Schema.Literals(approvalPolicies),
-		workflow: Schema.optional(bindingValue),
-	}),
-	start: Schema.optional(mutableArray(releaseStart)),
+	prepare: mutableStruct(streamPrepareFields),
+	release: mutableStruct(streamReleaseFields),
+	startFrom: Schema.optional(storedReleaseStarts),
 	workflows: mutableRecord(Schema.String, bindingValue),
-	required: strings,
-	needs: Schema.optional(mutableRecord(Schema.String, strings)),
+	legacyReleaseWorkflow: Schema.optional(Schema.String),
+	mustPublish: strings,
+	publicationNeeds: Schema.optional(mutableRecord(Schema.String, strings)),
 	credentials: strings,
-	channels: mutableStruct({ stable: Schema.String, prerelease: Schema.String }),
+	distTags: mutableStruct({ stable: Schema.String, prerelease: Schema.String }),
 });
+export const streamValueFields = streamValue.fields;
 const subscriptionFields = {
 	id: Schema.String,
-	sourceStream: Schema.optional(Schema.String),
+	sourceStream: Schema.optional(streamNameSchema),
 	sourceGroup: Schema.optional(Schema.String),
 	publication: Schema.optional(Schema.String),
 	source: Schema.String,
@@ -134,14 +145,14 @@ export const subscriptionIssue = strictStruct({
 	title: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
 	body: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(60_000)),
 });
-export const subscriptionValue = Schema.Union([
+const subscriptionValue = Schema.Union([
 	mutableStruct({
 		...subscriptionFields,
-		event: Schema.Literals(['release', 'package.version.changed', 'workflow_run']),
-		stream: Schema.String,
-		operation: Schema.String,
+		event: Schema.Literals(automationEventKinds),
+		stream: streamNameSchema,
+		operation: operationName,
 	}),
-	mutableStruct({ ...subscriptionFields, event: Schema.Literal('package.version.changed'), issue: subscriptionIssue }),
+	mutableStruct({ ...subscriptionFields, event: Schema.Literal(packageVersionChangedEvent), issue: subscriptionIssue }),
 ]);
 export const wingetValue = mutableStruct({
 	config: Schema.String,
@@ -152,13 +163,11 @@ export const configurationValue = mutableStruct({
 	actionsRevision: Schema.optional(Schema.String),
 	winget: Schema.optional(wingetValue),
 	extends: strings,
-	managers: mutableArray(managerName),
-	streams: mutableRecord(Schema.String, streamValue),
+	managers: mutableArray(managerNameSchema),
+	streams: mutableRecord(streamNameSchema, streamValue),
 	subscriptions: mutableArray(subscriptionValue),
 });
 
-export { reservedOperations } from '@/domain/setup-terms.ts';
-export type ReservedOperation = (typeof reservedOperations)[number];
 const identifier = Schema.String.check(matchesPattern(identifierPattern));
 
 function issue(ctx: ValidationContext, code: DiagnosticCode, message: string, path: (string | number)[]): void {
@@ -169,15 +178,15 @@ export const packageReference = mapped(
 	nonempty,
 	refined(nonempty, value => {
 		if (!value.startsWith('pkg:')) return true;
-		const parsed = parseReleaseIdentity(value);
+		const parsed = parseIdentityUpgradingLegacyTypes(value);
 		return Result.isSuccess(parsed) && purl(parsed.success) === value;
 	}),
 	(value, ctx) => {
 		if (!value.startsWith('pkg:')) return value;
-		const identity = parseReleaseIdentity(value);
+		const identity = parseIdentityUpgradingLegacyTypes(value);
 		if (Result.isSuccess(identity)) return purl(identity.success);
 		ctx.addIssue({ code: 'custom', message: identity.failure.message });
-		return undefined as never;
+		return value;
 	},
 	value => value,
 ).annotate({
@@ -270,7 +279,7 @@ function bindingSchema() {
 		}),
 		schedule: Schema.optional(cron),
 		publications: Schema.optional(packageReferences),
-		mode: Schema.optional(Schema.Literals(['observe', 'dispatch'])),
+		mode: Schema.optional(Schema.Literals(bindingModes)),
 		backfill: Schema.optional(Schema.Boolean).annotate({
 			description: 'Allow this standalone dispatch operation to run for an existing published release',
 		}),
@@ -304,7 +313,7 @@ function bindingSchema() {
 			]);
 		}
 		for (const key of Object.keys(binding.inputs ?? {})) {
-			if (key === 'beepboop_execution_id' || (binding.each && key === 'package')) {
+			if (key === executionIdInput || (binding.each && key === 'package')) {
 				issue(ctx, 'reserved-operation', `Input ${key} is set by Beepboop`, ['inputs', key]);
 			}
 		}
@@ -337,12 +346,24 @@ function bindingSchema() {
 	}), value => value).annotate({ identifier: 'workflow' });
 }
 
+export const defaultDistTags = { stable: 'latest', prerelease: 'next' };
+const distTags = strictStruct({
+	stable: nonempty.pipe(Schema.withDecodingDefault(Effect.succeed(defaultDistTags.stable))),
+	prerelease: nonempty.pipe(Schema.withDecodingDefault(Effect.succeed(defaultDistTags.prerelease))),
+});
+const publicationNeeds = mutableRecord(nonempty, mutableArray(nonempty));
+
 function streamSchema() {
 	const binding = bindingSchema();
 	const workflows = mutableRecord(identifier, binding);
+	const releaseInput = strictStruct({
+		publishWhen: Schema.optional(publishWhenSchema).annotate({ description: publishWhenDescription }),
+		approval: Schema.optional(Schema.Literals(legacyApprovalPolicies)).annotate({ deprecated: true }),
+		workflow: Schema.optional(binding),
+	}).annotate({ identifier: 'releaseStage' });
 	const shape = strictStruct({
-		versionScope: Schema.optional(versionScope).annotate({ description: versionScopeDescription }),
-		versioning: Schema.optional(Schema.Literals(streamVersioning)).annotate({ deprecated: true }),
+		versionScope: Schema.optional(versionScopeSchema).annotate({ description: versionScopeDescription }),
+		versioning: Schema.optional(Schema.Literals(legacyVersionings)).annotate({ deprecated: true }),
 		versionFiles: Schema.optional(mutableArray(versionFileSchema)),
 		versionSource: Schema.optional(strictStruct({
 			kind: Schema.Literal('tags'),
@@ -352,18 +373,15 @@ function streamSchema() {
 		companionModules: Schema.optional(packageReferences).annotate({ description: companionModulesSentence }),
 		packageTags: Schema.optional(packageReferences).annotate({ description: packageTagsSentence }),
 		prepare: strictStruct({
-			version: Schema.optional(Schema.Literal('manual')),
+			version: Schema.optional(Schema.Literal('manual')).annotate({ deprecated: true }),
 			workflow: Schema.optional(binding),
 			strategy: Schema.optional(Schema.Literals(['managed', 'workflow'])),
-			versionLands: Schema.optional(versionLands).annotate({ description: versionLandsDescription }),
-			bump: Schema.optional(versionBump).annotate({ deprecated: true }),
-			versionPrMerge: Schema.optional(versionPrMerge).annotate({ description: versionPrMergeDescription }),
+			versionLands: Schema.optional(versionLandingSchema).annotate({ description: versionLandsDescription }),
+			bump: Schema.optional(legacyVersionLandingSchema).annotate({ deprecated: true }),
+			versionPrMerge: Schema.optional(versionPrMergeSchema).annotate({ description: versionPrMergeDescription }),
 		}).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-		promote: strictStruct({
-			publishWhen: Schema.optional(publishWhen).annotate({ description: publishWhenDescription }),
-			approval: Schema.optional(Schema.Literals(approvalPolicies)).annotate({ deprecated: true }),
-			workflow: Schema.optional(binding),
-		}).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+		release: Schema.optional(releaseInput),
+		promote: Schema.optional(releaseInput).annotate({ deprecated: true }),
 		startFrom: Schema.optional(releaseStarts),
 		start: Schema.optional(releaseStarts).annotate({ deprecated: true }),
 		workflows: withValidation(workflows, (value, ctx) => {
@@ -375,69 +393,68 @@ function streamSchema() {
 		}).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
 		mustPublish: Schema.optional(packageReferences).annotate({ description: mustPublishSentence }),
 		required: Schema.optional(packageReferences).annotate({ deprecated: true }),
-		needs: Schema.optional(mutableRecord(nonempty, mutableArray(nonempty))).annotate({
-			description: 'Publications that must finish before each listed publication, keyed by package reference',
-		}),
+		publicationNeeds: Schema.optional(publicationNeeds).annotate({ description: publicationNeedsSentence }),
+		needs: Schema.optional(publicationNeeds).annotate({ deprecated: true }),
 		credentials: mutableArray(nonempty).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-		channels: strictStruct({
-			stable: nonempty.pipe(Schema.withDecodingDefault(Effect.succeed('latest'))),
-			prerelease: nonempty.pipe(Schema.withDecodingDefault(Effect.succeed('next'))),
-		}).pipe(Schema.withDecodingDefault(Effect.succeed({
-			stable: 'latest',
-			prerelease: 'next',
-		}))),
+		distTags: Schema.optional(distTags),
+		channels: Schema.optional(distTags).annotate({ deprecated: true }),
 		concurrency: Schema.Literals(['queue', 'supersede-pending']).pipe(
 			Schema.withDecodingDefault(Effect.succeed('queue')),
 		),
 	});
-	return mapped(shape, Schema.toType(streamValue), stream => ({
-		...(stream.versionFiles === undefined ? {} : { versionFiles: stream.versionFiles }),
-		...(stream.versionSource ? { versionSource: stream.versionSource } : {}),
-		...(stream.packages === undefined ? {} : { packages: stream.packages }),
-		...(stream.companionModules === undefined ? {} : { companionModules: stream.companionModules }),
-		...(stream.packageTags === undefined ? {} : { packageTags: stream.packageTags }),
-		versioning: stream.versionScope ? versioningOfVersionScope[stream.versionScope] : stream.versioning ?? 'workspace',
-		concurrency: stream.concurrency,
-		prepare: {
-			...(stream.prepare.strategy === undefined ? {} : { strategy: stream.prepare.strategy }),
-			version: 'manual' as const,
-			...(stream.prepare.workflow ? { workflow: stream.prepare.workflow } : {}),
-			...(stream.prepare.versionLands
-				? { bump: bumpOfVersionLands[stream.prepare.versionLands] }
-				: stream.prepare.bump
-				? { bump: stream.prepare.bump }
+	return mapped(shape, Schema.toType(streamValue), stream => {
+		const release = stream.release ?? stream.promote ?? {};
+		const publicationNeeds = stream.publicationNeeds ?? stream.needs;
+		return {
+			...(stream.versionFiles === undefined ? {} : { versionFiles: stream.versionFiles }),
+			...(stream.versionSource ? { versionSource: stream.versionSource } : {}),
+			...(stream.packages === undefined ? {} : { packages: stream.packages }),
+			...(stream.companionModules === undefined ? {} : { companionModules: stream.companionModules }),
+			...(stream.packageTags === undefined ? {} : { packageTags: stream.packageTags }),
+			versionScope: stream.versionScope
+				?? (stream.versioning ? versionScopeOfLegacyVersioning[stream.versioning] : defaultVersionScope),
+			concurrency: stream.concurrency,
+			prepare: {
+				...(stream.prepare.strategy === undefined ? {} : { strategy: stream.prepare.strategy }),
+				...(stream.prepare.workflow ? { workflow: stream.prepare.workflow } : {}),
+				...(stream.prepare.versionLands
+					? { versionLands: stream.prepare.versionLands }
+					: stream.prepare.bump
+					? { versionLands: versionLandingOfLegacyBump[stream.prepare.bump] }
+					: {}),
+				...(stream.prepare.versionPrMerge ? { versionPrMerge: stream.prepare.versionPrMerge } : {}),
+			},
+			release: {
+				publishWhen: release.publishWhen
+					?? (release.approval ? publishWhenOfLegacyApproval[release.approval] : defaultPublishWhen),
+				...(release.workflow ? { workflow: release.workflow } : {}),
+			},
+			...(stream.startFrom ?? stream.start
+				? { startFrom: configurableStartsOnly(stream.startFrom ?? stream.start ?? []) }
 				: {}),
-			...(stream.prepare.versionPrMerge ? { versionPrMerge: stream.prepare.versionPrMerge } : {}),
-		},
-		promote: {
-			approval: stream.promote.publishWhen
-				? approvalOfPublishWhen[stream.promote.publishWhen]
-				: stream.promote.approval ?? 'required',
-			...(stream.promote.workflow ? { workflow: stream.promote.workflow } : {}),
-		},
-		...(stream.startFrom ?? stream.start ? { start: stream.startFrom ?? stream.start } : {}),
-		workflows: stream.workflows,
-		required: stream.mustPublish ?? stream.required ?? [],
-		...(stream.needs === undefined ? {} : { needs: stream.needs }),
-		credentials: stream.credentials,
-		channels: { stable: stream.channels.stable, prerelease: stream.channels.prerelease },
-	}), value => value).annotate({ identifier: 'stream' });
+			workflows: stream.workflows,
+			mustPublish: stream.mustPublish ?? stream.required ?? [],
+			...(publicationNeeds === undefined ? {} : { publicationNeeds }),
+			credentials: stream.credentials,
+			distTags: stream.distTags ?? stream.channels ?? defaultDistTags,
+		};
+	}, value => value).annotate({ identifier: 'stream' });
 }
 
-const subscriptionCommon = { id: identifier, source: nonempty, stream: nonempty, operation: nonempty };
+const subscriptionCommon = { id: identifier, source: nonempty, stream: streamNameSchema, operation: operationName };
 function subscriptionSchema() {
 	const release = strictStruct({
 		...subscriptionCommon,
-		event: Schema.Literal('release'),
-		sourceStream: Schema.optional(nonempty),
+		event: Schema.Literal(releaseAutomationEvent),
+		sourceStream: Schema.optional(streamNameSchema),
 		sourceGroup: Schema.optional(nonempty),
 		publication: Schema.optional(nonempty),
 	});
-	const packageChanged = strictStruct({ ...subscriptionCommon, event: Schema.Literal('package.version.changed') });
+	const packageChanged = strictStruct({ ...subscriptionCommon, event: Schema.Literal(packageVersionChangedEvent) });
 	const packageIssue = strictStruct({
 		id: identifier,
 		source: nonempty,
-		event: Schema.Literal('package.version.changed'),
+		event: Schema.Literal(packageVersionChangedEvent),
 		issue: subscriptionIssue,
 	});
 	const workflowRun = strictStruct({
@@ -456,8 +473,8 @@ function subscriptionSchema() {
 		value =>
 			value.event === 'workflow_run'
 				? { ...value, event: 'workflow_run' as const, workflow: value.workflow ?? '' }
-				: value.event === 'release'
-				? { ...value, event: 'release' as const }
+				: value.event === releaseAutomationEvent
+				? { ...value, event: releaseAutomationEvent }
 				: { ...value, event: 'package.version.changed' as const },
 	).annotate({ identifier: 'subscription' });
 }
@@ -466,7 +483,7 @@ const winget = mapped(
 	strictStruct({
 		config: refined(
 			Schema.String.check(matchesPattern(winGetConfigPattern)),
-			relativeWinGetConfig,
+			repositoryRelativePath,
 			'Invalid WinGet configuration path',
 		).annotate({ description: 'Path to WinGet package JSON in the release commit' }),
 		tagPrefix: Schema.String.check(matchesPattern(winGetTagPrefixPattern)).pipe(
@@ -482,23 +499,37 @@ const winget = mapped(
 export type WorkflowBinding = Decoded<ReturnType<typeof bindingSchema>>;
 export type Stream = Decoded<ReturnType<typeof streamSchema>>;
 export type Subscription = Decoded<ReturnType<typeof subscriptionSchema>>;
-export function operations(stream: Stream): ReadonlyMap<string, WorkflowBinding> {
-	const result = new Map<string, WorkflowBinding>(Object.entries(stream.workflows));
-	for (const name of reservedOperations) result.delete(name);
-	if (stream.prepare.workflow) result.set('prepare', stream.prepare.workflow);
-	if (stream.promote.workflow) result.set('promote', stream.promote.workflow);
+export function operations(stream: Stream): ReadonlyMap<Operation, WorkflowBinding> {
+	const result = new Map<Operation, WorkflowBinding>();
+	for (const [name, binding] of Object.entries(stream.workflows)) {
+		const operation = parseOperation(name);
+		if (operation !== undefined && !reservedOperations.some(reserved => reserved === operation)) {
+			result.set(operation, binding);
+		}
+	}
+	if (stream.prepare.workflow) result.set(prepareOperation, stream.prepare.workflow);
+	if (stream.release.workflow) result.set(releaseOperation, stream.release.workflow);
 	return result;
+}
+
+export function operationNamed(
+	configured: ReadonlyMap<Operation, WorkflowBinding>,
+	name: string,
+): WorkflowBinding | undefined {
+	const operation = parseOperation(name);
+	return operation === undefined ? undefined : configured.get(operation);
 }
 
 function graph(stream: Stream, path: (string | number)[], ctx: ValidationContext): void {
 	const operationsOf = operations(stream);
+	const bindingOf = (name: string) => operationNamed(operationsOf, name);
 	const where = (name: string): (string | number)[] =>
 		reservedOperations.some(reserved => reserved === name) ? [...path, name, 'workflow'] : [...path, 'workflows', name];
 	let cyclic = false;
 	dependencyOrder(
 		operationsOf.keys(),
 		(name, dependent): Result.Result<readonly string[] | undefined> => {
-			const operation = operationsOf.get(name);
+			const operation = bindingOf(name);
 			if (operation) return Result.succeed(operation.needs ?? []);
 			if (dependent !== undefined) {
 				issue(ctx, 'unknown-reference', `Unknown dependency ${name}`, [...where(dependent), 'needs']);
@@ -513,10 +544,10 @@ function graph(stream: Stream, path: (string | number)[], ctx: ValidationContext
 	);
 	if (cyclic) return;
 	const approved = (name: string): boolean =>
-		name === 'promote' || (operationsOf.get(name)?.needs ?? []).some(approved);
+		name === releaseOperation || (bindingOf(name)?.needs ?? []).some(approved);
 	for (const [name, operation] of operationsOf) {
 		for (const needed of operation.needs ?? []) {
-			if (operationsOf.get(needed)?.backfill) {
+			if (bindingOf(needed)?.backfill) {
 				issue(ctx, 'reserved-operation', `Operation ${name} cannot depend on backfill ${needed}`, [
 					...where(name),
 					'needs',
@@ -524,7 +555,7 @@ function graph(stream: Stream, path: (string | number)[], ctx: ValidationContext
 			}
 		}
 		for (const input of operation.artifactInputs ?? []) {
-			if (!operationsOf.get(input.operation)?.outputs?.some(output => output.id === input.output)) {
+			if (!bindingOf(input.operation)?.outputs?.some(output => output.id === input.output)) {
 				issue(
 					ctx,
 					'unknown-reference',
@@ -534,7 +565,7 @@ function graph(stream: Stream, path: (string | number)[], ctx: ValidationContext
 			}
 		}
 		for (const needed of Object.keys(operation.needsJobs ?? {})) {
-			if (!operation.needs?.includes(needed) || operationsOf.get(needed)?.mode !== 'observe') {
+			if (!operation.needs?.includes(needed) || bindingOf(needed)?.mode !== observeMode) {
 				issue(ctx, 'unknown-reference', `needsJobs.${needed} must name an observed operation listed in needs`, [
 					...where(name),
 					'needsJobs',
@@ -543,7 +574,7 @@ function graph(stream: Stream, path: (string | number)[], ctx: ValidationContext
 			}
 		}
 		if (operation.refs && !approved(name)) {
-			issue(ctx, 'unknown-reference', 'Ref publication must run after the publishing workflow (promote)', [
+			issue(ctx, 'unknown-reference', 'Ref publication must run after the release workflow', [
 				...where(name),
 				'refs',
 			]);
@@ -558,10 +589,10 @@ export const configurationSchema = mapped(
 			extends: mutableArray(
 				Schema.String.check(matchesPattern(presetReferencePattern, { message: 'Invalid preset reference' })),
 			).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-			managers: mutableArray(Schema.Literals(managerNames)).pipe(
+			managers: mutableArray(managerNameSchema).pipe(
 				Schema.withDecodingDefault(Effect.succeed([...managerNames])),
 			),
-			streams: mutableRecord(identifier, streamSchema()).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+			streams: mutableRecord(streamNameSchema, streamSchema()).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
 			subscriptions: mutableArray(subscriptionSchema()).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 			winget: Schema.optional(winget),
 			actionsRevision: Schema.optional(Schema.String.check(matchesPattern(actionsRevisionPattern))).annotate({
@@ -569,7 +600,7 @@ export const configurationSchema = mapped(
 			}),
 		}),
 		(configuration, ctx) => {
-			for (const [name, stream] of Object.entries(configuration.streams)) graph(stream, ['streams', name], ctx);
+			for (const [name, stream] of streamEntries(configuration.streams)) graph(stream, ['streams', name], ctx);
 			const ids = new Set<string>();
 			configuration.subscriptions.forEach((subscription, index) => {
 				if (ids.has(subscription.id)) {
@@ -580,7 +611,7 @@ export const configurationSchema = mapped(
 				const stream = Object.hasOwn(configuration.streams, subscription.stream)
 					? configuration.streams[subscription.stream]
 					: undefined;
-				if (!stream || !Object.hasOwn(stream.workflows, subscription.operation)) {
+				if (!stream || !operations(stream).has(subscription.operation)) {
 					issue(ctx, 'unknown-reference', 'Subscription references an unknown operation', [
 						'subscriptions',
 						index,
@@ -601,10 +632,7 @@ export const configurationSchema = mapped(
 	}),
 	value => value,
 ).annotate({ title: 'Repository release automation' });
-export type ConfigurationInput = Encoded<typeof configurationSchema>;
 export type Configuration = Decoded<typeof configurationSchema>;
-
-export const configurationPath = '.github/beepboop.json';
 
 function codeOf(issue: ReturnType<typeof schemaIssues>[number]): DiagnosticCode {
 	if (issue.code !== 'custom') return 'invalid-configuration';

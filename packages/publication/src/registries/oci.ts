@@ -1,17 +1,20 @@
 import { Effect } from 'effect';
-import { fromPromise } from '@/kernel/errors/classify.ts';
+import { discoverers } from '@/discovery/domain/managers/builtins.ts';
+import { record } from '@/domain/parsing/schema-result.ts';
+import { fromPromise } from '@/domain/problems/classify.ts';
+import { sha256Hex } from '@/kernel/crypto/sha256.ts';
 import { responseBytes, responseJson } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
 import { platformFetch } from '@/kernel/http/fetcher.ts';
-import { sha256DigestPattern, sha256Hex } from '@/kernel/schema/ids.ts';
-import { record } from '@/kernel/schema/result.ts';
-import type { Publication } from '@/publication/publication.ts';
+import { sha256DigestPattern } from '@/kernel/schema/ids.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import type { CheckOutcome } from '@/publication/registries/outcome.ts';
 import { VerificationOutcome } from '@/publication/registries/outcome.ts';
+import type { Adapter } from '@/publication/registries/registry.ts';
 import { checkOutcomes, verificationFailure } from '@/publication/registries/verification.ts';
 
 /** Public distribution verification. Never forwards GitHub or vault credentials to registries. */
-export function verifyImage(publication: Publication, request: Fetcher = platformFetch): Effect.Effect<CheckOutcome> {
+function verifyImage(publication: Publication, request: Fetcher = platformFetch): Effect.Effect<CheckOutcome> {
 	const [, host, image] = publication.name.match(/^(ghcr\.io|docker\.io)\/([a-z0-9][a-z0-9._/-]*)$/) ?? [];
 	if (!image || image.includes('..') || !/^[\w][\w.-]{0,127}$/.test(publication.version)) {
 		return Effect.succeed(VerificationOutcome.Rejected({}));
@@ -54,10 +57,11 @@ export function verifyImage(publication: Publication, request: Fetcher = platfor
 		if (content.byteLength > 4 * 1024 * 1024) return result.rejected();
 		const hash = yield* fromPromise(() => sha256Hex(content.buffer));
 		if (digest !== `sha256:${hash}`) return result.rejected();
-		if (publication.channel) {
-			const channel = yield* verifyImage({ ...publication, version: publication.channel, channel: undefined }, request);
-			if (channel._tag !== 'Published') return { ...channel, url };
+		if (publication.distTag) {
+			const tagged = yield* verifyImage({ ...publication, version: publication.distTag, distTag: undefined }, request);
+			if (tagged._tag !== 'Published') return { ...tagged, url };
 		}
 		return result.published(digest);
 	}).pipe(Effect.orElseSucceed(() => result.failed(verificationFailure)));
 }
+export const ociManager = { ...discoverers.oci, verifyPublication: verifyImage } satisfies Adapter<'oci'>;

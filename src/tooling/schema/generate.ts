@@ -1,5 +1,5 @@
 import { Effect } from 'effect';
-import { attemptPromise, checkArguments, main } from '@/tooling/runtime';
+import { attemptPromise, checkArguments, main } from '@/tooling/runtime.ts';
 import {
 	assertCurrent,
 	assertTargetsCurrent,
@@ -7,7 +7,7 @@ import {
 	renderedTargetsSchema,
 	schemaPath,
 	targetsSchemaPath,
-} from '@/tooling/schema/render';
+} from '@/tooling/schema/render.ts';
 
 await main(Effect.gen(function*() {
 	const { values: { check } } = yield* checkArguments(false);

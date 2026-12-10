@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
-import { bundleRuntime, entrypoints } from '@/tooling/actions/runtime-bundle';
+import { bundleRuntime, entrypoints } from '@/tooling/actions/runtime-bundle.ts';
 
 const examples = join(import.meta.dir, '../../examples');
 const digest = (seed: string) => seed.repeat(64).slice(0, 64);

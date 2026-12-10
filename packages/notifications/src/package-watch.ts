@@ -1,145 +1,115 @@
 import { Clock, Effect } from 'effect';
-import type { WatchedRegistry } from '@/domain/catalog.ts';
+import { packageVersionChangedEvent } from '@/domain/automation-events.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
-import { recover } from '@/kernel/errors/classify.ts';
-import { decodeError } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
+import { recover } from '@/domain/problems/classify.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { WatchedPackageReference, WatchedRegistry } from '@/domain/watched-registries.ts';
+import { formatWatchedPackage } from '@/domain/watched-registries.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
-import { WatchedPackages } from '@/notifications/adapters/d1/watched-packages.ts';
-import type { Notifications } from '@/notifications/delivery.ts';
+import type { WatchedPackageStore } from '@/notifications/adapters/d1/watched-packages.ts';
 import { versionChanged } from '@/notifications/notification.ts';
-import type { WatchedPackage } from '@/notifications/watchlist.ts';
+import type { Notifications } from '@/notifications/notifications.ts';
+import type { WatchedPackage } from '@/notifications/watched-package.ts';
 import { watchlist } from '@/notifications/watchlist.ts';
-import type { Sql, SqlDatabase } from '@/persistence/d1/database';
-import { sql } from '@/persistence/d1/database';
 import { jsrLatest } from '@/publication/registries/jsr.ts';
 import { npmLatest } from '@/publication/registries/npm.ts';
 import type { LookupOutcome } from '@/publication/registries/outcome.ts';
 import { VerificationOutcome } from '@/publication/registries/outcome.ts';
 import type { AutomationEvent } from '@/release/domain/execution/types.ts';
 
-export interface PackageWatch extends WatchedPackage {
-	manual: boolean;
-	version?: string;
-	checkedAt?: number;
-	changedAt?: number;
-	error?: string;
-	awaitingRelease: boolean;
-}
-
 const lookups: Record<WatchedRegistry, (name: string, request: Fetcher) => Effect.Effect<LookupOutcome>> = {
 	npm: npmLatest,
 	jsr: jsrLatest,
 };
 
-function key(registry: WatchedRegistry, name: string): string {
-	return `${registry}:${name}`;
-}
-
-export function packageWatches(
-	db: SqlDatabase | Sql,
+export function watchedPackages(
+	store: WatchedPackageStore,
 	repositories: RepositoryRecord[],
-): Effect.Effect<PackageWatch[], DomainError> {
+): Effect.Effect<WatchedPackage[], DomainError> {
 	return Effect.gen(function*() {
-		const listed = new Map(watchlist(repositories).map(entry => [key(entry.registry, entry.name), entry]));
-		const rows = yield* new WatchedPackages(sql(db)).list();
-		const watches = new Map<string, PackageWatch>();
-		for (const row of rows) {
-			const entry = listed.get(key(row.registry, row.name));
-			if (!entry && row.manual !== 1) continue;
-			watches.set(key(row.registry, row.name), {
-				registry: row.registry,
-				name: row.name,
+		const listed = new Map(watchlist(repositories).map(entry => [formatWatchedPackage(entry), entry]));
+		const watches = new Map<string, WatchedPackage>();
+		for (const state of yield* store.list()) {
+			const entry = listed.get(formatWatchedPackage(state));
+			if (!entry && !state.manual) continue;
+			watches.set(formatWatchedPackage(state), {
+				...state,
 				publishers: entry?.publishers ?? [],
 				dependents: entry?.dependents ?? [],
-				manual: row.manual === 1,
-				...(row.version === null ? {} : { version: row.version }),
-				...(row.checked_at === null ? {} : { checkedAt: row.checked_at }),
-				...(row.changed_at === null ? {} : { changedAt: row.changed_at }),
-				...(row.error === null ? {} : { error: row.error }),
-				awaitingRelease: row.awaiting_release === 1,
 			});
 		}
 		for (const [id, entry] of listed) {
-			if (!watches.has(id)) watches.set(id, { ...entry, manual: false, awaitingRelease: false });
+			if (!watches.has(id)) {
+				watches.set(id, { ...entry, manual: false, release: { kind: 'unseen' }, lastCheck: { kind: 'never' } });
+			}
 		}
-		return [...watches.values()].sort((a, b) => key(a.registry, a.name).localeCompare(key(b.registry, b.name)));
+		return [...watches.values()].sort((a, b) => formatWatchedPackage(a).localeCompare(formatWatchedPackage(b)));
 	});
 }
 
 export function addWatch(
-	db: SqlDatabase | Sql,
-	notifications: Notifications,
-	registry: WatchedRegistry,
-	name: string,
+	store: WatchedPackageStore,
+	notifications: Pick<Notifications, 'subscribeNew'>,
+	reference: WatchedPackageReference,
 	manual: boolean,
 ): Effect.Effect<void, DomainError> {
 	return Effect.gen(function*() {
-		const clock = yield* Clock.Clock;
-
-		const watched = new WatchedPackages(sql(db));
-		const inserted = yield* watched.insert(registry, name, manual, clock.currentTimeMillisUnsafe());
+		const inserted = yield* store.insert(reference, manual, yield* Clock.currentTimeMillis);
 		if (inserted) {
-			yield* notifications.subscribeNew(registry, name);
+			yield* notifications.subscribeNew(reference);
 		} else if (manual) {
-			yield* watched.markManual(registry, name);
+			yield* store.markManual(reference);
 		}
 	});
 }
 
-export function removeManualWatch(
-	db: SqlDatabase | Sql,
-	registry: WatchedRegistry,
-	name: string,
+export function clearManualWatch(
+	store: WatchedPackageStore,
+	reference: WatchedPackageReference,
 ): Effect.Effect<void, DomainError> {
-	return new WatchedPackages(sql(db)).clearManual(registry, name);
+	return store.clearManual(reference);
 }
 
-export function packageEventId(registry: WatchedRegistry, name: string, version: string): string {
-	return `package:${registry}:${name}@${version}`;
+export function packageEventId(reference: WatchedPackageReference, version: string): string {
+	return `package:${formatWatchedPackage(reference)}@${version}`;
 }
 
 export function pollPackages(
-	db: SqlDatabase | Sql,
+	store: WatchedPackageStore,
 	repositories: RepositoryRecord[],
 	request: Fetcher,
 	emit: (event: AutomationEvent) => Effect.Effect<void, DomainError>,
-	notifications: Notifications,
+	notifications: Pick<Notifications, 'subscribeNew' | 'stage'>,
 ): Effect.Effect<void, DomainError> {
 	return Effect.gen(function*() {
-		const clock = yield* Clock.Clock;
-
-		const watched = new WatchedPackages(sql(db));
-		const now = clock.currentTimeMillisUnsafe();
-		for (const watch of yield* packageWatches(db, repositories)) {
-			yield* addWatch(db, notifications, watch.registry, watch.name, false);
+		const now = yield* Clock.currentTimeMillis;
+		for (const watch of yield* watchedPackages(store, repositories)) {
+			yield* addWatch(store, notifications, watch, false);
 			const latest = yield* lookups[watch.registry](watch.name, request).pipe(
 				recover(error => Effect.succeed(VerificationOutcome.LookupFailed({ url: '', reason: decodeError(error) }))),
 			);
 			if (latest._tag !== 'Published') {
-				yield* watched.unpublished(
-					watch.registry,
-					watch.name,
+				yield* store.unpublished(
+					watch,
 					now,
-					latest._tag === 'Missing' ? 'Not published' : latest.reason,
-					latest._tag === 'Missing',
+					latest._tag === 'Missing' ? { kind: 'missing' } : { kind: 'lookup-failed', reason: latest.reason },
 				);
 				continue;
 			}
-			const firstRelease = watch.version === undefined && watch.awaitingRelease;
-			if (firstRelease || (watch.version !== undefined && watch.version !== latest.version)) {
-				const id = packageEventId(watch.registry, watch.name, latest.version);
+			const previous = watch.release.kind === 'seen' ? watch.release.version : null;
+			const firstRelease = watch.release.kind === 'awaiting-first-release';
+			if (firstRelease || (previous !== null && previous !== latest.version)) {
+				const id = packageEventId(watch, latest.version);
 				yield* emit({
 					id,
-					source: key(watch.registry, watch.name),
-					event: 'package.version.changed',
+					source: formatWatchedPackage(watch),
+					event: packageVersionChangedEvent,
 					version: latest.version,
 				});
-				yield* notifications.stage(
-					versionChanged(id, watch.registry, watch.name, watch.version ?? null, latest.version),
-				);
+				yield* notifications.stage(versionChanged(id, watch, previous, latest.version));
 			}
-			yield* watched.published(watch.registry, watch.name, latest.version, now);
+			yield* store.published(watch, latest.version, now);
 		}
 	});
 }

@@ -1,6 +1,7 @@
 ---
 import RemoveForm from '@/components/RemoveForm.astro';
 import Time from '@/components/Time.astro';
+import { routes } from '@/contract/routes.ts';
 import type { ViewOf } from '@/server/loaders.ts';
 
 interface Props {
@@ -11,26 +12,26 @@ const { data } = Astro.props;
 <article>
 	<h2>
 		{data.keys.length
-			? 'Add a backup security key'
-			: 'Enroll your first security key'}
+			? 'Add a backup authenticator'
+			: 'Enroll your first authenticator'}
 	</h2>
 	<p>
 		{data.keys.length
-			? 'Touch an enrolled key to authorize adding another, then touch the new key when your browser asks.'
-			: 'Your signed-in administrator session can enroll the first key. Your browser will ask you to touch it.'}
+			? 'Touch an enrolled authenticator to authorize adding another, then touch the new authenticator when your browser asks.'
+			: 'Your signed-in administrator session can enroll the first authenticator. Your browser will ask you to touch it.'}
 	</p>
 	<form
 		data-action="key-enroll"
 		method="post"
-		action="/api/authenticators/options"
+		action={routes.authenticatorsOptions.path}
 		data-first={String(!data.keys.length)}
 		class="form-row"
 	>
 		<label>
-			Key name
+			Authenticator name
 			<input name="label" placeholder="Primary YubiKey" required>
 		</label>
-		<button class="primary">Enroll security key</button>
+		<button class="primary">Enroll authenticator</button>
 	</form>
 </article>
 {data.keys.map(key => (
@@ -39,19 +40,19 @@ const { data } = Astro.props;
 			<h2>{key.label}</h2>
 			<p>
 				{data.keys.length === 1
-					? 'Keep this key: at least one must remain enrolled.'
-					: 'Available to authorize secret and access changes.'}
+					? 'Keep this authenticator. At least one must remain enrolled.'
+					: 'Available to authorize credential and grant changes.'}
 			</p>
 		</div>
 		{data.keys.length > 1 && (
 			<RemoveForm
 				action="key-remove"
-				endpoint="/api/authenticators/remove"
+				endpoint={routes.authenticatorsRemove.path}
 				name="id"
 				value={key.id}
-				label={`Remove key ${key.label}`}
+				label={`Remove authenticator ${key.label}`}
 			>
-				Remove key
+				Remove authenticator
 			</RemoveForm>
 		)}
 	</article>
@@ -63,7 +64,7 @@ const { data } = Astro.props;
 			<form
 				data-action="cli-revoke-all"
 				method="post"
-				action="/api/cli-sessions/revoke-all"
+				action={routes.cliSessionsRevokeAll.path}
 			>
 				<button class="danger">Revoke all CLI logins</button>
 			</form>
@@ -75,12 +76,12 @@ const { data } = Astro.props;
 			{data.cliSessions.map(session => (
 				<li class="section-heading">
 					<span>
-						Signed in <Time value={session.created_at} />
+						Signed in <Time value={session.createdAt} />
 						<code>{session.id.slice(0, 12)}</code>
 					</span>
 					<RemoveForm
 						action="cli-revoke"
-						endpoint="/api/cli-sessions/revoke"
+						endpoint={routes.cliSessionsRevoke.path}
 						name="id"
 						value={session.id}
 						label={`Revoke CLI login ${session.id.slice(0, 12)}`}

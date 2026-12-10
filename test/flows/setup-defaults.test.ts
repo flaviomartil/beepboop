@@ -13,7 +13,10 @@ import { eachWorld, origin } from '@root/test/support/world.ts';
 import { Effect, Predicate } from 'effect';
 import type { HTMLFormElement } from 'happy-dom';
 import { Window } from 'happy-dom';
-import { app } from '@/cli/main';
+import { app } from '@/cli/main.ts';
+import { setupChoicesReadableCodec } from '@/domain/setup-choices-and-requests.ts';
+import { defaultStreamName } from '@/domain/stream-name.ts';
+import { safeDecode } from '@/kernel/schema/structs.ts';
 import {
 	choicesEditors,
 	choicesFields,
@@ -113,8 +116,10 @@ async function cliDefaults(repository: string): Promise<unknown> {
 	return sent.filter(entry => entry.source === 'cli').at(-1)?.choices;
 }
 
-function fields(choices: unknown): [string, unknown][] {
-	if (!Predicate.isObject(choices)) return [];
+function fields(sentChoices: unknown): [string, unknown][] {
+	const decoded = safeDecode(setupChoicesReadableCodec, sentChoices);
+	if (!decoded.success) return [];
+	const choices: Record<string, unknown> = { ...decoded.data };
 	const streams = Array.isArray(choices.streams) ? choices.streams.filter(Predicate.isObject) : [];
 	return [
 		...choicesFields.filter(field => field !== 'streams').map((field): [string, unknown] => [field, choices[field]]),
@@ -122,7 +127,7 @@ function fields(choices: unknown): [string, unknown][] {
 			streamFields.flatMap((field): [string, unknown][] => {
 				const value = stream[field];
 				const path = `${String(stream.name)}.${field}`;
-				if ((field !== 'prepare' && field !== 'promote') || !Predicate.isObject(value)) return [[path, value]];
+				if ((field !== 'prepare' && field !== 'release') || !Predicate.isObject(value)) return [[path, value]];
 				return workflowFields.map(entry => [`${path}.${entry}`, value[entry]]);
 			})
 		),
@@ -177,7 +182,7 @@ for (const [name, create] of repositories) {
 	});
 }
 
-test('the CLI and the dashboard keep a saved trigger handover of an automatic workflow', async () => {
+test('the CLI and the dashboard keep the saved existingTriggers of an automatic workflow', async () => {
 	const repository = world.github.create('octo/shipped', {
 		'package.json': '{"name":"shipped","version":"1.0.0"}',
 		'.github/workflows/ship.yml':
@@ -187,21 +192,21 @@ test('the CLI and the dashboard keep a saved trigger handover of an automatic wo
 	await discoverSetup(api, repository.name);
 	await applyChoices(api, repository.name, {
 		streams: [{
-			name: 'main',
+			name: defaultStreamName,
 			packages: ['pkg:npm/shipped'],
-			required: ['pkg:npm/shipped'],
-			versioning: 'workspace',
-			promote: {
+			mustPublish: ['pkg:npm/shipped'],
+			versionScope: 'one-for-stream',
+			release: {
 				file: 'ship.yml',
 				job: 'ship',
-				triggers: 'dispatchOnly',
+				existingTriggers: 'replace-with-dispatch',
 				commands: '',
 				publicationSteps: { 'pkg:npm/shipped': 'publish_existing' },
 			},
 		}],
 	});
 	await expectSameDefaults(repository.name);
-	expect(fields(sent.at(-1)?.choices)).toContainEqual(['main.promote.triggers', 'dispatchOnly']);
+	expect(fields(sent.at(-1)?.choices)).toContainEqual(['main.release.existingTriggers', 'replace-with-dispatch']);
 });
 
 test('the setup editors declare an editor for every setup choice field', () => {

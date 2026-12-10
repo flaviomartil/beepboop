@@ -1,7 +1,7 @@
 import { Effect } from 'effect';
-import { routes } from '@/contract/routes';
+import { routes } from '@/contract/routes.ts';
 import type { Encoded } from '@/kernel/schema/structs.ts';
-import { api } from '@/ui/browser/api';
+import { api } from '@/ui/browser/api.ts';
 
 export function submitRelease(request: Encoded<typeof routes.releasesPlan.request>) {
 	return Effect.gen(function*() {

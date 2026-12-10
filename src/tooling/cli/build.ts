@@ -2,8 +2,8 @@ import { chmod } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Effect } from 'effect';
 import { build } from 'tsdown';
-import { generatedJsr, packageManifest } from '@/tooling/cli/manifest';
-import { attemptPromise, main, parse, readJson } from '@/tooling/runtime';
+import { generatedJsr, packageManifest } from '@/tooling/cli/manifest.ts';
+import { attemptPromise, main, parse, readJson } from '@/tooling/runtime.ts';
 
 const root = resolve(import.meta.dir, '../../..');
 const directory = resolve(root, 'packages/cli');

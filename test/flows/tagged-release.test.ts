@@ -2,14 +2,22 @@ import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { begin, commitAll, materialize, runAction, runIdentity, runRuntime } from '@root/test/support/actions.ts';
+import {
+	begin,
+	commitAll,
+	configuredOperationNamed,
+	materialize,
+	runAction,
+	runIdentity,
+	runRuntime,
+} from '@root/test/support/actions.ts';
 import type { Repository } from '@root/test/support/github.ts';
 import { botId, filesAt, ownerId } from '@root/test/support/github.ts';
 import { bearer, text } from '@root/test/support/http.ts';
 import { cargoMetadata, crateChecksum, crateListing, packCrate, publishWith } from '@root/test/support/ledger.ts';
 import { one } from '@root/test/support/lists.ts';
 import { crateResponse, pypiResponse } from '@root/test/support/registries.ts';
-import { approvePromotion, executions, prepareRelease } from '@root/test/support/releases.ts';
+import { approveRelease, executions, prepareRelease } from '@root/test/support/releases.ts';
 import {
 	crateMetadata,
 	licenseText,
@@ -18,10 +26,12 @@ import {
 	pythonMetadata,
 } from '@root/test/support/repositories.ts';
 import { applySetup, discoverSetup, previewSetup } from '@root/test/support/setup.ts';
+import { streamName } from '@root/test/support/streams.ts';
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect, Schema, Struct } from 'effect';
 import { parse } from 'yaml';
+import { initialSetupBranch } from '@/domain/setup-branches.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,
@@ -36,7 +46,7 @@ import {
 	strictStruct,
 	withValidation,
 } from '@/kernel/schema/structs.ts';
-import { decodeExecutionV1 } from '@/release/domain/execution/codec-v1.ts';
+import { decodeExecutionV1 } from '@/release/adapters/codecs/execution-v1.ts';
 import { ledgerCommand } from '@/setup/editing/commands.ts';
 import { setupOptions } from '@/setup/options.ts';
 import { streamSummary } from '@/setup/summary.ts';
@@ -205,38 +215,38 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 	expect(stream.prepare).toEqual({
 		file: 'prepare-release.yml',
 		job: 'prepare',
-		triggers: 'review',
+		existingTriggers: 'keep-and-report',
 		commands: 'cargo update --workspace\ncargo test --workspace --locked',
 		publicationSteps: {},
 	});
-	expect(stream.promote).toEqual({
+	expect(stream.release).toEqual({
 		file: 'release-lint.yml',
-		job: 'promote',
-		triggers: 'review',
+		job: 'release',
+		existingTriggers: 'keep-and-report',
 		commands: '',
 		publicationSteps: {},
 		tagPrefix: 'lint-v',
 	});
 	expect(stream.observe).toEqual([{
-		name: 'release',
+		name: 'observe-release',
 		file: 'release.yml',
 		ref: 'refs/tags/lint-v*',
 		publications: ['pkg:npm/%40octo/lint', 'pkg:pypi/lint-py', 'pkg:github/octo/lint'],
-		needs: ['promote'],
+		needs: ['release'],
 	}]);
 	expect(stream.operations).toEqual([{
-		name: 'crates',
+		name: configuredOperationNamed('crates'),
 		file: 'publish-crates.yml',
-		triggers: 'review',
+		existingTriggers: 'keep-and-report',
 		commands: ledgerCommand,
 		publicationSteps: {},
 		credentials: { CARGO_REGISTRY_TOKEN: 'crates-io' },
-		needs: ['release'],
+		needs: ['observe-release'],
 		publications: ['pkg:cargo/lint-core', 'pkg:cargo/lint'],
 	}]);
 	const module = 'pkg:golang/github.com/octo/lint/go', github = 'pkg:github/octo/lint';
 	const registries = ['pkg:npm/%40octo/lint', 'pkg:pypi/lint-py', github];
-	expect(stream.needs).toEqual({
+	expect(stream.publicationNeeds).toEqual({
 		'pkg:npm/%40octo/lint': [module],
 		'pkg:pypi/lint-py': [module],
 		[github]: [module],
@@ -248,18 +258,18 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 			streams: mutableRecord(
 				Schema.String,
 				looseStruct({
-					needs: mutableRecord(Schema.String, mutableArray(Schema.String)),
-					promote: looseStruct({ workflow: looseStruct({ publications: mutableArray(Schema.String) }) }),
+					publicationNeeds: mutableRecord(Schema.String, mutableArray(Schema.String)),
+					release: looseStruct({ workflow: looseStruct({ publications: mutableArray(Schema.String) }) }),
 					workflows: mutableRecord(Schema.String, looseStruct({ needs: Schema.optional(mutableArray(Schema.String)) })),
 				}),
 			),
 		}),
 		JSON.parse(plan.edits.find(edit => edit.path === '.github/beepboop.json')?.after ?? '{}'),
 	);
-	expect(configured.streams[stream.name]?.needs).toEqual(stream.needs);
-	expect(configured.streams[stream.name]?.promote.workflow.publications).toEqual([module]);
-	expect(configured.streams[stream.name]?.workflows.release?.needs).toEqual(['promote']);
-	expect(configured.streams[stream.name]?.workflows.crates?.needs).toEqual(['release']);
+	expect(configured.streams[stream.name]?.publicationNeeds).toEqual(stream.publicationNeeds);
+	expect(configured.streams[stream.name]?.release.workflow.publications).toEqual([module]);
+	expect(configured.streams[stream.name]?.workflows['observe-release']?.needs).toEqual(['release']);
+	expect(configured.streams[stream.name]?.workflows.crates?.needs).toEqual(['observe-release']);
 	const stepIds = (file: string, job: string) =>
 		decodeSync(
 			mutableStruct({
@@ -271,7 +281,7 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 			parse(plan.edits.find(edit => edit.path === `.github/workflows/${file}`)?.after ?? ''),
 		)
 			.jobs[job]?.steps.flatMap(step => step.id?.startsWith('beepboop_') ? [step.id] : []);
-	expect(stepIds('release-lint.yml', 'promote')).toEqual(['beepboop_token', 'beepboop_refs']);
+	expect(stepIds('release-lint.yml', 'release')).toEqual(['beepboop_token', 'beepboop_refs']);
 	expect(stepIds('publish-crates.yml', 'crates')).toEqual(['beepboop_publish']);
 	const source = (file: string) => plan.edits.find(edit => edit.path === `.github/workflows/${file}`)?.after ?? '';
 	expect(
@@ -279,11 +289,13 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 			decodeSync(mutableStruct({ name: Schema.String }), parse(source(file))).name
 		),
 	)
-		.toEqual(['Publish lint', 'Publish lint crates']);
+		.toEqual(['Release lint', 'Publish lint crates']);
 	expect(source('publish-crates.yml')).toContain(
 		`        uses: kjanat/beepboop/actions/publish@v1\n        with:\n          execution-id: \${{ steps.beepboop.outputs.execution-id }}\n          credentials: '{"CARGO_REGISTRY_TOKEN":"crates-io"}'\n`,
 	);
 	expect(source('publish-crates.yml')).not.toContain('actions/report');
+	expect(source('release-lint.yml')).toContain("fromJSON(steps.beepboop_token.outputs.git-identity || '{}')");
+	expect(source('release-lint.yml')).not.toContain('outputs.gitId');
 	const applied = await applySetup(api, repository.name, plan, plan.choices);
 	expect(applied.status).toBe(200);
 	const setup = world.github.merge(repository, 1);
@@ -314,7 +326,7 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 		writeFileSync(environment, '');
 		mkdirSync(runner);
 		await runRuntime('prepare', {
-			RELEASE_CONTEXT: context,
+			EXECUTION_CONTEXT: context,
 			PREPARATION_MODE: 'apply',
 			GITHUB_WORKSPACE: checkout.dir,
 		});
@@ -322,7 +334,7 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 		expect(readFileSync(join(checkout.dir, 'bindings/js/package.json'), 'utf8')).toContain('"version": "1.1.0"');
 		expect(readFileSync(join(checkout.dir, 'bindings/python/pyproject.toml'), 'utf8')).toContain('version = "1.1.0"');
 		await runRuntime('prepare', {
-			RELEASE_CONTEXT: context,
+			EXECUTION_CONTEXT: context,
 			PREPARATION_MODE: 'submit',
 			GITHUB_WORKSPACE: checkout.dir,
 			GITHUB_ENV: environment,
@@ -335,15 +347,15 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 		prepareRun.conclusion = 'success';
 		await completed(repository, prepareRun, 'workflow_dispatch');
 
-		const pull = one(repository.pulls.filter(entry => entry.state === 'open'), 'preparation pull request');
+		const pull = one(repository.pulls.filter(entry => entry.state === 'open'), 'version PR');
 		const released = commitAll(checkout.dir, 'Release 1.1.0');
 		const merged = world.github.merge(repository, pull.number);
 		world.github.relabel(repository, merged.sha, released);
 		passChecks(repository, released);
 		expect((await world.push(repository)).status).toBe(202);
 		await world.wait(1_000);
-		const { promotion, approved } = await approvePromotion(api, released);
-		expect(promotion.state).toBe('awaiting-approval');
+		const { releaseExecution, approved } = await approveRelease(api, released);
+		expect(releaseExecution.state).toBe('awaiting-approval');
 		expect(text(approved.body, 'state')).toBe('ready');
 		await world.wait(16_000);
 
@@ -353,17 +365,17 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 		};
 		const outcome = (state: string) => ({ outcome: state, required: true, version: '1.1.0' });
 		const tags = runOf('release-lint.yml');
-		await begin(world, tags.identity, promotion.id, stream.name, 'promote');
-		const planned = await runAction(world, 'refs-plan', tags.identity, { EXECUTION_ID: promotion.id });
+		await begin(world, tags.identity, releaseExecution.id, stream.name, 'release');
+		const planned = await runAction(world, 'refs-plan', tags.identity, { EXECUTION_ID: releaseExecution.id });
 		const changes = decodeSync(refPlan, JSON.parse(planned.outputs.result ?? '')).changes;
 		expect(changes.map(change => change.name)).toEqual(['lint-v1.1.0', 'go/v1.1.0']);
 		for (const [index, change] of changes.entries()) {
 			world.github.recordTag(repository, change.name, String(index + 1).repeat(40), change.commit, true);
 		}
-		await runAction(world, 'refs-complete', tags.identity, { EXECUTION_ID: promotion.id });
+		await runAction(world, 'refs-complete', tags.identity, { EXECUTION_ID: releaseExecution.id });
 		published.set('go@v1.1.0', 'module');
 		await runAction(world, 'report', tags.identity, {
-			EXECUTION_ID: promotion.id,
+			EXECUTION_ID: releaseExecution.id,
 			PUBLICATIONS: JSON.stringify([
 				{ id: module, manager: 'go', name: 'github.com/octo/lint/go', ...outcome('succeeded') },
 			]),
@@ -408,7 +420,13 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 		);
 		expect(crateExecution.version).toBe('1.1.0');
 		expect(crateExecution.sourceSha).toBe(released);
-		const crateRun = await begin(world, crates.identity, crateExecution.id, stream.name, 'crates');
+		const crateRun = await begin(
+			world,
+			crates.identity,
+			crateExecution.id,
+			stream.name,
+			configuredOperationNamed('crates'),
+		);
 		expect(crateRun.outputs['publication-url']).toBe('');
 		expect(JSON.parse(crateRun.outputs['publication-urls'] ?? '')).toEqual({
 			'pkg:cargo/lint-core': 'https://crates.io/crates/lint-core/1.1.0',
@@ -451,14 +469,14 @@ test('one approval pushes the tags, then the tag workflow publishes, then the cr
 					publication => [publication.id, publication.version, publication.outcome],
 				)
 			).sort();
-		expect(journaled.map(entry => [entry.operation, entry.state]).sort()).toEqual([
+		expect(journaled.map(entry => [entry.operation, entry.state]).sort()).toEqual<string[][]>([
 			['crates', 'succeeded'],
+			['observe-release', 'succeeded'],
 			['prepare', 'succeeded'],
-			['promote', 'succeeded'],
 			['release', 'succeeded'],
 		]);
-		expect(outcomes('promote')).toEqual([[module, '1.1.0', 'succeeded']]);
-		expect(outcomes('release')).toEqual([
+		expect(outcomes('release')).toEqual([[module, '1.1.0', 'succeeded']]);
+		expect(outcomes('observe-release')).toEqual([
 			['pkg:github/octo/lint', 'lint-v1.1.0', 'succeeded'],
 			['pkg:npm/%40octo/lint', '1.1.0', 'succeeded'],
 			['pkg:pypi/lint-py', '1.1.0', 'succeeded'],
@@ -482,22 +500,28 @@ test('a Go module with its own released tags becomes its own stream', async () =
 	expect(plan.blockers).toEqual([]);
 	expect(plan.choices.streams.map(stream => [stream.name, stream.packages.filter(id => id.startsWith('pkg:golang/'))]))
 		.toEqual([
-			['lint', ['pkg:golang/github.com/octo/lint/go']],
-			['sdk', ['pkg:golang/github.com/octo/lint/sdk']],
+			[streamName('lint'), ['pkg:golang/github.com/octo/lint/go']],
+			[streamName('sdk'), ['pkg:golang/github.com/octo/lint/sdk']],
 		]);
 	expect(plan.choices.streams[1]).toEqual({
-		name: 'sdk',
+		name: streamName('sdk'),
 		packages: ['pkg:golang/github.com/octo/lint/sdk'],
-		versioning: 'workspace',
-		required: ['pkg:golang/github.com/octo/lint/sdk'],
+		versionScope: 'one-for-stream',
+		mustPublish: ['pkg:golang/github.com/octo/lint/sdk'],
 		versionSource: { kind: 'tags', prefix: 'sdk/v' },
 		prepare: {
 			file: 'prepare-sdk.yml',
-			triggers: 'review',
+			existingTriggers: 'keep-and-report',
 			commands: "(cd 'sdk' && go mod tidy -diff)",
 			publicationSteps: {},
 		},
-		promote: { file: 'release-sdk.yml', triggers: 'review', commands: '', publicationSteps: {}, tagPrefix: 'sdk/v' },
+		release: {
+			file: 'release-sdk.yml',
+			existingTriggers: 'keep-and-report',
+			commands: '',
+			publicationSteps: {},
+			tagPrefix: 'sdk/v',
+		},
 	});
 	expect(plan.edits.map(edit => edit.path)).toEqual(expect.arrayContaining([
 		'.github/workflows/prepare-sdk.yml',
@@ -507,6 +531,18 @@ test('a Go module with its own released tags becomes its own stream', async () =
 		setupOptions(plan).flatMap(option => option.kind === 'package' && option.stream === stream ? [option.package] : []);
 	expect(offered('sdk')).toEqual(['pkg:golang/github.com/octo/lint/sdk']);
 	expect(offered('lint')).not.toContain('pkg:golang/github.com/octo/lint/sdk');
+});
+
+test('a Go module stream whose tag names an existing stream takes the next free name', async () => {
+	const repository = lintRepository();
+	world.github.push(repository, { 'lint/go.mod': 'module github.com/octo/lint/lint\n\ngo 1.26\n' }, 'Add a module');
+	repository.refs.set('tags/lint/v0.3.0', world.github.head(repository));
+	const plan = await previewSetup(bearer(world, await world.cliSession()), repository.name);
+	expect(plan.choices.streams.map(stream => [stream.name, stream.packages.filter(id => id.startsWith('pkg:golang/'))]))
+		.toEqual([
+			[streamName('lint'), ['pkg:golang/github.com/octo/lint/go']],
+			[streamName('lint-2'), ['pkg:golang/github.com/octo/lint/lint']],
+		]);
 });
 
 test('a released Go module that tracks the stream tags is proposed as a companion and changed only on request', async () => {
@@ -557,7 +593,7 @@ test('a released Go module that tracks the stream tags is proposed as a companio
 	);
 });
 
-async function mergedSetup(tamper: boolean, login = 'octo') {
+async function mergedSetup(tamper: boolean, login = 'octo', headRef = initialSetupBranch) {
 	const repository = lintRepository();
 	const api = bearer(world, await world.cliSession());
 	const plan = await discoverSetup(api, repository.name);
@@ -588,7 +624,7 @@ async function mergedSetup(tamper: boolean, login = 'octo') {
 				'.github/workflows/publish-crates.yml': 'on: workflow_dispatch\njobs: {}\n',
 			},
 			'Change the crates workflow',
-			'automation/onboarding',
+			initialSetupBranch,
 		);
 	}
 	const merged = world.github.merge(repository, 1);
@@ -600,7 +636,7 @@ async function mergedSetup(tamper: boolean, login = 'octo') {
 			merge_commit_sha: merged.sha,
 			user: { id: botId },
 			merged_by: { id: ownerId, login },
-			head: { ref: 'automation/onboarding', repo: { id: repository.id } },
+			head: { ref: headRef, repo: { id: repository.id } },
 			base: { repo: { id: repository.id } },
 		},
 		repository: { id: repository.id, full_name: repository.name, owner: { id: ownerId } },
@@ -629,6 +665,10 @@ test('a setup PR whose generated files changed before the merge grants nothing',
 	expect(await mergedSetup(true)).toEqual([]);
 });
 
+test('a merged pull request from a branch outside setup grants nothing', async () => {
+	expect(await mergedSetup(false, 'octo', 'feature/widget')).toEqual([]);
+});
+
 test('an uncustomized setup PR follows the current proposal when the default branch changes', async () => {
 	const repository = lintRepository();
 	const api = bearer(world, await world.cliSession());
@@ -640,7 +680,7 @@ test('an uncustomized setup PR follows the current proposal when the default bra
 	await world.wait(5_000);
 	const configured = decodeSync(
 		mutableStruct({ streams: mutableRecord(Schema.String, mutableStruct({ packages: mutableArray(Schema.String) })) }),
-		JSON.parse(world.github.file(repository, '.github/beepboop.json', 'automation/onboarding') ?? '{}'),
+		JSON.parse(world.github.file(repository, '.github/beepboop.json', initialSetupBranch) ?? '{}'),
 	);
 	expect(configured.streams.lint?.packages).toContain('pkg:golang/github.com/octo/lint/sdk');
 	expect(repository.pulls).toHaveLength(1);
@@ -663,18 +703,18 @@ async function stagedRelease() {
 	const [stream] = plan.choices.streams;
 	if (!stream) throw new Error('No proposed stream');
 	expect(stream.operations?.map(entry => [entry.name, entry.needs, entry.needsJobs])).toEqual([
-		['crates', ['release'], { release: ['plan', 'build', 'assemble'] }],
+		[configuredOperationNamed('crates'), ['observe-release'], { 'observe-release': ['plan', 'build', 'assemble'] }],
 	]);
 	expect(streamSummary(stream, plan)).toContain(
 		'After the plan, build and assemble jobs of release.yml succeed, publish-crates.yml (new) publishes lint-core and lint to crates.io.',
 	);
 	const module = 'pkg:golang/github.com/octo/lint/go';
-	expect(stream.needs?.['pkg:cargo/lint-core']).toEqual([module]);
-	expect(stream.needs?.['pkg:cargo/lint']).toEqual([module, 'pkg:cargo/lint-core']);
+	expect(stream.publicationNeeds?.['pkg:cargo/lint-core']).toEqual([module]);
+	expect(stream.publicationNeeds?.['pkg:cargo/lint']).toEqual([module, 'pkg:cargo/lint-core']);
 	const applied = await applySetup(api, repository.name, plan, plan.choices);
 	expect(applied.status).toBe(200);
 	expect(one(repository.pulls, 'setup pull request').body).toContain(
-		'  - After jobs `plan`, `build`, `assemble` of `release`: `publish-crates.yml`',
+		'  - After jobs `plan`, `build`, `assemble` of `observe-release`: `publish-crates.yml`',
 	);
 	const merged = world.github.merge(repository, 1);
 	passChecks(repository, merged.sha);
@@ -689,8 +729,8 @@ async function stagedRelease() {
 		JSON.parse(world.github.file(repository, '.github/beepboop.json') ?? '{}'),
 	);
 	expect(configured.streams[stream.name]?.workflows.crates).toMatchObject({
-		needs: ['release'],
-		needsJobs: { release: ['plan', 'build', 'assemble'] },
+		needs: ['observe-release'],
+		needsJobs: { 'observe-release': ['plan', 'build', 'assemble'] },
 	});
 	repository.refs.set('tags/lint-v1.0.0', merged.sha);
 	const run: Repository['runs'][number] = {
@@ -717,9 +757,9 @@ async function stagedRelease() {
 	await notify('in_progress');
 	await world.wait(2_000);
 	const crateRuns = () => repository.runs.filter(entry => entry.path === '.github/workflows/publish-crates.yml');
-	const unpromoted = async () => (await executions(api)).filter(entry => entry.operation !== 'promote');
+	const unreleasedRuns = async () => (await executions(api)).filter(entry => entry.operation !== 'release');
 	expect(crateRuns()).toEqual([]);
-	return { repository, run, notify, crateRuns, executions: unpromoted };
+	return { repository, run, notify, crateRuns, executions: unreleasedRuns };
 }
 
 test('the crates start once the build jobs pass while npm still runs', async () => {
@@ -749,9 +789,9 @@ test('the crates start once the build jobs pass while npm still runs', async () 
 	await notify('completed');
 	await world.wait(16_000);
 	expect(crateRuns()).toHaveLength(1);
-	expect((await executions()).map(entry => [entry.operation, entry.state]).sort()).toEqual([
+	expect((await executions()).map(entry => [entry.operation, entry.state]).sort()).toEqual<string[][]>([
 		['crates', 'running'],
-		['release', 'failed'],
+		['observe-release', 'failed'],
 	]);
 }, 60_000);
 
@@ -771,7 +811,9 @@ test('the crates never start when a build job fails', async () => {
 	await notify('completed');
 	await world.wait(16_000);
 	expect(crateRuns()).toEqual([]);
-	expect((await executions()).map(entry => [entry.operation, entry.state])).toEqual([['release', 'failed']]);
+	expect((await executions()).map(entry => [entry.operation, entry.state])).toEqual<string[][]>([
+		['observe-release', 'failed'],
+	]);
 }, 60_000);
 
 test('a completed run starts the crates when its build jobs passed, after tracking gave up', async () => {
@@ -797,9 +839,9 @@ test('a completed run starts the crates when its build jobs passed, after tracki
 	await notify('completed');
 	await world.wait(32_000);
 	expect(crateRuns()).toHaveLength(1);
-	expect((await executions()).map(entry => [entry.operation, entry.state]).sort()).toEqual([
+	expect((await executions()).map(entry => [entry.operation, entry.state]).sort()).toEqual<string[][]>([
 		['crates', 'running'],
-		['release', 'failed'],
+		['observe-release', 'failed'],
 	]);
 }, 60_000);
 
@@ -869,7 +911,7 @@ for (const scenario of ['observed', 'unobserved', 'renamed'] as const) {
 			]);
 			await world.wait(16_000);
 			const listed = await executions(api);
-			expect(listed.filter(entry => entry.operation === 'promote')).toEqual([]);
+			expect(listed.filter(entry => entry.operation === 'release')).toEqual([]);
 			if (!observed) {
 				expect(listed).toEqual([]);
 				return;
@@ -885,7 +927,7 @@ for (const scenario of ['observed', 'unobserved', 'renamed'] as const) {
 				runIdentity(repository, dispatched, 'publish-crates.yml'),
 				crates.id,
 				'lint',
-				'crates',
+				configuredOperationNamed('crates'),
 			);
 			expect(JSON.parse(begun.outputs.context ?? '{}')).toMatchObject({ sourceSha: tagged, version: '1.0.0' });
 			expect((await api('/api/repositories/discover', { repository: repository.name })).status).toBe(200);
@@ -931,7 +973,7 @@ for (const rewritten of [false, true]) {
 					runIdentity(repository, dispatched, 'publish-crates.yml'),
 					crates.id,
 					'lint',
-					'crates',
+					configuredOperationNamed('crates'),
 				);
 				expect(JSON.parse(begun.outputs.context ?? '{}')).toMatchObject({ sourceSha: run.headSha });
 				expect(one((await executions()).filter(entry => entry.operation === 'crates'), 'crates execution').state)

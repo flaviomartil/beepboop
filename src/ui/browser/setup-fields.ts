@@ -2,8 +2,17 @@ import type { Schema } from 'effect';
 import { Result } from 'effect';
 import type { BinaryBuild, BinaryRelease, BinaryTarget } from '@/domain/binary-platforms.ts';
 import { binaryTargets, leftOut } from '@/domain/binary-platforms.ts';
-import { existingTriggersNames, existingTriggersQuestion, existingTriggersSentences } from '@/domain/setup-terms.ts';
-import { setupWorkflow } from '@/domain/workflow-setup.ts';
+import type { ReservedOperation } from '@/domain/release-operation.ts';
+import { prepareOperation } from '@/domain/release-operation.ts';
+import type { SetupPlan } from '@/domain/setup-plan.ts';
+import {
+	defaultExistingTriggers,
+	existingTriggersChoices,
+	existingTriggersQuestion,
+	existingTriggersSentences,
+} from '@/domain/setup-terms.ts';
+import { parseStreamName } from '@/domain/stream-name.ts';
+import { generatedWorkflow } from '@/domain/workflow-setup.ts';
 import { safeDecode, schemaIssues } from '@/kernel/schema/structs.ts';
 import type { Selection } from '@/setup/editing/commands.ts';
 import { preparationReasons, suggestedCommands, suggestedWorkflowFile } from '@/setup/editing/commands.ts';
@@ -12,18 +21,25 @@ import {
 	binaryLabel,
 	binaryTargetDefaults,
 	binaryTicked,
-	defaultTriggers,
+	defaultExistingTriggersFor,
 	distributionCommands,
+	existingTriggersChoicesFor,
 	generatedJob,
 	inferredJob,
 	keptDistributionCommands,
 	offeredBinaries,
 	publicationStepDefault,
-	triggerChoices,
 } from '@/setup/editing/rules.ts';
-import type { SetupPlan, SetupWorkflow } from '@/setup/types.ts';
-import { triggerHandovers } from '@/setup/types.ts';
-import { node, Refused } from '@/ui/browser/dom';
+import {
+	existingWorkflowFile,
+	generatedWorkflowFile,
+	preparationJobInReleaseWorkflow,
+	versionPrWithoutPreparationJob,
+	workflowSourceChoiceValue,
+	workflowSourceOfChoiceValue,
+} from '@/setup/editing/workflow-source.ts';
+import type { SetupWorkflow } from '@/setup/types.ts';
+import { node, Refused } from '@/ui/browser/dom.ts';
 
 export const element = node;
 export function hint(parent: HTMLElement, message: string) {
@@ -155,35 +171,56 @@ export interface WorkflowEditor {
 }
 export function workflow(
 	parent: HTMLElement,
-	role: 'prepare' | 'promote',
+	role: ReservedOperation,
 	plan: SetupPlan,
 	selection: () => Selection,
 	initial?: SetupWorkflow,
 	publication?: WorkflowEditor,
 ): WorkflowEditor {
-	const preparing = role === 'prepare';
+	const preparing = role === prepareOperation;
 	const box = element('fieldset');
 	box.dataset.workflowRole = role;
 	box.dataset.field = role;
-	box.append(element('legend', preparing ? 'Prepare the release PR' : 'Publish packages'));
+	box.append(element('legend', preparing ? 'Prepare the version PR' : 'Publish packages'));
 	hint(
 		box,
 		preparing
-			? 'Preparation updates version files before publication. The release PR is reviewed and merged before anything is published.'
+			? 'Preparation updates version files before publication. The version PR is reviewed and merged before anything is published.'
 			: 'Choose where publishing runs. Beepboop will propose the workflow and configuration in a PR for you to review.',
 	);
 	const known = initial && plan.workflows.find(w => w.file === initial.file);
 	const pairedInitially = preparing && initial && initial.file === publication?.file();
-	const file = select(box, preparing ? 'How should release changes be prepared?' : 'Publishing workflow', [
-		...(preparing
-			? [
-				['', 'Beepboop opens the version PR (no preparation job)'],
-				['same', 'Add a preparation job to the publishing workflow'],
-			] as [string, string][]
-			: []),
-		['new', preparing ? 'Create a separate preparation workflow' : 'Create a release workflow'],
-		...plan.workflows.map((w): [string, string] => [w.file, w.file]),
-	], pairedInitially ? 'same' : known ? initial.file : initial ? 'new' : preparing ? '' : 'new');
+	const preparationChoices: [string, string][] = [
+		[
+			workflowSourceChoiceValue(versionPrWithoutPreparationJob),
+			'Beepboop opens the version PR (no preparation job)',
+		],
+		[workflowSourceChoiceValue(preparationJobInReleaseWorkflow), 'Add a preparation job to the release workflow'],
+	];
+	const initialSource = pairedInitially
+		? preparationJobInReleaseWorkflow
+		: known
+		? existingWorkflowFile(initial.file)
+		: initial || !preparing
+		? generatedWorkflowFile
+		: versionPrWithoutPreparationJob;
+	const file = select(box, preparing ? 'How should release changes be prepared?' : 'Release workflow', [
+		...(preparing ? preparationChoices : []),
+		[
+			workflowSourceChoiceValue(generatedWorkflowFile),
+			preparing ? 'Create a separate preparation workflow' : 'Create a release workflow',
+		],
+		...plan.workflows.map((w): [string, string] => [workflowSourceChoiceValue(existingWorkflowFile(w.file)), w.file]),
+	], workflowSourceChoiceValue(initialSource));
+	const source = () => workflowSourceOfChoiceValue(file.value);
+	const existingFile = () => {
+		const chosen = source();
+		return chosen.kind === 'existing-workflow-file' ? chosen.file : undefined;
+	};
+	const existingEvidence = () => {
+		const chosen = existingFile();
+		return chosen === undefined ? undefined : plan.workflows.find(w => w.file === chosen);
+	};
 	file.dataset.field = 'file';
 	let modeEdited = !!initial, filenameEdited = !!initial && !known;
 	const explanation = hint(box, '');
@@ -205,16 +242,16 @@ export function workflow(
 	const jobOverride = element('details');
 	jobOverride.append(element('summary', 'Choose a different job (optional)'));
 	controls.append(jobOverride);
-	const triggers = select(
+	const existingTriggers = select(
 		controls,
 		`existingTriggers: ${existingTriggersQuestion}`,
-		triggerChoices(initial?.triggers ?? 'review').map((
+		existingTriggersChoicesFor(initial?.existingTriggers ?? defaultExistingTriggers).map((
 			value,
-		): [string, string] => [value, `${existingTriggersNames[value]}: ${existingTriggersSentences[value]}`]),
-		'review',
+		): [string, string] => [value, `${value}: ${existingTriggersSentences[value]}`]),
+		defaultExistingTriggers,
 	);
-	let triggersEdited = false;
-	triggers.dataset.field = 'triggers';
+	let existingTriggersEdited = false;
+	existingTriggers.dataset.field = 'existingTriggers';
 	const triggerHelp = hint(
 		controls,
 		'Replacing triggers stops this workflow from running automatically on pushes or tags. Preview shows the exact changes.',
@@ -262,12 +299,24 @@ export function workflow(
 	let mappingControls = new Map<string, HTMLSelectElement>();
 	parent.append(box);
 	const editor: WorkflowEditor = {
-		file: () => file.value === 'same' ? publication?.file() ?? '' : file.value === 'new' ? filename.value : file.value,
-		isNew: () => file.value === 'new',
+		file: () => {
+			const chosen = source();
+			switch (chosen.kind) {
+				case 'version-pr-without-preparation-job':
+					return '';
+				case 'preparation-job-in-release-workflow':
+					return publication?.file() ?? '';
+				case 'generated-workflow-file':
+					return filename.value;
+				case 'existing-workflow-file':
+					return chosen.file;
+			}
+		},
+		isNew: () => source().kind === 'generated-workflow-file',
 		refresh: () => {},
 		read: () => {
-			if (preparing && !file.value) return Result.succeed(undefined);
-			if (file.value !== 'new' && file.value !== 'same' && !job.value) {
+			if (preparing && source().kind === 'version-pr-without-preparation-job') return Result.succeed(undefined);
+			if (source().kind === 'existing-workflow-file' && !job.value) {
 				return Result.fail(new Refused({ message: 'Choose which job to use in this workflow.' }));
 			}
 			if (commands.required && !commands.value.trim()) {
@@ -284,10 +333,12 @@ export function workflow(
 				const kept = initial?.file === editor.file() ? initial : undefined;
 				const secrets = yield* credentials.read();
 				const built = binaries ? yield* binaries.read() : undefined;
-				const parsed = safeDecode(setupWorkflow, {
+				const parsed = safeDecode(generatedWorkflow, {
 					file: editor.file(),
 					job: chosen,
-					triggers: triggers.disabled ? 'review' : triggerHandovers.find(value => value === triggers.value) ?? 'review',
+					existingTriggers: existingTriggers.disabled
+						? defaultExistingTriggers
+						: existingTriggersChoices.find(value => value === existingTriggers.value) ?? defaultExistingTriggers,
 					commands: commands.disabled ? kept?.job === chosen ? kept.commands : '' : commands.value,
 					publicationSteps: Object.fromEntries(
 						[...mappingControls].filter(([, control]) => control.value).map(([id, control]) => [id, control.value]),
@@ -303,9 +354,10 @@ export function workflow(
 		},
 	};
 	function selectedJob(): string {
-		if (file.value !== 'new' && file.value !== 'same') return job.value;
+		const chosen = source().kind;
+		if (chosen !== 'generated-workflow-file' && chosen !== 'preparation-job-in-release-workflow') return job.value;
 		const evidence = plan.workflows.find(w => w.file === editor.file());
-		return inferredJob(role, selection().name, editor.file(), evidence, initial) ?? generatedJob(role);
+		return inferredJob(role, parseStreamName(selection().name), editor.file(), evidence, initial) ?? generatedJob(role);
 	}
 	const visible = (control: HTMLElement & { disabled: boolean }, show: boolean) => {
 		if (control.parentElement) control.parentElement.hidden = !show;
@@ -327,7 +379,7 @@ export function workflow(
 				? keptDistributionCommands(initial)
 					?? distributionCommands(
 						initial,
-						plan.actionRelease?.commands ?? '',
+						plan.actionReleaseOffer?.commands ?? '',
 						suggestedCommands(role, selection(), plan),
 					)
 				: suggestedCommands(role, selection(), plan);
@@ -341,9 +393,13 @@ export function workflow(
 	function refreshMappings() {
 		mappingControls = new Map();
 		mappings.replaceChildren();
-		const evidence = plan.workflows.find(w => w.file === file.value);
+		const chosenFile = existingFile();
+		const evidence = existingEvidence();
 		const steps = evidence?.steps.filter(step => step.job === job.value) ?? [];
-		if (!preparing && evidence && job.value && !evidence.reportingJobs.includes(job.value) && steps.length) {
+		if (
+			!preparing && chosenFile !== undefined && evidence && job.value && !evidence.reportingJobs.includes(job.value)
+			&& steps.length
+		) {
 			hint(
 				mappings,
 				'Select the existing publishing step for each package, or add shell commands below. A step is an entry in the selected GitHub Actions job.',
@@ -357,7 +413,7 @@ export function workflow(
 						...steps.map((step): [string, string] => [step.id, step.label]),
 					],
 					mappingValues.get(pkg.id)
-						?? publicationStepDefault(pkg.id, file.value, job.value, steps, selection().packages.length, initial),
+						?? publicationStepDefault(pkg.id, chosenFile, job.value, steps, selection().packages.length, initial),
 				);
 				mappingControls.set(pkg.id, control);
 				control.addEventListener('change', () => {
@@ -370,11 +426,23 @@ export function workflow(
 	}
 	function refresh() {
 		const reasons = preparationReasons(plan, selection());
-		if (preparing && !modeEdited) file.value = reasons.length ? publication?.isNew() ? 'same' : 'new' : '';
-		const same = [...file.options].find(option => option.value === 'same');
+		const preferredPreparation = () =>
+			!reasons.length
+				? versionPrWithoutPreparationJob
+				: publication?.isNew()
+				? preparationJobInReleaseWorkflow
+				: generatedWorkflowFile;
+		if (preparing && !modeEdited) file.value = workflowSourceChoiceValue(preferredPreparation());
+		const same = [...file.options].find(option =>
+			option.value === workflowSourceChoiceValue(preparationJobInReleaseWorkflow)
+		);
 		if (same) same.disabled = !publication?.isNew() && !(pairedInitially && publication?.file() === initial?.file);
-		if (same?.disabled && file.value === 'same') file.value = reasons.length ? 'new' : '';
-		const managed = preparing && !file.value, shared = file.value === 'same', creating = file.value === 'new';
+		if (same?.disabled && source().kind === 'preparation-job-in-release-workflow') {
+			file.value = workflowSourceChoiceValue(reasons.length ? generatedWorkflowFile : versionPrWithoutPreparationJob);
+		}
+		const chosen = source().kind;
+		const managed = preparing && chosen === 'version-pr-without-preparation-job';
+		const shared = chosen === 'preparation-job-in-release-workflow', creating = chosen === 'generated-workflow-file';
 		controls.hidden = managed;
 		for (const control of controls.querySelectorAll('input,select,textarea')) {
 			if (
@@ -385,22 +453,25 @@ export function workflow(
 		explanation.textContent = managed
 			? reasons.length
 				? `${reasons.join(' ')} Choose a preparation job above to handle this.`
-				: 'Beepboop edits the version files and opens the PR itself. Only the publishing workflow is needed.'
+				: 'Beepboop edits the version files and opens the PR itself. Only the release workflow is needed.'
 			: shared
 			? 'One workflow file with two jobs. Beepboop runs preparation first, then publishing when `publishWhen` says the version publishes.'
 			: preparing
 			? 'Use a job that updates lockfiles and checks the proposed versions.'
 			: creating
-			? 'A publishing job and the Beepboop integration will be generated automatically.'
+			? 'A release job and the Beepboop integration will be generated automatically.'
 			: 'Use an existing workflow. Its publishing commands stay in the proposal.';
 		explanation.dataset.tone = managed && reasons.length ? 'error' : 'info';
 		visible(filename, creating && !managed);
 		filename.required = creating && !managed;
 		if (!filenameEdited && creating) filename.value = suggestedWorkflowFile(role, selection(), plan);
-		const evidence = plan.workflows.find(w => w.file === file.value);
+		const chosenFile = existingFile();
+		const evidence = existingEvidence();
 		const previousJob = job.value;
 		job.replaceChildren(option('', 'Choose a job'), ...(evidence?.jobs ?? []).map(value => option(value, value)));
-		const inferred = inferredJob(role, selection().name, file.value, evidence, initial);
+		const inferred = chosenFile === undefined
+			? undefined
+			: inferredJob(role, parseStreamName(selection().name), chosenFile, evidence, initial);
 		job.value = evidence?.jobs.includes(previousJob) ? previousJob : inferred ?? '';
 		const multiple = (evidence?.jobs.length ?? 0) > 1;
 		const override = !managed && !creating && !shared && !!inferred && multiple;
@@ -410,12 +481,16 @@ export function workflow(
 		job.required = !job.disabled;
 		jobHelp.hidden = managed || creating || shared;
 		jobHelp.textContent = job.value
-			? `Using the ${job.value} job from ${file.value}.`
+			? `Using the ${job.value} job from ${chosenFile}.`
 			: 'A job is a named group of steps in this workflow. Choose the job that performs this part of the release.';
 		const automatic = evidence?.events.some(event => event !== 'workflow_dispatch') ?? false;
-		if (!triggersEdited) triggers.value = defaultTriggers(file.value, initial);
-		visible(triggers, !managed && !creating && !shared && automatic);
-		triggerHelp.hidden = triggers.disabled;
+		if (!existingTriggersEdited) {
+			existingTriggers.value = chosenFile === undefined
+				? defaultExistingTriggers
+				: defaultExistingTriggersFor(chosenFile, initial);
+		}
+		visible(existingTriggers, !managed && !creating && !shared && automatic);
+		triggerHelp.hidden = existingTriggers.disabled;
 		binaries?.refresh();
 		if (!managed) refreshMappings();
 		else {
@@ -440,12 +515,12 @@ export function workflow(
 	commands.addEventListener('input', () => {
 		commandsEdited = true;
 	});
-	triggers.addEventListener('change', () => {
-		triggersEdited = true;
+	existingTriggers.addEventListener('change', () => {
+		existingTriggersEdited = true;
 	});
 	job.addEventListener('change', () => {
 		jobHelp.textContent = job.value
-			? `Using the ${job.value} job from ${file.value}.`
+			? `Using the ${job.value} job from ${existingFile()}.`
 			: 'Choose the job that performs this part of the release.';
 		refreshMappings();
 	});

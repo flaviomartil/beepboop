@@ -1,9 +1,8 @@
-name: Release automation report
-description: Report a repository release operation using GitHub OIDC
+name: Beepboop report
+description: Report the publications and artifacts of a Beepboop operation using GitHub OIDC
 inputs:
   service:
-    description: Release automation service origin
-    default: https://beepboop.kjanat.dev
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
   execution-id:
     description: Execution ID from dispatch or the begin action
     required: false
@@ -21,14 +20,14 @@ runs:
   using: composite
   steps:
     - name: Setup Bun
-      id: bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
       uses: $/packages/actions/actions/deps/bun
     - name: Report results
       id: client
       shell: bash
       env:
         ARTIFACTS: ${{ inputs.artifacts }}
-        EXECUTION_ID: ${{ inputs.execution-id || env.BEEPBOOP_EXECUTION_ID }}
+        EXECUTION_ID: ${{ inputs.execution-id }}
         PUBLICATIONS: ${{ inputs.publications }}
         SERVICE_ORIGIN: ${{ inputs.service }}
       run: bun "${GITHUB_ACTION_PATH}/../runtime/client.ts" report

@@ -1,11 +1,11 @@
 import { Clock, Context, Effect, Layer, Option } from 'effect';
 import { Automation } from '@/automation/service.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
 import type { RefChange, RefPlan } from '@/domain/refs.ts';
 import { tagObject, tagPayload } from '@/domain/refs.ts';
 import type { Signer } from '@/github/signing.ts';
 import { TagSigner } from '@/github/signing.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
 
 const signingKey = Effect.fnUntraced(function*(signer: Signer) {
 	const identity = yield* signer.identity;

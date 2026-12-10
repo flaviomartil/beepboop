@@ -1,9 +1,9 @@
 import { Context, Effect, Layer } from 'effect';
 import type { ManagerName } from '@/domain/catalog.ts';
-import { fromPromise } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-
-export type PublishKind = 'new' | 'update';
+import { managerCatalog } from '@/domain/catalog.ts';
+import { fromPromise } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { PublishKind } from '@/publication/domain/publish-kinds.ts';
 
 export const publishBudgets: Record<PublishKind, { burst: number; interval: number }> = {
 	new: { burst: 5, interval: 600_000 },
@@ -27,7 +27,7 @@ export function deferSlot(theoretical: number, until: number, kind: PublishKind)
 
 const pacedManagers = ['cargo'] as const satisfies readonly ManagerName[];
 export type PacedManager = (typeof pacedManagers)[number];
-const budgets: Record<PacedManager, string> = { cargo: 'crates-io' };
+const budgets: Record<PacedManager, string> = { cargo: managerCatalog.cargo.destinations.primary };
 
 export function paced(manager: ManagerName | undefined): manager is PacedManager {
 	return pacedManagers.some(name => name === manager);

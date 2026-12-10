@@ -1,6 +1,6 @@
 ---
 name: beepboop-config
-description: Write or review Beepboop release configuration, meaning a repository's `.github/beepboop.json` and the choices JSON for `beepboop repositories adopt --choices`. Use when onboarding a repository to Beepboop, adding a stream, package, workflow, credential or signed tag, wiring an existing release workflow into Beepboop, or debugging a setup preview blocker or a "Configuration invalid" plan error.
+description: Write or review Beepboop release configuration, meaning a repository's `.github/beepboop.json` and the choices JSON for `beepboop repositories adopt --choices`. Use when setting up a repository in Beepboop, adding a stream, package, workflow, credential or signed tag, wiring an existing release workflow into Beepboop, or debugging a setup preview blocker or a "Configuration invalid" plan error.
 ---
 
 # Beepboop configuration
@@ -12,17 +12,17 @@ for.
 
 These files in this repository define the behaviour:
 
-- `packages/domain/src/configuration/schema.ts` holds the zod schema for `.github/beepboop.json`.
+- `packages/domain/src/configuration/schema.ts` holds the Effect Schema for `.github/beepboop.json`.
   `schemas/v1.json` is generated from it and is served at
   `https://beepboop.kjanat.dev/schema/v1.json`.
-- `packages/setup/src/contract.ts` holds `setupChoicesSchema` for the choices file.
+- `packages/domain/src/setup-choices-and-requests.ts` holds `setupChoicesSchema` for the choices file.
 - `docs/automation.md`, `docs/cli.md` and `docs/release-planning.md` explain
   the behaviour.
 
 Read the schema file when a field here looks stale. The code wins over this
 skill. Read config files through `envctl redact`.
 
-## Onboarding flow
+## Setup flow
 
 1. The Beepboop GitHub App must be installed on the repository.
 2. `beepboop repositories discover owner/repo` inspects the default branch.
@@ -53,16 +53,16 @@ is Beepboop's. A human commit on the setup branch stops that maintenance.
     {
       "name": "main",
       "packages": ["pkg:cargo/example-core", "pkg:cargo/example"],
-      "versioning": "workspace",
-      "required": ["pkg:cargo/example-core", "pkg:cargo/example"],
+      "versionScope": "one-for-stream",
+      "mustPublish": ["pkg:cargo/example-core", "pkg:cargo/example"],
       "prepare": {
         "file": "prepare-release.yml",
-        "triggers": "dispatchOnly",
+        "existingTriggers": "replace-with-dispatch",
         "commands": "cargo update --workspace\ncargo test --workspace --locked"
       },
-      "promote": {
+      "release": {
         "file": "publish-crates.yml",
-        "triggers": "dispatchOnly",
+        "existingTriggers": "replace-with-dispatch",
         "commands": "cargo publish --package example-core\ncargo publish --package example",
         "credentials": { "CARGO_REGISTRY_TOKEN": "crates-io" },
         "tagPrefix": "v"
@@ -78,9 +78,10 @@ is Beepboop's. A human commit on the setup branch stops that maintenance.
 Stream fields:
 
 - `name` matches `^[a-z][a-z0-9-]{0,63}$`.
-- `packages` and `required` are versionless PURLs from `repositories show`.
+- `packages` and `mustPublish` are versionless PURLs from `repositories show`.
   Scoped npm names are percent-encoded, as in `pkg:npm/%40scope/name`.
-- `versioning` is `workspace` (one shared version), `independent` or `none`.
+- `versionScope` is `one-for-stream` (one shared version), `per-package` or
+  `none`.
 - `versionSource: { "kind": "tags", "prefix": "v" }` reads the version from Git
   tags. Without a version file, a tag-only stream needs a preparation workflow.
 - `versionFiles` lists extra version carriers. Each entry has `path`, an
@@ -91,21 +92,22 @@ Stream fields:
 - `companionModules` lists Go modules (versionless PURLs) whose tag, such as
   `go/v1.2.3`, the stream's release also pushes on the release commit. The
   module keeps its own stream.
-- `prepare` and `promote` are workflow choices. Leave out `prepare` for a
+- `prepare` and `release` are workflow choices. Leave out `prepare` for a
   managed version PR. Lockfiles (`Cargo.lock`, `package-lock.json`,
   `bun.lock`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`) need a `prepare`
   workflow that regenerates them.
 - `observe` lists workflows that Beepboop watches without dispatching. Each
   entry has `name`, `file`, an optional `ref` pattern such as
   `refs/tags/v*` and `publications`. An observed stream needs no `prepare` or
-  `promote`.
+  `release`.
 
 Workflow choice fields:
 
 - `file` is a filename in `.github/workflows`. `job` picks a job when the
   workflow has several.
-- `triggers` is `review`, `dispatchOnly` or `preserve`. A workflow with push or
-  tag triggers needs `dispatchOnly`. When that workflow has several jobs, move
+- `existingTriggers` is `keep-and-report`, `replace-with-dispatch` or
+  `keep-and-block-conflicts`. A workflow with push or tag triggers needs
+  `replace-with-dispatch`. When that workflow has several jobs, move
   the publishing job into its own workflow first, or observe the workflow.
 - `commands` is Bash for one generated step. Setup suggests commands for Cargo
   and plain npm packages and adds `uv lock` for preparation when `uv.lock`
@@ -141,13 +143,13 @@ security-key touch from the user, so leave them to the user:
 
 ```sh
 printf '%s' "$TOKEN" | beepboop secrets set crates-io
-beepboop secrets grant owner/repo crates-io --stream main --operation promote
+beepboop secrets grant owner/repo crates-io --stream main --operation release
 ```
 
 `--delivery runtime` is the default and lets the credentials action fetch the
 value during the run. The run must match the granted workflow file, ref and
 job environment. `repository` and `environment` delivery copy the value into
-the GitHub secret named by `--secretName` when the user presses **Copy latest
+the GitHub secret named by `--secret-name` when the user presses **Copy latest
 value to GitHub** in the dashboard. The alias must already be in the stream's
 `credentials` list, which means the setup PR is merged.
 
@@ -165,15 +167,15 @@ trusted publishing on crates.io for the workflow file.
   "streams": {
     "main": {
       "packages": ["pkg:cargo/example"],
-      "versioning": "workspace",
-      "required": ["pkg:cargo/example"],
+      "versionScope": "one-for-stream",
+      "mustPublish": ["pkg:cargo/example"],
       "credentials": ["crates-io"],
       "prepare": {
         "strategy": "workflow",
         "workflow": { "file": "prepare-release.yml", "ref": "main" }
       },
-      "promote": {
-        "approval": "required",
+      "release": {
+        "publishWhen": "approved-in-beepboop",
         "workflow": {
           "file": "publish-crates.yml",
           "ref": "main",
@@ -201,22 +203,26 @@ Top-level fields:
 
 Stream fields:
 
-- `versioning`, `versionSource`, `versionFiles`, `packages` and `required`
-  match the choices file.
+- `versionScope`, `versionSource`, `versionFiles`, `packages` and
+  `mustPublish` match the choices file.
 - `prepare.strategy` is `managed` or `workflow`. `workflow` needs
   `prepare.workflow`.
-- `promote.approval` is `required`, `merge` or `push`. `required` waits for
-  the user's approval. `merge` releases the verified merge commit of a
-  Beepboop preparation PR after its checks pass. `push` releases any
-  default-branch commit whose manifest version is unpublished.
+- `prepare.versionLands` is `via-version-pr` or `via-direct-commit`.
+  `prepare.versionPrMerge` is `manual`, `squash`, `merge` or `rebase`.
+- `release.publishWhen` is `approved-in-beepboop`, `version-pr-merged` or
+  `version-commit-pushed`. `packages/domain/src/setup-terms.ts` describes each
+  value in `publishWhenSentences`.
+- `startFrom` lists the places besides the dashboard and the CLI that may
+  start a release. Only an `action` entry, such as
+  `{ "via": "action", "workflow": "start-release.yml" }`, is configurable.
 - `workflows` maps extra operation names to workflow bindings. The names
-  `prepare` and `promote` are reserved.
+  `prepare` and `release` are reserved.
 - `credentials` lists secret aliases that the stream may request.
-- `needs` maps a publication to the publications that must finish first. Setup
-  derives it from Cargo dependencies, from the order of the generated publish
-  and tag steps, and from the job order of an observed workflow. The setup PR
-  body and the CLI summary show it as numbered stages.
-- `channels` names the stable and prerelease channels, `latest` and `next` by
+- `publicationNeeds` maps a publication to the publications that must finish
+  first. Setup derives it from Cargo dependencies, from the order of the
+  generated publish and tag steps, and from the job order of an observed
+  workflow. The setup PR body and the CLI summary show it as numbered stages.
+- `distTags` names the stable and prerelease dist tags, `latest` and `next` by
   default.
 - `concurrency` is `queue` or `supersede-pending`.
 
@@ -233,8 +239,8 @@ Workflow binding fields:
 - `refs` creates tags. `phase` is `version` or `aliases`, `prefix` defaults to
   `v`, and `aliases` takes `major` and `minor`. Beepboop signs each new
   annotated tag itself. With `signed: true`, the ref step fails unless GitHub
-  reports the tag as verified. A `refs` binding must be `promote` or depend
-  on `promote` through `needs`.
+  reports the tag as verified. A `refs` binding must be `release` or depend
+  on `release` through `needs`.
 - `schedule` is a five-field UTC cron.
 - `platform`, `outputs` and `artifactInputs` describe platform builds. See
   `docs/release-planning.md`.

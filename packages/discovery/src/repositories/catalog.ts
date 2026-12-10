@@ -1,27 +1,43 @@
 import { Clock, Effect, Schema } from 'effect';
-import type { RepositoryStore } from '@/discovery/adapters/d1/repositories.ts';
-import { discover } from '@/discovery/discover.ts';
+import { discover } from '@/discovery/domain/discover.ts';
+import { emptyInventory } from '@/discovery/domain/managers/registry.ts';
 import { validateAgainst } from '@/discovery/validation/validate.ts';
-import { resolveConfiguration } from '@/domain/configuration/presets.ts';
+import { configurationPath } from '@/domain/configuration/path.ts';
+import type { PresetLoader } from '@/domain/configuration/presets.ts';
+import { deprecatedKeyDiagnostics, resolveConfiguration } from '@/domain/configuration/presets.ts';
+import type { Configuration } from '@/domain/configuration/schema.ts';
 import { configurationDiagnostics, configurationProblem } from '@/domain/configuration/schema.ts';
 import type { Inventory, RepositoryRecord, Snapshot } from '@/domain/inventory.ts';
-import type { Access, RepositoryDiscovery } from '@/domain/repository';
-import { repositoryReference } from '@/domain/repository-name.ts';
-import type { InstallationState } from '@/github/app.ts';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import { decodeError } from '@/kernel/errors/decoding.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { invalid, notFound, precondition } from '@/kernel/errors/domain-error.ts';
-import { logFailure } from '@/kernel/logging/failure-log.ts';
+import { fromSync } from '@/domain/problems/classify.ts';
+import { decodeError } from '@/domain/problems/decoding.ts';
+import type { Diagnostic } from '@/domain/problems/diagnostics.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { invalid, notFound, precondition } from '@/domain/problems/domain-error.ts';
+import { logFailure } from '@/domain/problems/failure-log.ts';
+import type { Access, Enrollment, InstallationState, RepositoryDiscovery } from '@/domain/repository.ts';
+import { installationAccess } from '@/domain/repository.ts';
+import { repositoryReference } from '@/github/repository-reference.ts';
 
+export interface RepositoryRecords {
+	get(id: number): Effect.Effect<RepositoryRecord | undefined, DomainError>;
+	readonly enrollments: Effect.Effect<Enrollment[], DomainError>;
+	setAccess(id: number, access: Access): Effect.Effect<boolean, DomainError>;
+	saveDiscovery(
+		discovery: RepositoryDiscovery,
+	): Effect.Effect<{ repository: RepositoryRecord; document: string }, DomainError>;
+}
 export interface CatalogSources {
-	readonly store: RepositoryStore;
+	readonly store: RepositoryRecords;
 	installation(name: string): Effect.Effect<InstallationState, DomainError>;
 	identify(name: string): Effect.Effect<number, DomainError>;
 	snapshot(name: string, id: number): Effect.Effect<Snapshot, DomainError>;
-	preset(reference: string): Effect.Effect<{ value: unknown; sha: string }, DomainError>;
+	preset: PresetLoader;
 	inferConfiguration(snapshot: Snapshot, inventory: Inventory): Effect.Effect<string | undefined, DomainError>;
 	setupPullOpen(name: string, id: number): Effect.Effect<boolean, DomainError>;
+	deprecatedBeginOperationDiagnostics(
+		snapshot: Snapshot,
+		configuration: Configuration | undefined,
+	): Effect.Effect<Diagnostic[], DomainError>;
 	resolvePublished(inventory: Inventory, name: string, id: number): Effect.Effect<Inventory>;
 	wake(id: number): Effect.Effect<void, DomainError>;
 	refreshed(
@@ -29,7 +45,7 @@ export interface CatalogSources {
 		repository: RepositoryRecord,
 		document: string,
 		snapshot: Snapshot,
-	): Effect.Effect<void, DomainError>;
+	): Effect.Effect<RepositoryRecord, DomainError>;
 }
 
 export class RepositoryCatalog {
@@ -43,7 +59,7 @@ export class RepositoryCatalog {
 				Effect.mapError(error => invalid(error.message, ['repository'])),
 			);
 			const name = wanted.name.toLowerCase(), owner = wanted.owner?.toLowerCase();
-			const matches = (yield* this.sources.store.enrollments()).filter(repository => {
+			const matches = (yield* this.sources.store.enrollments).filter(repository => {
 				const [candidateOwner = '', candidateName = ''] = repository.name.toLowerCase().split('/');
 				return candidateName === name && (owner === undefined || candidateOwner === owner);
 			});
@@ -70,9 +86,7 @@ export class RepositoryCatalog {
 	access(name: string): Effect.Effect<Access, DomainError> {
 		return Effect.clockWith(clock => {
 			return this.sources.installation(name).pipe(
-				Effect.map((installation): Access =>
-					installation === 'active' ? { kind: 'active' } : { kind: 'suspended', since: clock.currentTimeMillisUnsafe() }
-				),
+				Effect.map(installation => installationAccess(installation, clock.currentTimeMillisUnsafe())),
 			);
 		});
 	}
@@ -86,7 +100,7 @@ export class RepositoryCatalog {
 				yield* this.setAccess(repositoryId, { kind: 'active' });
 				return yield* this.refresh(name, repositoryId);
 			}
-			const enrolled = (yield* this.sources.store.enrollments())
+			const enrolled = (yield* this.sources.store.enrollments)
 				.find(entry => entry.id === id || entry.name === name);
 			const stored = enrolled && (yield* this.sources.store.get(enrolled.id));
 			if (!stored) {
@@ -109,21 +123,22 @@ export class RepositoryCatalog {
 			const discovered: RepositoryDiscovery = {
 				...snapshot.repository,
 				sha: snapshot.sha,
-				inventory: { packages: [], workflows: [], managers: [], diagnostics: [], publicationOrder: [] },
+				inventory: emptyInventory(),
 				presetShas: {},
 				diagnostics: [],
 				updatedAt: clock.currentTimeMillisUnsafe(),
 			};
-			const document = snapshot.files['.github/beepboop.json']
+			const document = snapshot.files[configurationPath]
 				?? (yield* this.sources.inferConfiguration(snapshot, discover(snapshot)).pipe(
 					Effect.catch(error => logFailure('setup.inference-failed', error).pipe(Effect.as(undefined))),
 				));
 			if (document) {
 				yield* Effect.gen({ self: this }, function*() {
 					const raw = yield* fromSync((): unknown => JSON.parse(document));
-					const resolved = yield* resolveConfiguration(raw, ref => this.sources.preset(ref));
+					const resolved = yield* resolveConfiguration(raw, this.sources.preset);
 					discovered.configuration = resolved.configuration;
 					discovered.presetShas = resolved.presetShas;
+					discovered.diagnostics.push(...deprecatedKeyDiagnostics(resolved.deprecatedKeys));
 				}).pipe(
 					Effect.catch(error =>
 						Effect.sync(() => {
@@ -144,14 +159,20 @@ export class RepositoryCatalog {
 						: 'Not configured yet. Configure releases opens a setup pull request.',
 				});
 			}
+			discovered.diagnostics.push(
+				...yield* this.sources.deprecatedBeginOperationDiagnostics(snapshot, discovered.configuration).pipe(
+					Effect.catch(error =>
+						logFailure('setup.begin-operation-check-failed', error).pipe(Effect.as<Diagnostic[]>([]))
+					),
+				),
+			);
 			discovered.inventory = discover(snapshot, discovered.configuration?.managers);
 			if (discovered.configuration) {
 				discovered.diagnostics.push(...validateAgainst(discovered.configuration, discovered.inventory, snapshot));
 			}
 			discovered.inventory = yield* this.sources.resolvePublished(discovered.inventory, name, id);
 			const { repository, document: saved } = yield* this.sources.store.saveDiscovery(discovered);
-			yield* this.sources.refreshed(name, repository, saved, snapshot);
-			return repository;
+			return yield* this.sources.refreshed(name, repository, saved, snapshot);
 		}).pipe(
 			Effect.withSpan('repository.refresh', { attributes: { repositoryId: id, repository: name } }),
 			Effect.annotateLogs({ repositoryId: id, repository: name }),

@@ -342,7 +342,7 @@ article {
 	max-width: 650px;
 	color: var(--muted);
 }
-.run-card {
+.execution-card {
 	border-left: 4px solid var(--rail);
 }
 .muted, .metadata, .hint {
@@ -498,7 +498,7 @@ article > details > summary h2::before {
 article > details[open] > summary h2::before {
 	transform: rotate(90deg);
 }
-article.pending {
+article.busy {
 	opacity: 0.55;
 	cursor: progress;
 }
@@ -810,7 +810,7 @@ dd {
 	gap: 0.5rem;
 	align-items: baseline;
 }
-.run-links {
+.execution-links {
 	list-style: none;
 	padding: 0;
 	display: flex;
@@ -824,7 +824,7 @@ dd {
 	display: grid;
 	gap: 0.5rem;
 }
-.package-list li, .publication-list li, .run-link {
+.package-list li, .publication-list li, .execution-link {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 0.5rem;
@@ -991,7 +991,7 @@ dd {
 .stage-summary .badge {
 	margin-left: 8px;
 }
-.stage-detail > .run-card {
+.stage-detail > .execution-card {
 	margin-top: 8px;
 }
 

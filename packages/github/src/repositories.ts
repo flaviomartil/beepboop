@@ -1,8 +1,8 @@
 import { Effect } from 'effect';
+import { sha } from '@/domain/parsing/schema-result.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import { commitSchema, comparisonSchema, repositorySchema } from '@/github/resources.ts';
 import type { GitHubRequests } from '@/github/transport.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { sha } from '@/kernel/schema/result.ts';
 
 export function defaultRevision(
 	github: GitHubRequests,

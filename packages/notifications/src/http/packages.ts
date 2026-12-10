@@ -1,28 +1,33 @@
 import { Effect } from 'effect';
-import type { WatchedRegistry } from '@/domain/catalog.ts';
-import type { Notifications } from '@/notifications/delivery.ts';
-import { addWatch, removeManualWatch } from '@/notifications/package-watch.ts';
-import { AuditStore } from '@/persistence/d1/audit';
-import type { Sql, SqlDatabase } from '@/persistence/d1/database';
+import type { Actor } from '@/domain/audit.ts';
+import type { WatchedPackageReference } from '@/domain/watched-registries.ts';
+import { formatWatchedPackage } from '@/domain/watched-registries.ts';
+import type { WatchedPackageStore } from '@/notifications/adapters/d1/watched-packages.ts';
+import type { NotificationAudit, Notifications } from '@/notifications/notifications.ts';
+import { addWatch, clearManualWatch } from '@/notifications/package-watch.ts';
 
-interface WatchedName {
-	readonly registry: WatchedRegistry;
-	readonly name: string;
+export interface WatchEndpoints {
+	readonly watches: WatchedPackageStore;
+	readonly audit: NotificationAudit;
+	readonly notifications: Pick<Notifications, 'subscribeNew'>;
 }
 
 export const watchPackage = Effect.fnUntraced(function*(
-	db: SqlDatabase | Sql,
-	notifications: Notifications,
-	input: WatchedName,
-	actor: string,
+	endpoints: WatchEndpoints,
+	reference: WatchedPackageReference,
+	actor: Actor,
 ) {
-	yield* addWatch(db, notifications, input.registry, input.name, true);
-	yield* new AuditStore(db).record(actor, 'package.watch', `${input.registry}:${input.name}`);
+	yield* addWatch(endpoints.watches, endpoints.notifications, reference, true);
+	yield* endpoints.audit.record(actor, 'package.watch', formatWatchedPackage(reference));
 	return { ok: true };
 });
 
-export const unwatchPackage = Effect.fnUntraced(function*(db: SqlDatabase | Sql, input: WatchedName, actor: string) {
-	yield* removeManualWatch(db, input.registry, input.name);
-	yield* new AuditStore(db).record(actor, 'package.unwatch', `${input.registry}:${input.name}`);
+export const clearManualPackageWatch = Effect.fnUntraced(function*(
+	endpoints: WatchEndpoints,
+	reference: WatchedPackageReference,
+	actor: Actor,
+) {
+	yield* clearManualWatch(endpoints.watches, reference);
+	yield* endpoints.audit.record(actor, 'package.unwatch', formatWatchedPackage(reference));
 	return { ok: true };
 });

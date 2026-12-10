@@ -3,13 +3,13 @@ import { virtualTime } from '@root/test/support/time.ts';
 import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { exportPKCS8, generateKeyPair } from 'jose';
-import { RepositoryGateway } from '@/automation/gateway.ts';
-import { gitHubRequest } from '@/github/transport.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { RepositoryGateway } from '@/github/repository-gateway.ts';
+import { githubRequest } from '@/github/transport.ts';
 import { responseJson, scopedResponse } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
-import type { Publication } from '@/publication/publication.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
 import { goManager } from '@/publication/registries/go.ts';
 import { jsrManager } from '@/publication/registries/jsr.ts';
 import { npmLatest } from '@/publication/registries/npm.ts';
@@ -31,7 +31,7 @@ function publication(manager: Publication['manager'], name: string): Publication
 test('missing GitHub files and registry lookups release unused bodies', async () => {
 	let cancellations = 0;
 	const request: Fetcher = async () => openResponse(404, () => cancellations++);
-	expect(await Effect.runPromise(gitHubRequest(request, '/repos/o/r/contents/missing', ''))).toBeNull();
+	expect(await Effect.runPromise(githubRequest(request, '/repos/o/r/contents/missing', ''))).toBeNull();
 	expect((await Effect.runPromise(npmLatest('widget', request)))._tag).toBe('Missing');
 	expect(cancellations).toBe(2);
 });
@@ -58,7 +58,7 @@ for (
 test('channel verification releases rejected response after consuming version metadata', async () => {
 	let calls = 0, cancelled = false;
 	const result = await Effect.runPromise(verifyRegistry(
-		{ ...publication('npm', 'widget'), channel: 'next' },
+		{ ...publication('npm', 'widget'), distTag: 'next' },
 		async () =>
 			++calls === 1
 				? Response.json({ name: 'widget', version: '1.0.0', digest: 'digest' })
@@ -72,6 +72,7 @@ test('channel verification releases rejected response after consuming version me
 				name: Reflect.get(body, 'name'),
 				version: Reflect.get(body, 'version'),
 				digest: Reflect.get(body, 'digest'),
+				withdrawn: false,
 			};
 		},
 		'https://registry.test/widget/tags',
@@ -83,7 +84,7 @@ test('channel verification releases rejected response after consuming version me
 
 test('GitHub read retries release prior bodies and preserve final server error detail', async () => {
 	const responses: Response[] = [];
-	const result = await virtualTime(Effect.result(gitHubRequest(
+	const result = await virtualTime(Effect.result(githubRequest(
 		async () => {
 			for (const response of responses) expect(response.bodyUsed).toBe(true);
 			const response = Response.json({ message: `server attempt ${responses.length + 1}` }, { status: 503 });
@@ -100,7 +101,7 @@ test('GitHub read retries release prior bodies and preserve final server error d
 
 test('GitHub mutations are attempted once and preserve their error', async () => {
 	let calls = 0;
-	const result = await Effect.runPromise(Effect.result(gitHubRequest(
+	const result = await Effect.runPromise(Effect.result(githubRequest(
 		async () => {
 			calls++;
 			return Response.json({ message: 'mutation failed' }, { status: 503 });
@@ -118,7 +119,7 @@ test('GitHub read retries wait 500 milliseconds and then one second', async () =
 	let requests = 0;
 	const attempts = await Effect.runPromise(
 		Effect.gen(function*() {
-			const fiber = yield* Effect.forkChild(Effect.result(gitHubRequest(
+			const fiber = yield* Effect.forkChild(Effect.result(githubRequest(
 				async () => {
 					requests++;
 					return Response.json({ message: 'unavailable' }, { status: 503 });
@@ -284,7 +285,12 @@ test('parallel verification performs one real installation validation and token 
 			const path = new URL(String(input)).pathname;
 			routes.push(path);
 			if (path === '/repos/o/r/installation') {
-				return Response.json({ id: 2, account: { id: 1, login: 'o' }, permissions: { contents: 'read' } });
+				return Response.json({
+					id: 2,
+					account: { id: 1, login: 'o' },
+					suspended_at: null,
+					permissions: { contents: 'read' },
+				});
 			}
 			if (path === '/app/installations/2/access_tokens') {
 				expect(init?.method).toBe('POST');
@@ -338,13 +344,13 @@ test('only explicitly read-only GraphQL queries opt into POST retries', async ()
 			: Response.json({ data: { repository: {} } });
 	expect(
 		await virtualTime(
-			gitHubRequest(transport, '/graphql', '', 'POST', { query: 'query { viewer { login } }' }, true),
+			githubRequest(transport, '/graphql', '', 'POST', { query: 'query { viewer { login } }' }, true),
 		),
 	)
 		.toEqual({ data: { repository: {} } });
 	expect(requests).toBe(2);
 	const rejected = await Effect.runPromise(
-		Effect.result(gitHubRequest(transport, '/graphql', '', 'POST', { query: 'mutation { example }' }, true)),
+		Effect.result(githubRequest(transport, '/graphql', '', 'POST', { query: 'mutation { example }' }, true)),
 	);
 	expect(Result.isFailure(rejected)).toBe(true);
 	expect(requests).toBe(2);
@@ -421,7 +427,7 @@ test('cancellation rejection after the cleanup deadline is still handled', async
 
 test('intermediate GitHub server errors cancel without reading and attempts reset per evaluation', async () => {
 	let requests = 0, cancelled = 0, reads = 0;
-	const work = gitHubRequest(
+	const work = githubRequest(
 		async () => {
 			requests++;
 			if (requests % 3 === 0) return Response.json({ message: 'final server detail' }, { status: 503 });
@@ -455,7 +461,7 @@ test('intermediate GitHub server errors cancel without reading and attempts rese
 test('GitHub diagnostics stop after a bounded prefix of a streaming error body', async () => {
 	let reads = 0, cancelled = false;
 	const result = await Effect.runPromise(
-		gitHubRequest(
+		githubRequest(
 			async () =>
 				new Response(
 					new ReadableStream<Uint8Array>(
@@ -484,7 +490,7 @@ test('GitHub diagnostics stop after a bounded prefix of a streaming error body',
 test('GitHub error diagnostics time out while preserving the HTTP error', async () => {
 	let cancelled = false;
 	const result = await virtualTime(
-		gitHubRequest(
+		githubRequest(
 			async () => openResponse(400, () => {
 				cancelled = true;
 			}),
@@ -498,7 +504,7 @@ test('GitHub error diagnostics time out while preserving the HTTP error', async 
 
 test('a GitHub refusal names the permissions GitHub accepts for the route', async () => {
 	const result = await Effect.runPromise(
-		gitHubRequest(
+		githubRequest(
 			async () =>
 				Response.json(
 					{ message: 'Resource not accessible by integration' },

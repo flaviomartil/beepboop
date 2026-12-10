@@ -1,8 +1,9 @@
 import { Effect } from 'effect';
+import { fromPromise, toDomainError } from '@/domain/problems/classify.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition, upstream } from '@/domain/problems/domain-error.ts';
+import { githubApiOrigin, githubUploadsOrigin, githubUserAgent } from '@/github/origins.ts';
 import { githubApiVersion } from '@/github/transport.ts';
-import { fromPromise, toDomainError } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition, upstream } from '@/kernel/errors/domain-error.ts';
 import { responseBytes, scopedResponse } from '@/kernel/http/body.ts';
 import type { Fetcher } from '@/kernel/http/fetcher.ts';
 
@@ -17,11 +18,11 @@ export function copyReleaseAsset(
 		const headers = {
 			Authorization: `Bearer ${token}`,
 			'X-GitHub-Api-Version': githubApiVersion,
-			'User-Agent': 'beepboop',
+			'User-Agent': githubUserAgent,
 		};
 		const download = yield* scopedResponse(
 			fromPromise(signal =>
-				transport(`https://api.github.com/repos/${repository}/releases/assets/${asset.id}`, {
+				transport(`${githubApiOrigin}/repos/${repository}/releases/assets/${asset.id}`, {
 					headers: { ...headers, Accept: 'application/octet-stream' },
 					signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
 				})
@@ -34,7 +35,7 @@ export function copyReleaseAsset(
 		const content = yield* responseBytes(download).pipe(Effect.mapError(({ cause }) => toDomainError(cause)));
 		const upload = yield* scopedResponse(fromPromise(signal =>
 			transport(
-				`https://uploads.github.com/repos/${repository}/releases/${releaseId}/assets?name=${
+				`${githubUploadsOrigin}/repos/${repository}/releases/${releaseId}/assets?name=${
 					encodeURIComponent(asset.name)
 				}`,
 				{

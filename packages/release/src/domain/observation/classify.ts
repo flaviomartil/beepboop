@@ -1,4 +1,4 @@
-import { matchesRef } from '@/domain/ref-policy.ts';
+import { matchesRef } from '@/domain/ref-pattern.ts';
 import type { Stream } from '@/release/domain/execution/types.ts';
 
 export interface RefShape {

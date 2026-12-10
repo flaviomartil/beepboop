@@ -3,12 +3,16 @@ import { jsonFile, widget, widgetConfiguration } from '@root/test/support/reposi
 import type { World } from '@root/test/support/world.ts';
 import { eachWorld } from '@root/test/support/world.ts';
 import { Effect, Layer } from 'effect';
-import { Automation } from '@/automation/service';
-import { precondition } from '@/kernel/errors/domain-error.ts';
+import { Automation } from '@/automation/service.ts';
+import { precondition } from '@/domain/problems/domain-error.ts';
+import { releaseOperation } from '@/domain/release-operation.ts';
+import { defaultStreamName, parseStreamName } from '@/domain/stream-name.ts';
 import { ReleaseEvents } from '@/notifications/adapters/d1/events.ts';
 import type { EventDelivery } from '@/notifications/event-delivery.ts';
 import { deliverEvent, deliverPending } from '@/notifications/event-delivery.ts';
-import { sql } from '@/persistence/d1/database';
+import { sql } from '@/persistence/d1/database.ts';
+import type { Publication } from '@/publication/domain/publication.ts';
+import { releaseRecordDecodersV1 } from '@/release/adapters/codecs/release-record-decoders-v1.ts';
 import type { AutomationEvent, Execution } from '@/release/domain/execution/types.ts';
 import { ScheduledSweep } from '@/server/scheduled/sweep.ts';
 
@@ -17,7 +21,7 @@ eachWorld(created => {
 	world = created;
 });
 
-const release: AutomationEvent = {
+const release = {
 	id: 'release:tool@2.0.0',
 	source: 'octo/tool',
 	event: 'release',
@@ -25,15 +29,18 @@ const release: AutomationEvent = {
 	release: {
 		id: 'tool-release',
 		repository: { id: 99, name: 'octo/tool' },
-		stream: 'main',
+		stream: defaultStreamName,
 		commit: 'a'.repeat(40),
 		version: '2.0.0',
 		artifacts: [],
 		publications: [],
 	},
-};
+} satisfies AutomationEvent;
 
-async function follower(operation = 'rebuild') {
+async function follower(
+	operation = 'rebuild',
+	filter: { publication?: string; sourceStream?: string; sourceGroup?: string } = {},
+) {
 	const repository = widget(world.github);
 	const configuration = JSON.parse(widgetConfiguration());
 	configuration.streams.main.workflows = { rebuild: { file: 'publish.yml' } };
@@ -46,6 +53,7 @@ async function follower(operation = 'rebuild') {
 				event: 'release',
 				stream: 'main',
 				operation,
+				...filter,
 			}],
 		}),
 	}, 'Follow tool');
@@ -56,7 +64,7 @@ async function follower(operation = 'rebuild') {
 	const enqueued: Execution[] = [];
 	let refuse = true;
 	const delivery: EventDelivery = {
-		events: new ReleaseEvents(sql(world.db)),
+		events: new ReleaseEvents(sql(world.db), releaseRecordDecodersV1),
 		repositories: Effect.succeed(repositories),
 		repository: id => Effect.succeed(repositories.find(repository => repository.id === id)),
 		packagePublished: () => Effect.die('No package event'),
@@ -84,7 +92,7 @@ test('a release event queues one execution for a subscribed repository and retri
 		repositoryId: repository.id,
 		stream: 'main',
 		operation: 'rebuild',
-		eventId: `follow-tool:${release.id}`,
+		trigger: { kind: 'subscription', subscriptionId: 'follow-tool', eventId: release.id },
 		version: '2.0.0',
 		upstreamRelease: release.release,
 	});
@@ -113,10 +121,105 @@ test('a delivery for a missing repository stays pending', async () => {
 });
 
 test('an invalid repository configuration receives no delivery', async () => {
-	const { delivery } = await follower('promote');
+	const { delivery } = await follower('missing');
 	await world.run(deliverEvent(delivery, release));
 	expect(await deliveryRows()).toEqual([]);
 	expect(await world.run(delivery.events.event(release.id))).toEqual(release);
+});
+
+test('a subscription to the release operation of its stream delivers a release execution', async () => {
+	const { delivery, enqueued, accept } = await follower(releaseOperation);
+	accept();
+	await world.run(deliverEvent(delivery, release));
+	expect(enqueued.map(execution => [execution.stream, execution.operation])).toEqual([
+		[defaultStreamName, releaseOperation],
+	]);
+});
+
+function refPublication(id: string, outcome: 'succeeded' | 'failed' = 'succeeded'): Publication {
+	return { id, outcome, manager: 'workflow', name: release.source, version: release.version, required: true };
+}
+
+test('a legacy ref filter accepts a canonical publication only from the selected release', async () => {
+	const preview = parseStreamName('preview');
+	if (preview === undefined) throw new Error('Invalid test stream');
+	const { delivery, enqueued, accept } = await follower('rebuild', {
+		publication: 'refs:promote',
+		sourceStream: preview,
+		sourceGroup: 'core',
+	});
+	accept();
+	const canonical = {
+		...release,
+		release: {
+			...release.release,
+			stream: preview,
+			group: 'core',
+			publications: [refPublication('refs:release')],
+		},
+	};
+	const otherRepository = { id: 101, name: 'octo/other' };
+	const ignored = [
+		{
+			...canonical,
+			id: 'other-repository',
+			source: otherRepository.name,
+			release: { ...canonical.release, repository: otherRepository },
+		},
+		{ ...canonical, id: 'other-stream', release: { ...canonical.release, stream: defaultStreamName } },
+		{ ...canonical, id: 'other-group', release: { ...canonical.release, group: 'extras' } },
+		{
+			...canonical,
+			id: 'failed-exact-publication',
+			release: {
+				...canonical.release,
+				publications: [...canonical.release.publications, refPublication('refs:promote', 'failed')],
+			},
+		},
+	];
+	for (const event of ignored) await world.run(deliverEvent(delivery, event));
+	expect(enqueued).toEqual([]);
+	await world.run(deliverEvent(delivery, canonical));
+	expect(enqueued.map(execution => execution.upstreamRelease)).toEqual([canonical.release]);
+});
+
+test('a legacy ref filter requires the exact publication when the source stream configures a custom promote operation', async () => {
+	const preview = parseStreamName('preview');
+	if (preview === undefined) throw new Error('Invalid test stream');
+	const { delivery, enqueued, accept } = await follower('rebuild', { publication: 'refs:promote' });
+	accept();
+	const repositories = await world.run(delivery.repositories);
+	const [template] = repositories;
+	const configuration = template?.configuration;
+	const stream = configuration?.streams[defaultStreamName];
+	const binding = stream?.workflows.rebuild;
+	if (!template || !configuration || !stream || !binding) throw new Error('Missing test workflow configuration');
+	const producer = {
+		...template,
+		...release.release.repository,
+		configuration: {
+			...configuration,
+			streams: { [defaultStreamName]: { ...stream, workflows: { promote: binding } }, [preview]: stream },
+			subscriptions: [],
+		},
+	};
+	const withSource = { ...delivery, repositories: Effect.succeed([...repositories, producer]) };
+	const canonical = { ...release, release: { ...release.release, publications: [refPublication('refs:release')] } };
+	await world.run(deliverEvent(withSource, canonical));
+	expect(enqueued).toEqual([]);
+	const exact = {
+		...release,
+		id: 'exact-promote',
+		release: { ...release.release, publications: [refPublication('refs:promote')] },
+	};
+	await world.run(deliverEvent(withSource, exact));
+	const otherStream = {
+		...canonical,
+		id: 'canonical-preview',
+		release: { ...canonical.release, stream: preview },
+	};
+	await world.run(deliverEvent(withSource, otherStream));
+	expect(enqueued.map(execution => execution.upstreamRelease)).toEqual([exact.release, otherStream.release]);
 });
 
 test('the scheduled sweep delivers an outbox release event before it acknowledges it', async () => {
@@ -129,6 +232,18 @@ test('the scheduled sweep delivers an outbox release event before it acknowledge
 		),
 	);
 	expect(await coordinator.object.releaseEvents()).toEqual([]);
-	expect(await world.run(new ReleaseEvents(sql(world.db)).event(release.id))).toEqual(release);
+	expect(await world.run(new ReleaseEvents(sql(world.db), releaseRecordDecodersV1).event(release.id))).toEqual(release);
 	expect(await deliveryRows()).toMatchObject([{ state: 'delivered', error: null }]);
+});
+
+test('a pending issue delivery reads back with its issue', async () => {
+	const events = new ReleaseEvents(sql(world.db), releaseRecordDecodersV1);
+	const issue = {
+		id: 'issue-delivery',
+		eventId: release.id,
+		repositoryId: 7,
+		issue: { title: 'Tool 2.0.0', body: 'Released' },
+	};
+	await world.run(events.queue(release, [issue]));
+	expect(await world.run(events.pending())).toEqual([issue]);
 });

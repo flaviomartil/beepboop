@@ -1,7 +1,7 @@
 import { cli, command, flag } from '@kjanat/dreamcli';
 import { Effect } from 'effect';
-import { parse, readJson } from '@/host/files.ts';
-import { releaseChecksums, writeRendered } from '@/host/rendered-file.ts';
+import { parse, readJson, readText } from '@/host/files.ts';
+import { writeRendered } from '@/host/rendered-file.ts';
 import { stableVersion } from '@/publication/distribution/assets.ts';
 import { generateCask, homebrewConfiguration } from '@/publication/distribution/homebrew.ts';
 
@@ -21,7 +21,7 @@ export const generate = command('generate')
 	.action(({ flags, out }) =>
 		Effect.runPromise(Effect.gen(function*() {
 			const configuration = yield* parse(homebrewConfiguration, yield* readJson(flags.config));
-			const checksums = yield* releaseChecksums(flags.checksums);
+			const checksums = yield* readText(flags.checksums);
 			yield* writeRendered(
 				flags.out,
 				generateCask({ configuration, version: flags.version, tag: flags.tag || undefined, checksums }).pipe(

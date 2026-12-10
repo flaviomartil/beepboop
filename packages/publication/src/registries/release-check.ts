@@ -1,5 +1,5 @@
 import { Schema } from 'effect';
-import { looseSchema } from '@/kernel/schema/result.ts';
+import { looseSchema } from '@/domain/parsing/schema-result.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
 import { mutableRecord, mutableStruct } from '@/kernel/schema/structs.ts';
 

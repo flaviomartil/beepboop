@@ -4,8 +4,8 @@ import { parseArgs } from 'node:util';
 import { Effect } from 'effect';
 import source from '@/domain/purl/source.json';
 import { git as runGit } from '@/host/git.ts';
-import { definitionFiles } from '@/tooling/purl/definition-files';
-import { attempt, attemptPromise, main, refuse, run, temporaryDirectory } from '@/tooling/runtime';
+import { definitionFiles } from '@/tooling/purl/definition-files.ts';
+import { attempt, attemptPromise, main, refuse, run, temporaryDirectory } from '@/tooling/runtime.ts';
 
 const root = resolve(import.meta.dir, '../../../packages/domain/src/purl');
 

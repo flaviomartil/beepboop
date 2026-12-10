@@ -1,9 +1,15 @@
 import { Effect, Schema } from 'effect';
-import type { RepositoryGateway } from '@/automation/gateway.ts';
-import { repositorySnapshot } from '@/automation/snapshot';
+import { repositorySnapshot } from '@/discovery/snapshot/repository-snapshot.ts';
 import type { Edit, Snapshot } from '@/domain/inventory.ts';
-import { setupBranches } from '@/domain/setup-branches.ts';
+import { sha } from '@/domain/parsing/schema-result.ts';
+import type { AutoMerge, PreparationResult } from '@/domain/preparation-result.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition, upstream } from '@/domain/problems/domain-error.ts';
+import { logRecovered } from '@/domain/problems/failure-log.ts';
 import type { AutoMergeMethod } from '@/domain/setup-terms.ts';
+import { isWorkflowPath } from '@/domain/workflow-path.ts';
+import { coAuthorTrailer } from '@/github/co-author.ts';
+import type { RepositoryGateway } from '@/github/repository-gateway.ts';
 import {
 	comparisonSchema,
 	createdSchema,
@@ -14,17 +20,9 @@ import {
 	ruleSchema,
 } from '@/github/resources.ts';
 import { rateLimited } from '@/github/transport.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition, upstream } from '@/kernel/errors/domain-error.ts';
-import { logRecovered } from '@/kernel/logging/failure-log.ts';
-import { sha } from '@/kernel/schema/result.ts';
 import type { Decoded } from '@/kernel/schema/structs.ts';
 import { mutableArray, mutableStruct } from '@/kernel/schema/structs.ts';
-import type { AutoMerge, PreparationResult } from '@/release/domain/execution/types.ts';
-import { placeBlock, setupBlock } from '@/setup/blocks.ts';
-import { previousRender } from '@/setup/server/pull-requests.ts';
 
-const coAuthor = 'Co-authored-by: kjanat <6353477+kjanat@users.noreply.github.com>';
 const autoMergeSchema = mutableStruct({
 	data: Schema.optional(Schema.NullOr(mutableStruct({
 		enablePullRequestAutoMerge: Schema.NullOr(mutableStruct({
@@ -35,17 +33,46 @@ const autoMergeSchema = mutableStruct({
 		mutableArray(mutableStruct({ type: Schema.optional(Schema.String), message: Schema.String })),
 	),
 });
-function preparationPullNumber(repository: string, url: string): Effect.Effect<string, DomainError> {
+export type PullRequestSubject = 'version PR' | 'setup PR';
+
+function pullRequestNumber(
+	repository: string,
+	url: string,
+	subject: PullRequestSubject,
+): Effect.Effect<number, DomainError> {
 	return Effect.gen(function*() {
 		const parsed = URL.parse(url);
 		const prefix = `/${repository}/pull/`;
 		if (
 			parsed?.origin !== 'https://github.com' || !parsed.pathname.startsWith(prefix)
 			|| !/^[1-9][0-9]*$/.test(parsed.pathname.slice(prefix.length))
-		) return yield* precondition('Invalid preparation PR identity');
-		return parsed.pathname.slice(prefix.length);
+		) return yield* precondition(`Invalid ${subject} identity`);
+		return Number(parsed.pathname.slice(prefix.length));
 	});
 }
+export type OpenOrUpdatedPullRequest = Decoded<typeof pullSchema>;
+export interface PullRequestBranchPolicy {
+	readonly editsAlreadyOnBranch: Edit[];
+	readonly checkExistingBranchBeforeCommit: (branchHead: string, token: string) => Effect.Effect<void, DomainError>;
+	readonly commitParent: 'branch-head' | 'snapshot';
+	readonly forcePush: boolean;
+	readonly checkBeforeBranchUpdate: (branchHead: string, token: string) => Effect.Effect<void, DomainError>;
+	readonly pullRequestBody: (
+		body: string,
+		existing: OpenOrUpdatedPullRequest | undefined,
+		token: string,
+	) => Effect.Effect<string, DomainError>;
+	readonly reusesOnlyOpenPullRequests: boolean;
+}
+export const versionPullRequestBranchPolicy: PullRequestBranchPolicy = {
+	editsAlreadyOnBranch: [],
+	checkExistingBranchBeforeCommit: () => Effect.void,
+	commitParent: 'branch-head',
+	forcePush: false,
+	checkBeforeBranchUpdate: () => Effect.void,
+	pullRequestBody: body => Effect.succeed(body),
+	reusesOnlyOpenPullRequests: false,
+};
 export interface PullRequestDraft<R = never> {
 	readonly snapshot: Snapshot;
 	readonly branch: string;
@@ -54,10 +81,8 @@ export interface PullRequestDraft<R = never> {
 	readonly edits: Edit[];
 	readonly expectedHead?: string | undefined;
 	readonly checkpoint?: ((head: string) => Effect.Effect<void, DomainError, R>) | undefined;
-	readonly setupEdits?: Edit[] | undefined;
-	readonly existingPull?: number | undefined;
-	readonly takeOver?: boolean;
 	readonly coAuthored?: boolean;
+	readonly branchPolicy?: PullRequestBranchPolicy;
 }
 export function pullRequest<R = never>(
 	gateway: RepositoryGateway,
@@ -71,18 +96,16 @@ export function pullRequest<R = never>(
 		edits,
 		expectedHead,
 		checkpoint,
-		setupEdits,
-		existingPull,
-		takeOver = false,
 		coAuthored = false,
+		branchPolicy = versionPullRequestBranchPolicy,
 	} = draft;
 	return Effect.gen(function*() {
 		const { name, id } = snapshot.repository;
 		const token = yield* gateway.token(name, id, {
 			contents: 'write',
 			pull_requests: 'write',
-			...(edits.some(edit => edit.path.startsWith('.github/workflows/'))
-					|| setupEdits?.some(edit => edit.path.startsWith('.github/workflows/'))
+			...(edits.some(edit => isWorkflowPath(edit.path))
+					|| branchPolicy.editsAlreadyOnBranch.some(edit => isWorkflowPath(edit.path))
 				? { workflows: 'write' as const }
 				: {}),
 		});
@@ -95,25 +118,16 @@ export function pullRequest<R = never>(
 		if (existing && (!expectedHead || expectedHead !== base)) {
 			return yield* precondition('Branch changed; preserve user edits and review the conflict');
 		}
-		if (existing && setupEdits && !takeOver) {
-			const changed = (yield* gateway.read(comparisonSchema, `/repos/${name}/compare/${snapshot.sha}...${base}`, token))
-				.files;
-			if (changed.length >= 300 || changed.some(file => !setupEdits.some(edit => edit.path === file.filename))) {
-				return yield* precondition('Setup branch contains unrelated changes; review it before refreshing');
-			}
-			for (const edit of setupEdits) {
-				if ((yield* gateway.file(name, edit.path, base, token)) !== edit.after) {
-					return yield* precondition(`Setup branch was edited: ${edit.path}`);
-				}
-			}
-		}
+		if (existing) yield* branchPolicy.checkExistingBranchBeforeCommit(base, token);
 		const head = yield* editCommit(
 			gateway,
 			name,
 			token,
-			setupEdits ? snapshot.sha : base,
+			branchPolicy.commitParent === 'snapshot' ? snapshot.sha : base,
 			edits,
-			coAuthored ? `${title}\n\n${coAuthor}` : title,
+			coAuthored
+				? `${title}\n\n${coAuthorTrailer({ login: yield* gateway.ownerLogin(), id: gateway.ownerId })}`
+				: title,
 		);
 		const rules = yield* gateway.read(
 			Schema.NullOr(mutableArray(ruleSchema)),
@@ -129,19 +143,14 @@ export function pullRequest<R = never>(
 				return yield* precondition('Preparation commit does not satisfy the branch signature requirement');
 			}
 		}
-		if (existingPull !== undefined) {
-			const pull = yield* gateway.read(pullSchema, `/repos/${name}/pulls/${existingPull}`, token);
-			if (
-				pull.state !== 'open' || pull.head.sha !== base || pull.head.ref !== branch || pull.head.repo.id !== id
-			) return yield* precondition('Setup pull request changed during refresh');
-		}
+		yield* branchPolicy.checkBeforeBranchUpdate(base, token);
 		if (checkpoint) yield* checkpoint(head);
 		if (existing) {
 			yield* gateway.call(
 				`/repos/${name}/git/refs/heads/${encodeURIComponent(branch)}`,
 				token,
 				'PATCH',
-				{ sha: head, force: setupEdits !== undefined },
+				{ sha: head, force: branchPolicy.forcePush },
 			);
 		} else {
 			yield* gateway.call(`/repos/${name}/git/refs`, token, 'POST', {
@@ -149,7 +158,7 @@ export function pullRequest<R = never>(
 				sha: head,
 			});
 		}
-		return yield* finishPullRequest(gateway, snapshot, branch, title, body, head, token);
+		return yield* finishPullRequest(gateway, snapshot, branch, title, body, head, token, branchPolicy);
 	});
 }
 function editCommit(
@@ -202,7 +211,7 @@ export function commitVersion<R = never>(
 		const { name, id, defaultBranch } = snapshot.repository;
 		const token = yield* gateway.token(name, id, {
 			contents: 'write',
-			...(edits.some(edit => edit.path.startsWith('.github/workflows/')) ? { workflows: 'write' as const } : {}),
+			...(edits.some(edit => isWorkflowPath(edit.path)) ? { workflows: 'write' as const } : {}),
 		});
 		const branch = encodeURIComponent(defaultBranch);
 		let commit = head;
@@ -237,7 +246,7 @@ export function commitVersion<R = never>(
 		return { url: `https://github.com/${name}/commit/${commit}`, head: commit, kind: 'commit' as const };
 	});
 }
-/** Bind release execution to the merged preparation pull request. */
+/** Bind release execution to the merged version PR. */
 function mergedPreparationPull(
 	gateway: RepositoryGateway,
 	repository: string,
@@ -246,12 +255,12 @@ function mergedPreparationPull(
 	token: string,
 ): Effect.Effect<{ mergeSha: string; base: string; defaultBranch: string; head: string }, DomainError> {
 	return Effect.gen(function*() {
-		const number = yield* preparationPullNumber(repository, result.url);
+		const number = yield* pullRequestNumber(repository, result.url, 'version PR');
 		const pull = yield* gateway.read(pullSchema, `/repos/${repository}/pulls/${number}`, token);
 		const base = pull.base;
 		const mergeSha = pull.merged === true ? yield* gateway.mergeCommit(repository, number, token) : undefined;
 		if (!mergeSha || base.repo.id !== repositoryId) {
-			return yield* precondition('The preparation PR is not merged');
+			return yield* precondition('The version PR is not merged');
 		}
 		return { mergeSha, base: base.ref, defaultBranch: base.repo.default_branch, head: pull.head.sha };
 	});
@@ -267,7 +276,7 @@ export function preparedSnapshot(
 	return Effect.gen(function*() {
 		const token = yield* gateway.token(repository, repositoryId, { contents: 'read', pull_requests: 'read' });
 		const pull = yield* mergedPreparationPull(gateway, repository, repositoryId, result, token);
-		if (pull.head !== result.head) return yield* precondition('The preparation PR is not merged');
+		if (pull.head !== result.head) return yield* precondition('The version PR is not merged');
 		if (pull.mergeSha !== (yield* Effect.fromResult(sha(target)))) {
 			return yield* precondition('Target is not the merged preparation revision');
 		}
@@ -299,7 +308,7 @@ export function preparationMerge(
 				token,
 			);
 			if (carried.status !== 'ahead') {
-				return yield* precondition('The merged preparation PR no longer carries its version commit');
+				return yield* precondition('The merged version PR no longer carries its version commit');
 			}
 		}
 		const comparison = yield* gateway.read(
@@ -353,10 +362,19 @@ export function resumePreparation(
 		if (!existing) {
 			yield* gateway.call(`/repos/${name}/git/refs`, token, 'POST', { ref: `refs/heads/${branch}`, sha: head });
 		}
-		return yield* finishPullRequest(gateway, snapshot, branch, title, body, head, token);
+		return yield* finishPullRequest(
+			gateway,
+			snapshot,
+			branch,
+			title,
+			body,
+			head,
+			token,
+			versionPullRequestBranchPolicy,
+		);
 	});
 }
-/** Refresh setup documentation without creating an empty commit or overwriting branch edits. */
+/** Refresh the pull request text without creating an empty commit or overwriting branch edits. */
 export function refreshPullRequest(
 	gateway: RepositoryGateway,
 	snapshot: Snapshot,
@@ -364,6 +382,7 @@ export function refreshPullRequest(
 	title: string,
 	body: string,
 	expectedHead: string,
+	branchPolicy: PullRequestBranchPolicy = versionPullRequestBranchPolicy,
 ): Effect.Effect<{ url: string; head: string }, DomainError> {
 	return Effect.gen(function*() {
 		const token = yield* gateway.token(snapshot.repository.name, snapshot.repository.id, {
@@ -378,7 +397,7 @@ export function refreshPullRequest(
 		if (!current || current.object.sha !== expectedHead) {
 			return yield* precondition('Branch changed; preserve user edits and review the conflict');
 		}
-		return yield* finishPullRequest(gateway, snapshot, branch, title, body, expectedHead, token);
+		return yield* finishPullRequest(gateway, snapshot, branch, title, body, expectedHead, token, branchPolicy);
 	});
 }
 export function enableAutoMerge(
@@ -387,11 +406,11 @@ export function enableAutoMerge(
 	repositoryId: number,
 	url: string,
 	method: AutoMergeMethod,
-	subject: 'version PR' | 'setup PR',
+	subject: PullRequestSubject,
 ): Effect.Effect<AutoMerge, DomainError> {
 	return Effect.gen(function*() {
 		const token = yield* gateway.token(repository, repositoryId, { contents: 'write', pull_requests: 'write' });
-		const number = yield* preparationPullNumber(repository, url);
+		const number = yield* pullRequestNumber(repository, url, subject);
 		const pull = yield* gateway.read(pullSchema, `/repos/${repository}/pulls/${number}`, token);
 		const response = yield* gateway.read(autoMergeSchema, '/graphql', token, 'POST', {
 			query:
@@ -413,7 +432,8 @@ export function enableAutoMerge(
 		const note =
 			`Beepboop could not turn on ${method} auto-merge for this ${subject}. GitHub said: ${reason}. The PR stays open until you merge it.`;
 		yield* gateway.call(`/repos/${repository}/issues/${number}/comments`, token, 'POST', { body: note }).pipe(
-			Effect.ignore,
+			Effect.asVoid,
+			logRecovered('pull-request.auto-merge-note-failed', { repository, number }),
 		);
 		return { method, state: 'refused' as const, note };
 	});
@@ -428,7 +448,7 @@ export function restatePreparation(
 ): Effect.Effect<void, DomainError> {
 	return Effect.gen(function*() {
 		const token = yield* gateway.token(repository, repositoryId, { pull_requests: 'write' });
-		const number = yield* preparationPullNumber(repository, url);
+		const number = yield* pullRequestNumber(repository, url, 'version PR');
 		const pull = yield* gateway.read(pullSchema, `/repos/${repository}/pulls/${number}`, token);
 		const body = typeof pull.body === 'string' ? pull.body : '';
 		if (pull.state !== 'open' || !body.includes(previous)) return;
@@ -443,6 +463,7 @@ function finishPullRequest(
 	body: string,
 	head: string,
 	token: string,
+	branchPolicy: PullRequestBranchPolicy,
 ): Effect.Effect<{ url: string; head: string }, DomainError> {
 	return Effect.gen(function*() {
 		const { name } = snapshot.repository;
@@ -452,37 +473,30 @@ function finishPullRequest(
 			`/repos/${name}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}`,
 			token,
 		)).filter(pull => pull.merged !== true && typeof pull.merged_at !== 'string');
-		const setup = setupBranches.includes(branch);
-		const pulls = setup ? unmerged.filter(pull => pull.state === 'open') : unmerged;
+		const pulls = branchPolicy.reusesOnlyOpenPullRequests ? unmerged.filter(pull => pull.state === 'open') : unmerged;
 		if (pulls.length > 1) {
 			return yield* precondition(`Several unmerged pull requests use ${branch}; keep one of them`);
 		}
 		if (pulls[0] && pulls[0].state !== 'open') {
 			return yield* precondition(
-				`The preparation PR #${pulls[0].number} was closed without merging. Reopen it to continue this release.`,
+				`The version PR #${pulls[0].number} was closed without merging. Reopen it to continue this release.`,
 			);
 		}
 		const existing = pulls[0];
-		const validBase = (pull: Decoded<typeof pullSchema>) =>
+		const validBase = (pull: OpenOrUpdatedPullRequest) =>
 			pull.base.ref === snapshot.repository.defaultBranch ? Effect.void : precondition(
-				`The preparation PR #${pull.number} targets ${pull.base.ref}; retarget it to ${snapshot.repository.defaultBranch} to continue this release.`,
+				`The version PR #${pull.number} targets ${pull.base.ref}; retarget it to ${snapshot.repository.defaultBranch} to continue this release.`,
 			);
 		if (existing) yield* validBase(existing);
-		const previousBody = typeof existing?.body === 'string' ? existing.body : '';
+		const placedBody = yield* branchPolicy.pullRequestBody(body, existing, token);
 		const pull = existing
 			? yield* gateway.read(pullSchema, `/repos/${name}/pulls/${existing.number}`, token, 'PATCH', {
 				title,
-				body: setup
-					? placeBlock(
-						previousBody,
-						setupBlock(body),
-						yield* previousRender(gateway, name, existing.number, previousBody, token),
-					)
-					: body,
+				body: placedBody,
 			})
 			: yield* gateway.read(pullSchema, `/repos/${name}/pulls`, token, 'POST', {
 				title,
-				body: setup ? `${setupBlock(body)}\n` : body,
+				body: placedBody,
 				head: branch,
 				base: snapshot.repository.defaultBranch,
 			});

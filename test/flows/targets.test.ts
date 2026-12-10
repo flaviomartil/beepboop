@@ -1,11 +1,13 @@
 import { expect, test } from 'bun:test';
 import { Validator } from '@cfworker/json-schema';
+import { defined } from '@root/test/support/defined.ts';
 import { Effect, Schema, Struct } from 'effect';
-import { discoverNpmTargets } from '@/discovery/managers/npm-targets.ts';
-import { emptyInventory } from '@/discovery/managers/registry.ts';
-import { targetsSchema } from '@/discovery/managers/targets.ts';
-import { binaries, binaryTargets, defaultBinaryTargets } from '@/domain/binary-platforms.ts';
+import { discoverNpmTargets } from '@/discovery/domain/managers/npm-targets.ts';
+import { emptyInventory } from '@/discovery/domain/managers/registry.ts';
+import { targetsSchema } from '@/discovery/domain/managers/targets.ts';
+import { binaries, binaryAssetName, binaryTargets, defaultBinaryTargets } from '@/domain/binary-platforms.ts';
 import type { Snapshot } from '@/domain/inventory.ts';
+import { fileSource, versionSourceText } from '@/domain/version-tags.ts';
 import type { Contract, Decoded, Encoded, ValidationContext } from '@/kernel/schema/structs.ts';
 import {
 	decodeSync,
@@ -21,8 +23,8 @@ import {
 } from '@/kernel/schema/structs.ts';
 import { npmManager } from '@/publication/registries/npm.ts';
 import { offeredTargets } from '@/setup/options.ts';
-import { assetName, binaryJobs } from '@/setup/workflows/binaries.ts';
-import { assertTargetsCurrent } from '@/tooling/schema/render';
+import { binaryJobs } from '@/setup/workflows/binaries.ts';
+import { assertTargetsCurrent } from '@/tooling/schema/render.ts';
 
 const fixture = (name: string) => Bun.file(new URL(`../fixtures/targets/${name}.json`, import.meta.url));
 const snapshot = (files: Record<string, string>, tags: string[] = []): Snapshot => ({
@@ -78,7 +80,11 @@ test('real npm descriptors discover every package with the correct shared versio
 		);
 		expect(result.diagnostics).toEqual([]);
 		expect(result.packages).toHaveLength(count);
-		expect(result.packages.every(pkg => pkg.versionSource === versionSource && pkg.generated && pkg.version)).toBe(
+		expect(
+			result.packages.every(pkg =>
+				versionSourceText(pkg.versionSource) === versionSource && pkg.generated && pkg.version
+			),
+		).toBe(
 			true,
 		);
 		if (name === 'actionlint') {
@@ -104,7 +110,9 @@ test('platform maps use declared dependencies and never invent npm names', async
 	const result = npmManager.discover(snapshot(files));
 	expect(result.diagnostics).toEqual([]);
 	expect(result.packages.map(pkg => pkg.name).sort()).toEqual(['@example/tool', ...Object.keys(dependencies)].sort());
-	expect(result.packages.every(pkg => pkg.versionSource === 'npm/tool/package.json#version')).toBe(true);
+	expect(result.packages.every(pkg => versionSourceText(pkg.versionSource) === 'npm/tool/package.json#version')).toBe(
+		true,
+	);
 	const inventory = emptyInventory();
 	expect(discoverNpmTargets(snapshot({ 'platforms.json': source }), inventory)).toBe(false);
 	expect(inventory.packages).toEqual([]);
@@ -283,7 +291,7 @@ test('independent platform maps own their facades and versions regardless of fil
 				expect(result.packages.find(pkg => pkg.name === `@example/${key}${suffix}`)).toMatchObject({
 					version,
 					manifest: `packages/${key}/scripts/platforms.json`,
-					versionSource: `packages/${key}/package.json#version`,
+					versionSource: fileSource(`packages/${key}/package.json`, 'version'),
 				});
 			}
 		}
@@ -308,7 +316,7 @@ test('shared maps support nested facades with independent versions and more spec
 				expect(result.packages.find(pkg => pkg.name === `@example/${key}${suffix}`)).toMatchObject({
 					version,
 					manifest: nested && key === 'b' ? 'packages/b/platforms.json' : 'scripts/platforms.json',
-					versionSource: `packages/${key}/package.json#version`,
+					versionSource: fileSource(`packages/${key}/package.json`, 'version'),
 				});
 			}
 		}
@@ -372,7 +380,7 @@ test('new Go platforms generate executable cross-build jobs and retain existing 
 			},
 		},
 	});
-	expect(assetName(go, 'windows-amd64')).toBe('tool-windows-amd64.exe');
+	expect(binaryAssetName(go, 'windows-amd64')).toBe('tool-windows-amd64.exe');
 });
 
 test('Rust Android and BSD targets install cross and preserve native auditable builds', () => {
@@ -433,12 +441,12 @@ test.each(['facade', 'platform', 'shim', 'bundle'])(
 			bundle: { name: 'bundle-b' },
 			versionSource: 'b/package.json#version',
 		};
-		if (kind === 'facade') b.facades[0]!.name = a.facades[0]!.name;
+		if (kind === 'facade') defined(b.facades[0]).name = defined(a.facades[0]).name;
 		if (kind === 'platform') {
 			b.scope = a.scope;
-			b.facades[0]!.pkg = a.facades[0]!.pkg;
+			defined(b.facades[0]).pkg = defined(a.facades[0]).pkg;
 		}
-		if (kind === 'shim') b.facades[0]!.shim = a.facades[0]!.shim;
+		if (kind === 'shim') defined(b.facades[0]).shim = defined(a.facades[0]).shim;
 		if (kind === 'bundle') b.bundle.name = a.bundle.name;
 		for (
 			const descriptors of [

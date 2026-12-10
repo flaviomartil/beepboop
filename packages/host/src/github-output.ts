@@ -1,5 +1,6 @@
 import { appendFileSync } from 'node:fs';
 import { Data, Effect, Result } from 'effect';
+import { hostEnvironment } from '@/host/host-environment.ts';
 
 export class OutputFailure extends Data.TaggedError('OutputFailure')<{ readonly message: string }> {}
 
@@ -12,7 +13,7 @@ export function outputEntry(name: string, value: string): Result.Result<string, 
 }
 
 export function writeOutput(name: string, value: string): Effect.Effect<void, OutputFailure> {
-	return Effect.suspend(() => writeOutputTo(process.env.GITHUB_OUTPUT, name, value));
+	return Effect.suspend(() => writeOutputTo(hostEnvironment().GITHUB_OUTPUT, name, value));
 }
 
 export function writeOutputTo(

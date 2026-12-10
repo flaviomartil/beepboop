@@ -105,9 +105,9 @@ export const binaries = withValidation(
 			).pipe(Schema.withDecodingDefault(Effect.succeed([...defaultBinaryTargets]))),
 		}).fields,
 	),
-	(release, context) => {
-		for (const build of release.builds) {
-			for (const target of release.targets) {
+	(binaries, context) => {
+		for (const build of binaries.builds) {
+			for (const target of binaries.targets) {
 				if (!supportedTargets(build.toolchain).includes(target)) {
 					context.addIssue({
 						code: 'custom',
@@ -168,7 +168,7 @@ export function leftOut(candidate: BinaryCandidate): string | undefined {
 export function unbuildable(candidate: BinaryCandidate, targets: readonly BinaryTarget[]): BinaryTarget[] {
 	return targets.filter(target => !candidate.targets.includes(target));
 }
-export interface Platform {
+export interface BuildPlatform {
 	names: Record<Exclude<AssetPlaceholder, 'name' | 'version'>, string>;
 	runner: string;
 	cargo: 'native' | 'cross' | false;
@@ -180,7 +180,7 @@ function platform(
 	node: [string, string],
 	uname: [string, string],
 	runner: string,
-): Platform {
+): BuildPlatform {
 	return {
 		names: {
 			ext: go[0] === 'windows' ? '.exe' : '',
@@ -197,7 +197,7 @@ function platform(
 		go: true,
 	};
 }
-export const platforms: Record<BinaryTarget, Platform> = {
+export const platforms: Record<BinaryTarget, BuildPlatform> = {
 	'linux-amd64': platform(
 		['linux', 'amd64'],
 		'x86_64-unknown-linux-gnu',
@@ -354,5 +354,31 @@ export const platforms: Record<BinaryTarget, Platform> = {
 };
 
 export function supportedTargets(toolchain: 'go' | 'cargo'): BinaryTarget[] {
-	return (Object.keys(platforms) as BinaryTarget[]).filter(target => !!platforms[target][toolchain]);
+	return binaryTargets.filter(target => platforms[target][toolchain] !== false);
+}
+
+export function binaryAssetName(build: BinaryBuild, target: BinaryTarget): string {
+	const names: Record<string, string> = { ...platforms[target].names, name: build.name, version: '{version}' };
+	return build.asset.replace(/\{([\w.]+)\}/g, (_, key: string) => names[key] ?? '');
+}
+
+export interface BinaryLeg {
+	build: string;
+	target: BinaryTarget;
+	job: string;
+	asset: string;
+}
+export function binaryLegs(release: BinaryRelease, version: string): BinaryLeg[] {
+	return release.builds.flatMap(build =>
+		release.targets.map(target => {
+			const names = platforms[target].names;
+			const label = build.toolchain === 'go' ? `${names['go.os']}/${names['go.arch']}` : names['rust.target'];
+			return {
+				build: build.name,
+				target,
+				job: `Build ${build.name} (${label})`,
+				asset: binaryAssetName(build, target).replaceAll('{version}', version),
+			};
+		})
+	);
 }

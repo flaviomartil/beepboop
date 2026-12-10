@@ -1,7 +1,7 @@
 import { Effect, Schema } from 'effect';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
 import { issueEventSchema } from '@/github/resources.ts';
 import type { GitHubRequests } from '@/github/transport.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
 import { looseStruct, mutableArray } from '@/kernel/schema/structs.ts';
 
 const issueList = mutableArray(looseStruct({
@@ -29,7 +29,7 @@ export function ensureIssue(
 export function mergeCommit(
 	github: GitHubRequests,
 	repository: string,
-	number: string,
+	number: number,
 	token: string,
 ): Effect.Effect<string | undefined, DomainError> {
 	return Effect.gen(function*() {

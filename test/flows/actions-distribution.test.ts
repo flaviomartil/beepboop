@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { commitAll, gitOutput, materialize } from '@root/test/support/actions.ts';
 import { Effect, Exit } from 'effect';
-import { publishDistribution } from '@/tooling/actions/distribute';
-import { releaseLevel } from '@/tooling/actions/release';
+import { publishDistribution } from '@/tooling/actions/distribute.ts';
+import { releaseLevel } from '@/tooling/actions/release.ts';
 
 const begin = [
 	'name: Begin',

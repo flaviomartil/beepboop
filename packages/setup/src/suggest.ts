@@ -1,25 +1,26 @@
 import { Effect } from 'effect';
-import { object } from '@/discovery/managers/manifest-editing.ts';
-import type { ReleaseGraph } from '@/discovery/release-graph/graph.ts';
-import { inferReleaseGraph } from '@/discovery/release-graph/graph.ts';
-import type { WorkflowEvidence } from '@/discovery/workflow-analysis/workflow-evidence.ts';
-import { workflowEvidence } from '@/discovery/workflow-analysis/workflow-evidence.ts';
+import type { ReleaseGraph } from '@/discovery/domain/release-graph/graph.ts';
+import type { WorkflowEvidence } from '@/discovery/domain/workflow-analysis/workflow-evidence.ts';
+import { workflowEvidence } from '@/discovery/domain/workflow-analysis/workflow-evidence.ts';
 import type { BinaryCandidate, BinaryRelease } from '@/domain/binary-platforms.ts';
 import { defaultBinaryTargets, unconfigured } from '@/domain/binary-platforms.ts';
-import { legacyConfiguration } from '@/domain/configuration/names.ts';
-import type { Configuration } from '@/domain/configuration/schema.ts';
+import type { Configuration, Stream, WorkflowBinding } from '@/domain/configuration/schema.ts';
+import { observeMode } from '@/domain/configuration/schema.ts';
 import type { Inventory, Package, Snapshot } from '@/domain/inventory.ts';
 import { packageId, selectorKey } from '@/domain/package-identity.ts';
 import { publishable } from '@/domain/package-publication.ts';
-import { versionFileSchema } from '@/domain/version-files.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import type { ReservedOperation } from '@/domain/release-operation.ts';
+import { configuredOperation, prepareOperation, releaseOperation } from '@/domain/release-operation.ts';
+import type { SetupChoices } from '@/domain/setup-choices-and-requests.ts';
+import { defaultStreamName, isStreamName } from '@/domain/stream-name.ts';
 import { tagPrefix } from '@/domain/version-tags.ts';
-import { workflowSetup } from '@/domain/workflow-setup.ts';
-import { fromSync } from '@/kernel/errors/classify.ts';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { mutableArray, safeDecode } from '@/kernel/schema/structs.ts';
+import { workflowPath } from '@/domain/workflow-path.ts';
+import { safeDecode } from '@/kernel/schema/structs.ts';
 import { adoptionChoices } from '@/setup/adoption.ts';
-import { completeTaggedStreams } from '@/setup/completion.ts';
-import type { SetupChoices, SetupWorkflow } from '@/setup/types.ts';
+import { preparationWorkflowOf } from '@/setup/choices.ts';
+import { addGeneratedWorkflowsToObservedTagStreams } from '@/setup/observed-tag-stream-workflows.ts';
+import type { SetupWorkflow } from '@/setup/types.ts';
 import { actionReleaseOffer } from '@/setup/workflows/action-release.ts';
 
 export function requirablePackage(pkg: Package | undefined): boolean {
@@ -35,33 +36,17 @@ export function withRegistryStatus(inventory: Inventory, stored: Inventory | und
 		}),
 	};
 }
-/** Suggestions are editable policy, never permission to apply or publish. */
-export function storedConfiguration(snapshot: Snapshot): Effect.Effect<Record<string, unknown>, DomainError> {
-	return fromSync(() => object(legacyConfiguration(JSON.parse(snapshot.files['.github/beepboop.json'] ?? '{}'))));
-}
 export function evidence(snapshot: Snapshot, inventory: Inventory): Effect.Effect<WorkflowEvidence[], DomainError> {
 	return Effect.forEach(
 		inventory.workflows,
 		w =>
-			Effect.fromResult(workflowEvidence(w.file, snapshot.files[`.github/workflows/${w.file}`] ?? '')).pipe(
+			Effect.fromResult(workflowEvidence(w.file, snapshot.files[workflowPath(w.file)] ?? '')).pipe(
 				Effect.map(evidence => ({ ...evidence, ...(w.tagPatterns?.length ? { tagPatterns: w.tagPatterns } : {}) })),
 			),
 	);
 }
-export function suggestSetup(
-	snapshot: Snapshot,
-	inventory: Inventory,
-	resolved?: Configuration,
-): Effect.Effect<SetupChoices, DomainError> {
-	return Effect.gen(function*() {
-		const raw = yield* storedConfiguration(snapshot);
-		const workflows = yield* evidence(snapshot, inventory);
-		return suggested(snapshot, raw, workflows, inventory, inferReleaseGraph(snapshot, inventory), resolved);
-	});
-}
 export function suggested(
 	snapshot: Snapshot,
-	raw: Record<string, unknown>,
 	workflows: WorkflowEvidence[],
 	inventory: Inventory,
 	graph: ReleaseGraph,
@@ -69,43 +54,40 @@ export function suggested(
 	saved?: SetupChoices,
 	candidates: readonly BinaryCandidate[] = [],
 ): SetupChoices {
-	const configured = resolved?.streams ?? object(raw.streams);
-	const revision = resolved?.actionsRevision
-		?? (typeof raw.actionsRevision === 'string' ? raw.actionsRevision : undefined)
-		?? saved?.actionsRevision;
-	const names = new Set([...Object.keys(configured), ...workflows.flatMap(w => w.roles.map(role => role.stream))]);
+	const configured = resolved?.streams ?? {};
+	const revision = resolved?.actionsRevision ?? saved?.actionsRevision;
+	const names = new Set([
+		...Object.keys(configured).filter(isStreamName),
+		...workflows.flatMap(w => w.roles.map(role => role.stream)),
+	]);
 	if (!names.size) {
 		const adopted = adoptionChoices(graph, inventory, snapshot.repository.name);
-		if (adopted.length) return { streams: completeTaggedStreams(adopted, snapshot, inventory, graph) };
-		names.add('main');
+		if (adopted.length) {
+			return { streams: addGeneratedWorkflowsToObservedTagStreams(adopted, snapshot, inventory, graph) };
+		}
+		names.add(defaultStreamName);
 	}
+	const key = (reference: string) => selectorKey(reference, inventory.packages);
 	const streams: SetupChoices['streams'] = [];
 	for (const name of names) {
-		const current = object(configured[name]);
-		const packages = Array.isArray(current.packages)
-			? current.packages.map(value => selectorKey(String(value), inventory.packages))
-			: [];
-		const covered = Array.isArray(current.packages)
-			? packages
-			: inventory.packages.filter(publishable).map(packageId);
-		const observe = Object.entries(object(current.workflows)).flatMap(([binding, value]) => {
-			const workflow = object(value);
-			if (workflow.mode !== 'observe' || typeof workflow.file !== 'string') return [];
-			const needs = Array.isArray(workflow.needs) ? workflow.needs.map(String) : [];
+		const current: Stream | undefined = configured[name];
+		const packages = current?.packages?.map(key) ?? [];
+		const covered = current?.packages ? packages : inventory.packages.filter(publishable).map(packageId);
+		const observe = Object.entries(current?.workflows ?? {}).flatMap(([binding, workflow]) => {
+			if (workflow.mode !== observeMode) return [];
+			const needs = workflow.needs ?? [];
 			return [{
 				name: binding,
 				file: workflow.file,
-				...(typeof workflow.ref === 'string' ? { ref: workflow.ref } : {}),
-				publications: Array.isArray(workflow.publications)
-					? workflow.publications.map(id => selectorKey(String(id), inventory.packages))
-					: covered,
-				...(needs.length ? { needs } : {}),
+				...(workflow.ref === undefined ? {} : { ref: workflow.ref }),
+				publications: workflow.publications?.map(key) ?? covered,
+				...(needs.length ? { needs: [...needs] } : {}),
 			}];
 		});
-		const source = object(current.versionSource);
-		const versionSource: SetupChoices['streams'][number]['versionSource'] =
-			source.kind === 'tags' && typeof source.prefix === 'string' ? { kind: 'tags', prefix: source.prefix } : undefined;
-		const selected = Array.isArray(current.packages) || observe.length
+		const versionSource: SetupChoices['streams'][number]['versionSource'] = current?.versionSource
+			? { kind: 'tags', prefix: current.versionSource.prefix }
+			: undefined;
+		const selected = current?.packages || observe.length
 			? covered
 			: inventory.packages.filter(pkg =>
 				publishable(pkg) && (
@@ -113,17 +95,16 @@ export function suggested(
 				)
 			).map(packageId);
 		const previous = saved?.streams.find(stream => stream.name === name);
-		const generator = (binding: Record<string, unknown>, before: SetupWorkflow | undefined) => {
-			const stored = safeDecode(workflowSetup, binding.setup);
-			if (stored.success) return stored.data;
+		const generator = (binding: WorkflowBinding, before: SetupWorkflow | undefined) => {
+			if (binding.setup) return binding.setup;
 			if (!before || before.file !== binding.file) return undefined;
 			const { file: _file, ...input } = before;
 			return input;
 		};
-		const choose = (operation: 'prepare' | 'promote'): SetupWorkflow | undefined => {
-			const binding = object(object(current[operation]).workflow);
-			const input = typeof binding.file === 'string' ? generator(binding, previous?.[operation]) : undefined;
-			if (typeof binding.file === 'string' && input) {
+		const choose = (operation: ReservedOperation): SetupWorkflow | undefined => {
+			const binding = current?.[operation].workflow;
+			const input = binding ? generator(binding, previous?.[operation]) : undefined;
+			if (binding && input) {
 				const role = workflows.find(w => w.file === binding.file)?.roles.find(entry =>
 					entry.stream === name && entry.operation === operation
 				);
@@ -131,7 +112,7 @@ export function suggested(
 				return { ...input, file: binding.file, ...(job === undefined ? {} : { job }) };
 			}
 			const matches = workflows.filter(w => w.roles.some(role => role.stream === name && role.operation === operation));
-			const evidence = typeof binding.file === 'string'
+			const evidence = binding
 				? workflows.find(w => w.file === binding.file)
 				: matches.length === 1
 				? matches[0]
@@ -140,51 +121,40 @@ export function suggested(
 			return {
 				file: evidence.file,
 				job: evidence.roles.find(role => role.stream === name && role.operation === operation)?.job,
-				triggers: 'review' as const,
+				existingTriggers: 'keep-and-report' as const,
 				commands: '',
 				publicationSteps: {},
 			};
 		};
-		const operations = Object.entries(object(current.workflows)).flatMap(([operation, value]) => {
-			const binding = object(value);
-			if (binding.mode === 'observe' || typeof binding.file !== 'string') return [];
+		const operations = Object.entries(current?.workflows ?? {}).flatMap(([operation, binding]) => {
+			const configuredName = safeDecode(configuredOperation, operation);
+			if (!configuredName.success || binding.mode === observeMode) return [];
 			const before = previous?.operations?.find(entry => entry.name === operation);
 			const input = generator(binding, before);
-			const needs = Array.isArray(binding.needs) ? binding.needs.map(String) : [];
+			const needs = [...(binding.needs ?? [])];
 			const backfill = binding.backfill === true;
 			if (!input || (!backfill && !needs.length)) return [];
-			const needsJobs = object(binding.needsJobs);
+			const needsJobs = binding.needsJobs ?? {};
 			return [{
 				...input,
-				name: operation,
+				name: configuredName.data,
 				file: binding.file,
 				needs,
 				...(backfill ? { backfill: true as const } : {}),
 				...(Object.keys(needsJobs).length
-					? {
-						needsJobs: Object.fromEntries(
-							Object.entries(needsJobs).map(([key, jobs]) => [key, Array.isArray(jobs) ? jobs.map(String) : []]),
-						),
-					}
+					? { needsJobs: Object.fromEntries(Object.entries(needsJobs).map(([needed, jobs]) => [needed, [...jobs]])) }
 					: {}),
-				publications: Array.isArray(binding.publications)
-					? binding.publications.map(id => selectorKey(String(id), inventory.packages))
-					: [],
+				publications: binding.publications?.map(key) ?? [],
 			}];
 		});
-		const needs = object(current.needs);
-		const versionFiles = safeDecode(mutableArray(versionFileSchema), current.versionFiles);
-		const companionModules = Array.isArray(current.companionModules)
-			? current.companionModules.map(value => selectorKey(String(value), inventory.packages))
-			: [];
-		const policy = object(object(object(current.promote).workflow).refs);
-		const distribution = object(policy.distribution);
-		const aliasPolicy = object(object(object(current.workflows).aliases).refs);
-		const actionRelease = actionReleaseOffer(snapshot) && policy.immutable === true && policy.signed === true
-				&& Array.isArray(aliasPolicy.aliases) && aliasPolicy.aliases.includes('major')
-				&& aliasPolicy.aliases.includes('minor')
-			? Array.isArray(distribution.files) && distribution.files.every(file => typeof file === 'string')
-				? { kind: 'distribution' as const, files: distribution.files }
+		const publicationNeeds = current?.publicationNeeds ?? {};
+		const companionModules = current?.companionModules?.map(key) ?? [];
+		const policy = current?.release.workflow?.refs;
+		const aliasPolicy = current?.workflows.aliases?.refs;
+		const actionRelease = actionReleaseOffer(snapshot) && policy?.immutable === true && policy.signed
+				&& aliasPolicy?.aliases.includes('major') && aliasPolicy.aliases.includes('minor')
+			? policy.distribution
+				? { kind: 'distribution' as const, files: policy.distribution.files }
 				: { kind: 'source' as const }
 			: undefined;
 		streams.push({
@@ -193,29 +163,25 @@ export function suggested(
 			...(observe.length ? { observe } : {}),
 			...(versionSource ? { versionSource } : {}),
 			...(companionModules.length ? { companionModules } : {}),
-			...(versionFiles.success && versionFiles.data.length ? { versionFiles: versionFiles.data } : {}),
-			...(Object.keys(needs).length
+			...(current?.versionFiles?.length ? { versionFiles: current.versionFiles } : {}),
+			...(Object.keys(publicationNeeds).length
 				? {
-					needs: Object.fromEntries(
-						Object.entries(needs).map(([key, values]) => [key, Array.isArray(values) ? values.map(String) : []]),
+					publicationNeeds: Object.fromEntries(
+						Object.entries(publicationNeeds).map(([needed, values]) => [needed, [...values]]),
 					),
 				}
 				: {}),
 			...(operations.length ? { operations } : {}),
 			packages: selected,
-			versioning: current.versioning === 'independent' || current.versioning === 'none'
-				? current.versioning
-				: 'workspace',
-			required: Array.isArray(current.required)
-				? current.required.map(value => selectorKey(String(value), inventory.packages))
+			versionScope: current?.versionScope ?? 'one-for-stream',
+			mustPublish: current
+				? current.mustPublish.map(key)
 				: selected.filter(id => requirablePackage(inventory.packages.find(pkg => packageId(pkg) === id))),
-			prepare: choose('prepare'),
-			promote: proposeBinaries(
-				choose('promote'),
-				safeDecode(workflowSetup, object(object(current.promote).workflow).setup).success
-					|| observe.some(entry =>
-						entry.publications.includes(selectorKey(`pkg:github/${snapshot.repository.name}`, inventory.packages))
-					),
+			prepare: preparationWorkflowOf(choose(prepareOperation)),
+			release: proposeBinaries(
+				choose(releaseOperation),
+				current?.release.workflow?.setup !== undefined
+					|| observe.some(entry => entry.publications.includes(key(`pkg:github/${snapshot.repository.name}`))),
 				candidates.filter(candidate => selected.includes(candidate.package)),
 			),
 		});
@@ -223,12 +189,12 @@ export function suggested(
 	return { streams, ...(revision ? { actionsRevision: revision } : {}) };
 }
 function proposeBinaries(
-	promote: SetupWorkflow | undefined,
+	releaseWorkflow: SetupWorkflow | undefined,
 	held: boolean,
 	candidates: readonly BinaryCandidate[],
 ): SetupWorkflow | undefined {
-	if (!promote || held || promote.binaries || !candidates.length) return promote;
-	return { ...promote, binaries: binaryRelease(candidates) };
+	if (!releaseWorkflow || held || releaseWorkflow.binaries || !candidates.length) return releaseWorkflow;
+	return { ...releaseWorkflow, binaries: binaryRelease(candidates) };
 }
 export function binaryRelease(candidates: readonly BinaryCandidate[]): BinaryRelease {
 	const proposed = unconfigured(candidates, []);

@@ -1,8 +1,8 @@
 import { expect, spyOn, test } from 'bun:test';
 import { MemoryStorage } from '@root/test/support/do-storage.ts';
 import { Effect, Exit, Layer, Schema } from 'effect';
-import type { DomainError } from '@/kernel/errors/domain-error.ts';
-import { precondition, upstream } from '@/kernel/errors/domain-error.ts';
+import type { DomainError } from '@/domain/problems/domain-error.ts';
+import { precondition, upstream } from '@/domain/problems/domain-error.ts';
 import { decodeSync, looseStruct } from '@/kernel/schema/structs.ts';
 import { DurableStorage } from '@/persistence/durable/storage.ts';
 import type { InboxEntry, Observation } from '@/release/adapters/do/keys.ts';

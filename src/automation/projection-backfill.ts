@@ -1,7 +1,7 @@
 import { Effect } from 'effect';
-import { Store } from '@/automation/store';
-import type { Sql, SqlDatabase } from '@/persistence/d1/database';
-import { sql } from '@/persistence/d1/database';
+import { Store } from '@/automation/store.ts';
+import type { Sql, SqlDatabase } from '@/persistence/d1/database.ts';
+import { sql } from '@/persistence/d1/database.ts';
 import { CompletionStore } from '@/release/adapters/d1/completions.ts';
 
 export class ProjectionBackfill {

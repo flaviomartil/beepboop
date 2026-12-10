@@ -1,38 +1,13 @@
-import type { Status, Tone } from '@/contract/views';
+import type { Status, Tone } from '@/contract/views.ts';
+import { executionTone } from '@/contract/views.ts';
 import type { RepositoryRecord } from '@/domain/inventory.ts';
-import type { Readiness } from '@/domain/repository';
-import { readiness } from '@/domain/repository';
+import { prepareOperation, releaseOperation } from '@/domain/release-operation.ts';
+import type { Readiness } from '@/domain/repository.ts';
+import { readiness } from '@/domain/repository.ts';
+import type { WinGetSubmissionState } from '@/domain/winget-submission.ts';
 import type { DeliveryState, NotificationDelivery } from '@/notifications/notification.ts';
-import type { Publication } from '@/publication/publication.ts';
-import type { WinGetSubmission } from '@/publication/winget/submission.ts';
-import type { ExecutionState } from '@/release/domain/execution/types.ts';
-import type { ReleaseSetState, releaseSummaries } from '@/release/domain/summaries.ts';
-import { activeStates, checksPolicy, publishesAutomatically, runStateLabel } from '@/release/domain/summaries.ts';
-
-export const executionTone = {
-	pending: 'waiting',
-	'awaiting-approval': 'warn',
-	blocked: 'warn',
-	ready: 'active',
-	dispatching: 'active',
-	running: 'active',
-	verifying: 'waiting',
-	succeeded: 'ok',
-	failed: 'error',
-	cancelled: 'error',
-	uncertain: 'warn',
-} as const satisfies Record<ExecutionState, Tone>;
-
-export const publicationTone = {
-	waiting: 'waiting',
-	pending: 'waiting',
-	'rate-limited': 'waiting',
-	succeeded: 'ok',
-	failed: 'error',
-	cancelled: 'error',
-	uncertain: 'warn',
-	skipped: 'neutral',
-} as const satisfies Record<Publication['outcome'] | 'waiting', Tone>;
+import type { ReleaseSetState, ReleaseSummary } from '@/release/domain/summaries.ts';
+import { checksPolicy, executionStateLabel, releaseProgress } from '@/release/domain/summaries.ts';
 
 export const submissionTone = {
 	pending: 'waiting',
@@ -40,18 +15,24 @@ export const submissionTone = {
 	merged: 'ok',
 	closed: 'warn',
 	failed: 'error',
-} as const satisfies Record<WinGetSubmission['state'], Tone>;
+} as const satisfies Record<WinGetSubmissionState, Tone>;
 
 export const releaseSetTone = {
 	succeeded: 'ok',
-	'needs attention': 'warn',
-	'waiting for you to publish': 'waiting',
-	'in progress': 'active',
+	attention: 'warn',
+	'awaiting-approval': 'waiting',
+	'in-progress': 'active',
 } as const satisfies Record<ReleaseSetState, Tone>;
+
+export const releaseSetLabels = {
+	succeeded: 'succeeded',
+	attention: 'needs attention',
+	'awaiting-approval': 'waiting for you to publish',
+	'in-progress': 'in progress',
+} as const satisfies Record<ReleaseSetState, string>;
 
 const deliveryTone = {
 	pending: 'waiting',
-	sending: 'active',
 	delivered: 'ok',
 	failed: 'error',
 } as const satisfies Record<DeliveryState, Tone>;
@@ -59,8 +40,6 @@ const deliveryTone = {
 export function deliveryStatus(delivery: NotificationDelivery): Status {
 	const label = delivery.state === 'delivered'
 		? 'Delivered'
-		: delivery.state === 'sending'
-		? `Sending (${delivery.attempts})`
 		: delivery.state === 'failed'
 		? 'Failed'
 		: `Retrying (${delivery.attempts})`;
@@ -71,26 +50,32 @@ export function shownReason(reason: string | undefined): string | undefined {
 	return reason?.replace(/\b[0-9a-f]{32,64}\b/g, id => id.slice(0, 12));
 }
 
-function releaseState(release: ReturnType<typeof releaseSummaries>[number]): Status {
+function releaseState(release: ReleaseSummary): Status {
 	const { latest } = release;
-	if (publishesAutomatically(latest)) {
-		return { tone: 'active', label: shownReason(latest.reason) ?? runStateLabel(latest), detail: checksPolicy };
+	const progress = releaseProgress(release);
+	switch (progress.kind) {
+		case 'publishing-automatically':
+			return { tone: 'active', label: shownReason(latest.reason) ?? executionStateLabel(latest), detail: checksPolicy };
+		case 'awaiting-approval':
+			return { tone: 'warn', label: 'Waiting for you to publish' };
+		case 'attention':
+			return { tone: 'warn', label: 'Needs attention' };
+		case 'in-progress':
+			return { tone: 'active', label: 'In progress' };
+		case 'waiting-to-start':
+			return { tone: 'waiting', label: 'Waiting to start' };
+		case 'verified':
+			return { tone: 'ok', label: release.version ? `✓ ${release.version}` : '✓' };
+		case 'publishing':
+			return { tone: 'active', label: 'Publishing' };
+		case 'prepared':
+			return { tone: 'waiting', label: 'Prepared', detail: 'No release execution yet' };
+		case 'execution':
+			return { tone: executionTone[progress.state], label: executionStateLabel(latest) };
 	}
-	if (latest.state === 'awaiting-approval') return { tone: 'warn', label: 'Waiting for you to publish' };
-	if (release.attention) return { tone: 'warn', label: 'Needs attention' };
-	if (activeStates.includes(latest.state)) return { tone: 'active', label: 'In progress' };
-	if (latest.state === 'pending') return { tone: 'waiting', label: 'Waiting to start' };
-	if (release.publications.length && release.verified === release.publications.length) {
-		return { tone: 'ok', label: release.version ? `✓ ${release.version}` : '✓' };
-	}
-	if (release.publishing) return { tone: 'active', label: 'Publishing' };
-	if (latest.state === 'succeeded' && latest.operation === 'prepare') {
-		return { tone: 'waiting', label: 'Prepared', detail: 'No publication run yet' };
-	}
-	return { tone: executionTone[latest.state], label: runStateLabel(latest) };
 }
 
-export function releaseStatus(release: ReturnType<typeof releaseSummaries>[number]): Status {
+export function releaseStatus(release: ReleaseSummary): Status {
 	const status = releaseState(release);
 	const count = release.publications.length
 		? `${release.verified} of ${release.publications.length} required publications verified`
@@ -98,12 +83,12 @@ export function releaseStatus(release: ReturnType<typeof releaseSummaries>[numbe
 	return { ...status, detail: status.detail ? `${status.detail}\n${count}` : count };
 }
 
-export function runLabel(operation: string): string {
-	return operation === 'prepare'
-		? 'Preparation run'
-		: operation === 'promote'
-		? 'Publication run'
-		: `${operation} run`;
+export function executionLabel(operation: string): string {
+	return operation === prepareOperation
+		? 'Preparation execution'
+		: operation === releaseOperation
+		? 'Release execution'
+		: `${operation} execution`;
 }
 
 const repositoryStatuses = {

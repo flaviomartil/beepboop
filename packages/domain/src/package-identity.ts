@@ -1,17 +1,23 @@
 import { Result } from 'effect';
-import { identifiedManagers, legacyJsrIdentity } from '@/domain/catalog.ts';
+import { identifiedManagers, legacyJsrIdentity, managerSpec } from '@/domain/catalog.ts';
 import type { Package } from '@/domain/inventory.ts';
 import { publishable } from '@/domain/package-publication.ts';
 import type { InvalidPackageUrl, PackageIdentity } from '@/domain/purl/index.ts';
 import { invalidPackageUrl, packageIdentity, parsePackageIdentity, purl } from '@/domain/purl/index.ts';
 
 export type PackageRecord = Pick<Package, 'manager' | 'name' | 'version' | 'identity'>;
+export function publishedVersion(manager: Package['manager'], version: string): string {
+	return manager === 'goreleaser' ? `v${version.replace(/^v/, '')}` : version;
+}
+function identityVersion(type: string, manager: Package['manager'], version: string): string {
+	return type === 'github' ? publishedVersion(manager, version) : version;
+}
 /** Legacy records acquire a typed identity at the boundary; adapters stay independent of purl types. */
 export function parseIdentity(
 	pkg: PackageRecord,
 	repository?: string,
 ): Result.Result<PackageIdentity, InvalidPackageUrl> {
-	if (pkg.identity) return parseReleaseIdentity(pkg.identity);
+	if (pkg.identity) return parseIdentityUpgradingLegacyTypes(pkg.identity);
 	if (pkg.manager === 'jsr') {
 		const [namespace, name] = pkg.name.split('/');
 		if (!namespace?.startsWith('@') || !name) {
@@ -26,14 +32,15 @@ export function parseIdentity(
 			),
 		);
 	}
-	const type = pkg.manager === 'go' && pkg.name.includes('/') ? 'golang' : ['npm', 'cargo'].includes(pkg.manager)
-		? pkg.manager
-		: (repository || pkg.name.includes('/')) && ['goreleaser', 'github-release'].includes(pkg.manager)
+	const catalogType = managerSpec(pkg.manager).purlType;
+	const type = pkg.manager === 'go' && pkg.name.includes('/')
+		? 'golang'
+		: catalogType === 'npm' || catalogType === 'cargo' || catalogType === 'pypi'
+		? catalogType
+		: (repository || pkg.name.includes('/')) && catalogType === 'github'
 		? 'github'
 		: 'generic';
-	const version = type === 'github' && pkg.manager === 'goreleaser' && pkg.version
-		? `v${pkg.version.replace(/^v/, '')}`
-		: pkg.version;
+	const version = pkg.version && identityVersion(type, pkg.manager, pkg.version);
 	const qualified = type === 'github' ? repository ?? pkg.name : pkg.name;
 	const slash = qualified.lastIndexOf('/');
 	return parsePackageIdentity({
@@ -63,9 +70,7 @@ export function publicationIdentity(pkg: PackageRecord, version: string): Packag
 	const identity = identityOf(pkg);
 	return packageIdentity({
 		...identity,
-		version: identity.type === 'github' && pkg.manager === 'goreleaser'
-			? `v${version.replace(/^v/, '')}`
-			: version,
+		version: identityVersion(identity.type, pkg.manager, version),
 	});
 }
 const canonical = new Map<string, string>();
@@ -131,16 +136,24 @@ export function packageKey(input: PackageIdentity | string): string {
 	return typeof input === 'string' ? remembered(`key ${input}`, compute) : compute();
 }
 
-/** Upgrade only Beepboop's historical JSR encoding; generic PURL parsing stays lossless. */
-export function parseReleaseIdentity(
+export function legacyPypiIdentity(identity: { type: string; namespace?: string }): boolean {
+	return identity.type === 'generic' && identity.namespace === 'pypi';
+}
+
+/** Upgrade only Beepboop's historical JSR and PyPI encodings; generic PURL parsing stays lossless. */
+export function parseIdentityUpgradingLegacyTypes(
 	input: PackageIdentity | string,
 ): Result.Result<PackageIdentity, InvalidPackageUrl> {
 	return parsePackageIdentity(input).pipe(Result.flatMap(identity => {
+		if (legacyPypiIdentity(identity)) {
+			const { namespace: _namespace, ...pypi } = identity;
+			return parsePackageIdentity({ ...pypi, type: 'pypi' });
+		}
 		if (!legacyJsrIdentity(identity)) return Result.succeed(identity);
 		const { repository_url: _repository, ...qualifiers } = identity.qualifiers ?? {};
 		return parsePackageIdentity({ ...identity, type: 'jsr', qualifiers });
 	}));
 }
 export function releaseIdentity(input: PackageIdentity | string): PackageIdentity {
-	return Result.getOrThrow(parseReleaseIdentity(input));
+	return Result.getOrThrow(parseIdentityUpgradingLegacyTypes(input));
 }
