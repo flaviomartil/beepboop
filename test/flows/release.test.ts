@@ -339,11 +339,12 @@ test('the overview counts only executions that still need the user and shows eac
 	const { finished, repository } = await finishedRelease('pending');
 	const record = await Effect.runPromise(new Store(world.db).repositories.get(repository.id));
 	if (!record) throw new Error('No stored repository');
+	const now = Date.now();
 	const run = (id: string, at: number, { state = finished.state, ...changes }: ExecutionChanges): Execution => ({
 		...inAnyState(finished, state),
 		id: executionIdOf(id),
-		createdAt: at,
-		updatedAt: at,
+		createdAt: now + at,
+		updatedAt: now + at,
 		...changes,
 	});
 	const prepared = { operation: operationOf('prepare'), publications: [], sourceSha: 'a'.repeat(40) };
@@ -413,6 +414,48 @@ test('the overview counts only executions that still need the user and shows eac
 	await page.happyDOM.close();
 });
 
+test('overview removes expired failures and intentional cancellations while keeping release history', async () => {
+	const { finished } = await finishedRelease('pending');
+	const now = Date.parse('2026-12-10T12:00:00Z');
+	const cutoff = Date.parse('2026-12-03T12:00:00Z');
+	const run = (id: string, version: string, at: number, state: Execution['state']): Execution => ({
+		...inAnyState(finished, state),
+		id: executionIdOf(id),
+		version,
+		createdAt: at,
+		updatedAt: at,
+	});
+	const intentional = inState(run('intentional', '1.0.4', now, 'cancelled'), 'cancelled');
+	intentional.cancelledBy = { kind: 'admin', subject: String(ownerId) };
+	const readable = [
+		run('recent-failure', '1.0.1', cutoff + 1, 'failed'),
+		run('expired-failure', '1.0.2', cutoff, 'failed'),
+		run('expired-cancellation', '1.0.3', cutoff - 1, 'cancelled'),
+		intentional,
+		run('recent-cancellation', '1.0.5', now - 1, 'cancelled'),
+		run('old-approval', '2.0.0', cutoff - 100, 'awaiting-approval'),
+		run('old-blocker', '2.1.0', cutoff - 200, 'blocked'),
+	];
+	const view = overview({
+		section: 'overview',
+		completed: [],
+		repositories: { readable: [], unreadable: [] },
+		executions: { readable, unreadable: [] },
+	}, now);
+	expect(view.attention).toBe(4);
+	expect(view.waiting.map(run => run.id).sort()).toEqual<string[]>([
+		'old-approval',
+		'old-blocker',
+		'recent-cancellation',
+		'recent-failure',
+	]);
+	expect(view.releases.flatMap(release => release.executions).map(run => run.id).sort()).toEqual(
+		readable.map(run => run.id).sort(),
+	);
+	expect(view.releases.find(release => release.latest.id === 'expired-failure')?.attention).toBe(false);
+	expect(view.releases.find(release => release.latest.id === 'expired-failure')?.latest.state).toBe('failed');
+});
+
 test('an execution cancelled after a newer release started stays below the unfinished release', async () => {
 	const { finished, repository } = await finishedRelease('pending');
 	const record = await Effect.runPromise(new Store(world.db).repositories.get(repository.id));
@@ -446,7 +489,7 @@ test('an execution cancelled after a newer release started stays below the unfin
 		executions: { readable, unreadable: [] },
 	});
 	expect(view.releases.map(release => release.version)).toEqual(releases);
-	expect(view.waiting.map(entry => entry.id)).toEqual<string[]>(['awaiting', 'stale-cancelled', 'stale-failed']);
+	expect(view.waiting.map(entry => entry.id)).toEqual<string[]>(['awaiting']);
 	const loaded: unknown = await import(join(import.meta.dir, '../../src/components/Overview.astro'));
 	const container = await experimental_AstroContainer.create();
 	const html = await container.renderToString(decodeSync(componentModule, loaded).default, {
