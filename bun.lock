@@ -77,7 +77,7 @@
     },
     "packages/cli": {
       "name": "@kjanat/beepboop",
-      "version": "0.8.0",
+      "version": "1.0.0",
       "bin": {
         "beepboop": "cli.js",
       },
