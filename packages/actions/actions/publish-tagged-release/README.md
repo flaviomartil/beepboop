@@ -46,7 +46,7 @@ directly in that directory. An empty directory, subdirectory or symlink is an
 error. Put only the intended release assets there. Omit it for a release with
 no assets.
 
-The action creates a release once. It does not edit or replace an existing
-release. A retry does not publish, overwrite or replace an existing release.
+Each run attempts a single create. If it fails, the action exits without
+trying to modify an existing release.
 Use [publish-release](../publish-release/action.yml) to publish a
 release that belongs to a tracked Beepboop execution.
