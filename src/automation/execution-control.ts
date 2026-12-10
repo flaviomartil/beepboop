@@ -9,6 +9,7 @@ import { runJobs } from '@/automation/run-jobs.ts';
 import { Automation } from '@/automation/service.ts';
 import { wakeUp } from '@/automation/wake-up.ts';
 import type { BinaryProgress } from '@/contract/views';
+import type { WorkflowRun } from '@/github/resources.ts';
 import { releaseSchema, workflowRunSchema } from '@/github/resources.ts';
 import { classifyJob, jobProgressState } from '@/github/run-state.ts';
 import type { DomainError } from '@/kernel/errors/domain-error.ts';
@@ -495,20 +496,24 @@ export class ExecutionControl extends Context.Service<ExecutionControl, {
 							actions: 'write',
 						});
 						const path = `/repos/${execution.repository}/actions/runs/${execution.runId}`;
+						const workflowRunCompletedSuccessfully = (run: WorkflowRun) =>
+							run.status === 'completed' && run.conclusion === 'success';
+						const executionIsVerifyingPublications = execution.state === 'verifying';
 						const run = yield* gateway.read(workflowRunSchema, path, token);
-						if (run.status === 'completed' && run.conclusion === 'success') {
+						if (workflowRunCompletedSuccessfully(run) && !executionIsVerifyingPublications) {
 							return yield* precondition('Workflow run has already completed successfully; reconcile this operation');
 						}
 						if (run.status !== 'completed') {
 							const cancelled = yield* Effect.result(gateway.call(`${path}/cancel`, token, 'POST'));
 							const checked = yield* Effect.result(gateway.read(workflowRunSchema, path, token));
-							if (
-								checked._tag === 'Success' && checked.success.status === 'completed'
-								&& checked.success.conclusion === 'success'
-							) {
+							const workflowRunSucceededDuringCancellation = checked._tag === 'Success'
+								&& workflowRunCompletedSuccessfully(checked.success);
+							if (workflowRunSucceededDuringCancellation && !executionIsVerifyingPublications) {
 								return yield* precondition('Workflow run has already completed successfully; reconcile this operation');
 							}
-							if (cancelled._tag === 'Failure') return yield* cancelled.failure;
+							if (cancelled._tag === 'Failure' && !workflowRunSucceededDuringCancellation) {
+								return yield* cancelled.failure;
+							}
 						}
 					}
 					const next: Execution = {

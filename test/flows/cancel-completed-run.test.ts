@@ -7,6 +7,7 @@ import { eachWorld } from '@root/test/support/world.ts';
 import { Effect } from 'effect';
 import { Store } from '@/automation/store';
 import { requireReady } from '@/domain/repository';
+import type { Publication } from '@/publication/publication.ts';
 import { createExecution, expectedRunTitle } from '@/release/domain/execution/execution.ts';
 
 let world: World;
@@ -14,7 +15,10 @@ eachWorld(created => {
 	world = created;
 });
 
-async function fixture(state: 'running' | 'blocked' | 'verifying' | 'failed' | 'cancelled' = 'running') {
+async function fixture(
+	state: 'running' | 'blocked' | 'verifying' | 'failed' | 'cancelled' = 'running',
+	publications: Publication[] = [],
+) {
 	const repository = widget(world.github);
 	const api = bearer(world, await world.cliSession());
 	expect((await api('/api/repositories/discover', { repository: repository.name })).status).toBe(200);
@@ -51,6 +55,7 @@ async function fixture(state: 'running' | 'blocked' | 'verifying' | 'failed' | '
 		runId: run.id,
 		runAttempt: 1,
 		workflowSha: source,
+		publications,
 	});
 	const cancellations: string[] = [];
 	world.network.serve('api.github.com', request => {
@@ -60,7 +65,7 @@ async function fixture(state: 'running' | 'blocked' | 'verifying' | 'failed' | '
 	return { repository, coordinator, execution, run, cancellations };
 }
 
-for (const state of ['running', 'blocked', 'verifying', 'failed'] as const) {
+for (const state of ['running', 'blocked', 'failed'] as const) {
 	test(`cancellation refuses an already successful workflow while the operation is ${state}`, async () => {
 		const { coordinator, execution, run, cancellations } = await fixture(state);
 		run.status = 'completed';
@@ -68,6 +73,66 @@ for (const state of ['running', 'blocked', 'verifying', 'failed'] as const) {
 		await expect(coordinator.cancel(execution.id, String(ownerId))).rejects.toThrow('already completed successfully');
 		expect((await coordinator.execution(execution.id))?.state).toBe(state);
 		expect(cancellations).toEqual([]);
+		expect(run.conclusion).toBe('success');
+	});
+}
+
+const publishedReceipt: Publication = {
+	id: 'pkg:npm/widget',
+	manager: 'npm',
+	name: 'widget',
+	version: '1.0.0',
+	outcome: 'succeeded',
+	required: true,
+	url: 'https://www.npmjs.com/package/widget/v/1.0.0',
+};
+const unverifiedPublication: Publication = {
+	id: 'pkg:npm/widget-extra',
+	manager: 'npm',
+	name: 'widget-extra',
+	version: '1.0.0',
+	outcome: 'pending',
+	required: true,
+};
+
+test('cancelling a verifying operation after its workflow succeeded keeps its publications and stops verification', async () => {
+	const { coordinator, execution, run, cancellations } = await fixture('verifying', [
+		publishedReceipt,
+		unverifiedPublication,
+	]);
+	run.status = 'completed';
+	run.conclusion = 'success';
+	const stored = await coordinator.execution(execution.id);
+	if (!stored) throw new Error('Execution missing');
+	const cancelled = await coordinator.cancel(execution.id, String(ownerId));
+	expect([cancelled.state, cancelled.cancelledBy]).toEqual(['cancelled', String(ownerId)]);
+	expect(cancellations).toEqual([]);
+	expect(run.conclusion).toBe('success');
+	const calls = world.network.mark();
+	await world.wait(61_000);
+	const settled = await coordinator.execution(execution.id);
+	expect(settled?.state).toBe('cancelled');
+	expect(settled?.publications).toEqual(stored.publications);
+	expect(world.network.since(calls).filter(call => call.host === 'registry.npmjs.org')).toEqual([]);
+	await expect(coordinator.cancel(execution.id, String(ownerId))).rejects.toThrow('Execution has already finished');
+});
+
+for (const status of [202, 409]) {
+	test(`a verifying operation whose workflow rerun succeeds during a ${status} cancellation response ends cancelled`, async () => {
+		const { coordinator, execution, run } = await fixture('verifying', [publishedReceipt, unverifiedPublication]);
+		world.network.serve('api.github.com', request => {
+			if (request.method === 'POST' && new URL(request.url).pathname.endsWith('/cancel')) {
+				run.status = 'completed';
+				run.conclusion = 'success';
+				return Response.json({ message: 'Workflow completed' }, { status });
+			}
+			return world.github.handle(request);
+		});
+		const stored = await coordinator.execution(execution.id);
+		if (!stored) throw new Error('Execution missing');
+		const cancelled = await coordinator.cancel(execution.id, String(ownerId));
+		expect([cancelled.state, cancelled.cancelledBy]).toEqual(['cancelled', String(ownerId)]);
+		expect(cancelled.publications).toEqual(stored.publications);
 		expect(run.conclusion).toBe('success');
 	});
 }
