@@ -18,7 +18,7 @@ permissions: {}
 
 jobs:
   triage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     cancel-timeout-minutes: 1
     environment: { deployment: false, name: triage }
