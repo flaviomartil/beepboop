@@ -64,11 +64,11 @@ jobs:
         id: publish
         if: steps.bot.outcome == 'success'
         env:
-          "${{ insert }}": ${{ fromJSON(steps.bot.outputs.git-identity || '{}') }}
+          "${{ insert }}": ${{ fromJSON(steps.bot.outputs.gitId || '{}') }}
         run: bun src/tooling/actions/distribute.ts
       - name: Tag Actions release
         if: steps.bot.outcome == 'success'
         env:
           DISTRIBUTION_COMMIT: ${{ steps.publish.outputs.commit }}
-          "${{ insert }}": ${{ fromJSON(steps.bot.outputs.git-identity || '{}') }}
+          "${{ insert }}": ${{ fromJSON(steps.bot.outputs.gitId || '{}') }}
         run: bun src/tooling/actions/release.ts
