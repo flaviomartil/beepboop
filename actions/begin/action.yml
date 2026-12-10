@@ -1,0 +1,45 @@
+name: Beepboop begin
+description: Begin a Beepboop execution with GitHub OIDC. A run that Beepboop dispatched passes its execution-id. A run that Beepboop observes, such as one on a tag push, names its stream, operation and version
+inputs:
+  service:
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
+  execution-id:
+    description: Execution ID from dispatch or the begin action
+    required: false
+  stream:
+    description: Release stream in .github/beepboop.json that an observed run belongs to
+    default: main
+  operation:
+    description: Operation of the stream that an observed run performs, such as release. Without it the run begins the publish operation and warns
+  version:
+    description: Version that an observed run releases, such as the pushed tag
+    default: ""
+outputs:
+  execution-id:
+    description: execution-id
+    value: ${{ steps.client.outputs.execution-id }}
+  publication-url:
+    description: URL for the execution's publication, or empty when there is no single destination
+    value: ${{ steps.client.outputs.publication-url }}
+  publication-urls:
+    description: JSON object mapping publication IDs to destination URLs
+    value: ${{ steps.client.outputs.publication-urls }}
+  context:
+    description: Release metadata and a contextFile path for the full runner-local context
+    value: ${{ steps.client.outputs.context }}
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
+      uses: $/actions/deps/bun
+    - name: Begin release
+      id: client
+      shell: bash
+      env:
+        EXECUTION_ID: ${{ inputs.execution-id }}
+        OPERATION: ${{ inputs.operation }}
+        VERSION: ${{ inputs.version }}
+        SERVICE_ORIGIN: ${{ inputs.service }}
+        STREAM: ${{ inputs.stream }}
+      run: bun "${GITHUB_ACTION_PATH}/../runtime/client.ts" begin

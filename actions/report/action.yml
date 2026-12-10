@@ -1,0 +1,33 @@
+name: Beepboop report
+description: Report the publications and artifacts of a Beepboop operation using GitHub OIDC
+inputs:
+  service:
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
+  execution-id:
+    description: Execution ID from dispatch or the begin action
+    required: false
+  publications:
+    description: JSON array of publications. A cancelled publication sets outcome cancelled. A rate-limited publication sets outcome rate-limited and retryAfter to the registry's Retry-After time
+    default: "[]"
+  artifacts:
+    description: JSON array of artifacts
+    default: "[]"
+outputs:
+  result:
+    description: Recorded execution
+    value: ${{ steps.client.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
+      uses: $/actions/deps/bun
+    - name: Report results
+      id: client
+      shell: bash
+      env:
+        ARTIFACTS: ${{ inputs.artifacts }}
+        EXECUTION_ID: ${{ inputs.execution-id }}
+        PUBLICATIONS: ${{ inputs.publications }}
+        SERVICE_ORIGIN: ${{ inputs.service }}
+      run: bun "${GITHUB_ACTION_PATH}/../runtime/client.ts" report

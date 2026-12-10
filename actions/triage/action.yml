@@ -1,0 +1,41 @@
+name: Beepboop triage
+description: Triage GitHub issues and pull requests with an OIDC-delivered TypeSafe credential
+inputs:
+  service:
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
+  target:
+    description: Issue or pull request URL or owner/repo#number. Defaults to the triggering item.
+    examples:
+      - owner/repo#123
+      - https://github.com/owner/repo/pull/123
+  labels:
+    description: JSON array of existing labels to consider. Defaults to all labels.
+    example: >-
+      [
+        "bug",
+        "documentation"
+      ]
+  apply:
+    description: Write changes to GitHub. Set to false to preview.
+    default: "true"
+    examples:
+      - true
+      - "false"
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
+      uses: $/actions/deps/bun
+    - name: Get TypeSafe credential
+      id: credential
+      shell: bash
+      working-directory: ${{ github.action_path }}/../runtime
+      run: bun client.ts triage
+      env: { SERVICE_ORIGIN: "${{ inputs.service }}" }
+    - name: Triage issue or pull request
+      uses: kjanat/actions@triage
+      with:
+        ${{ insert }}: ${{ inputs }}
+        ${{ insert }}: ${{ steps.credential.outputs }}
+        token: ${{ github.token }}

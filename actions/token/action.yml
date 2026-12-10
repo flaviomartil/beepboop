@@ -1,0 +1,63 @@
+name: Beepboop token
+description: A repository-scoped Beepboop GitHub App token using GitHub OIDC
+inputs:
+  service:
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
+  repository:
+    description: Optional repository in owner/name form. Another repository must allow this workflow's repository to read it.
+  permission-contents:
+    description: Contents permission, read or write
+  permission-pull-requests:
+    description: Pull requests permission, read or write
+  permission-issues:
+    description: Issues permission, read or write
+  permission-checks:
+    description: Checks permission, read or write
+  permission-statuses:
+    description: Commit statuses permission, read or write
+  permission-metadata:
+    description: Metadata permission, read or write
+  permission-workflows:
+    description: Workflows permission, write, for the publish-actions purpose only
+  permissions:
+    description: JSON object of GitHub App permissions, each read or write. Set either this input or the permission-* inputs. Defaults to contents and pull requests write for this repository, or contents read for another repository.
+  execution-id:
+    description: Beepboop execution ID, required when Beepboop dispatched the run
+  purpose:
+    description: Optional publish-actions purpose for the owner-dispatched publication workflow on the current default branch
+outputs:
+  bot-login:
+    description: Login of the configured Beepboop App bot
+    value: ${{ steps.client.outputs.bot-login }}
+  bot-id:
+    description: Numeric GitHub user ID of the App bot
+    value: ${{ steps.client.outputs.bot-id }}
+  bot-email:
+    description: Git commit email of the App bot
+    value: ${{ steps.client.outputs.bot-email }}
+  git-identity:
+    description: JSON object of GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, GIT_COMMITTER_NAME and GIT_COMMITTER_EMAIL for the App bot
+    value: ${{ steps.client.outputs.git-identity }}
+  gitId:
+    description: Deprecated, use git-identity
+    value: ${{ steps.client.outputs.gitId }}
+  token:
+    description: Masked installation token scoped to the requested repository
+    value: ${{ steps.client.outputs.token }}
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      if: env.BEEPBOOP_BUN_READY != 'true'
+      uses: $/actions/deps/bun
+    - name: Get token
+      id: client
+      shell: bash
+      env:
+        EXECUTION_ID: ${{ inputs.execution-id }}
+        INPUTS: ${{ toJSON(inputs) }}
+        PERMISSIONS: ${{ inputs.permissions }}
+        SERVICE_ORIGIN: ${{ inputs.service }}
+        TOKEN_PURPOSE: ${{ inputs.purpose }}
+        TOKEN_REPOSITORY: ${{ inputs.repository }}
+      run: bun "${GITHUB_ACTION_PATH}/../runtime/client.ts" token

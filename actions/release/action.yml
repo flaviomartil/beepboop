@@ -1,0 +1,28 @@
+name: Beepboop start under its deprecated name
+description: Deprecated, use kjanat/beepboop/actions/start. Starts a release with GitHub OIDC
+inputs:
+  service:
+    description: Beepboop service origin. Empty uses https://beepboop.kjanat.dev
+  stream:
+    description: Release stream
+    default: main
+  version:
+    description: patch, minor, major or a semantic version
+    required: true
+outputs:
+  result:
+    description: The started execution as JSON
+    value: ${{ steps.start.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - name: Name the replacement action
+      shell: bash
+      run: echo "::warning::kjanat/beepboop/actions/release is deprecated; use kjanat/beepboop/actions/start"
+    - name: Start release
+      id: start
+      uses: $/actions/start
+      with:
+        service: ${{ inputs.service }}
+        stream: ${{ inputs.stream }}
+        version: ${{ inputs.version }}
