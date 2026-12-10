@@ -1251,6 +1251,95 @@ test('the execution card note follows the wait, the approval, the failure and th
 	]);
 });
 
+test('ordinary CI cards do not inherit stream publications or crowd the recent release list', async () => {
+	const { finished, repository } = await finishedRelease('pending');
+	const now = Date.now();
+	const { version: _version, release: _release, workflow, ...standalone } = inState(finished, 'succeeded');
+	if (!workflow) throw new Error('Expected workflow binding');
+	const required = 'pkg:npm/widget';
+	const ci: Execution = {
+		...standalone,
+		id: executionIdOf('ci'),
+		operation: operationOf('ci'),
+		workflow: { ...workflow, mode: 'observe', publications: [] },
+		trigger: { kind: 'observed', runId: 123 },
+		publications: [],
+		updatedAt: now,
+	};
+	expect(executionCard(ci, now).missing).toEqual([]);
+	expect(executionCard(inState(ci, 'failed'), now).missing).toEqual([]);
+	expect(
+		executionCard({
+			...ci,
+			operation: operationOf('publish'),
+			workflow: { ...workflow, publications: [required] },
+		}, now).missing,
+	).toEqual([required]);
+	const receipt = defined(finished.publications[0]);
+	expect(
+		executionCard({
+			...inState(ci, 'failed'),
+			operation: operationOf('publish'),
+			workflow: { ...workflow, publications: ['npm:widget'] },
+			publications: [{ ...receipt, outcome: 'failed', required: true }],
+		}, now).missing,
+	).toEqual(['npm:widget']);
+	expect(
+		executionCard({
+			...ci,
+			operation: operationOf('publish'),
+			workflow: { ...workflow, publications: ['npm:widget', required, `${required}@1.0.0`, `${required}@2.0.0`] },
+		}, now).missing,
+	).toEqual(['npm:widget', `${required}@1.0.0`, `${required}@2.0.0`]);
+
+	const record = defined(await Effect.runPromise(new Store(world.db).repositories.get(repository.id)));
+	const readable = Array.from({ length: 12 }, (_, order) => ({
+		...ci,
+		id: executionIdOf(`ci-${order}`),
+		createdAt: now + order,
+	}));
+	const data = { readable: [...readable, finished], unreadable: [] };
+	const view = overview({
+		section: 'overview',
+		completed: [],
+		repositories: { readable: [record], unreadable: [] },
+		executions: data,
+	}, now);
+	expect(view.releases.map(release => release.latest.id)).toEqual([finished.id]);
+
+	const { publications: _explicitPublications, refs: _refs, ...inferredWorkflow } = workflow;
+	const failedTagRelease: Execution = {
+		...inState(ci, 'failed'),
+		id: executionIdOf('failed-tag-release'),
+		operation: operationOf('observe-release'),
+		version: '1.2.0',
+		refNamespace: 'tags',
+		workflow: inferredWorkflow,
+	};
+	expect(
+		overview({
+			section: 'overview',
+			completed: [],
+			repositories: { readable: [record], unreadable: [] },
+			executions: { readable: [failedTagRelease], unreadable: [] },
+		}, now).releases.map(release => release.latest.id),
+	).toEqual([failedTagRelease.id]);
+
+	const loaded: unknown = await import(join(import.meta.dir, '../../src/components/Executions.astro'));
+	const container = await experimental_AstroContainer.create();
+	const html = await container.renderToString(decodeSync(componentModule, loaded).default, {
+		props: {
+			data: { section: 'executions', executions: data, completed: [], repositories: [], now },
+		},
+		request: new Request(`${origin}/executions`),
+	});
+	const page = new Window();
+	page.document.body.innerHTML = html;
+	expect(page.document.getElementById('ci-0')?.textContent).toContain('ci execution');
+	expect(page.document.getElementById('ci-0')?.textContent).not.toContain('Still to publish');
+	await page.happyDOM.close();
+});
+
 test('the execution card wait names a merged version PR as its origin', async () => {
 	const { finished } = await finishedRelease('pending');
 	const card = executionCard({ ...inState(finished, 'awaiting-approval'), approvedBy: mergeApprover }, Date.now());

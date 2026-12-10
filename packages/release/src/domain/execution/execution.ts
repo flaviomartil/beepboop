@@ -226,17 +226,19 @@ export function runTitle(execution: Execution): string {
 export function expectedRunTitle(execution: Execution): string {
 	return execution.titled ? runTitle(execution) : `Release operation ${execution.id}`;
 }
-function requiredIds(execution: Execution): readonly string[] {
+export function requiredExecutionPublicationIds(execution: Execution): readonly string[] {
 	return execution.workflow?.publications
 		?? (execution.operation === releaseOperation
 			? (execution.configuration.streams[execution.stream]?.mustPublish ?? [])
 			: []);
 }
 export function unreported(execution: Execution): string[] {
-	return requiredIds(execution).filter(id => !execution.publications.some(p => matchesPublication(id, p)));
+	return requiredExecutionPublicationIds(execution).filter(id =>
+		!execution.publications.some(p => matchesPublication(id, p))
+	);
 }
 function requiredPublications(execution: Execution): Publication[] {
-	const required = requiredIds(execution);
+	const required = requiredExecutionPublicationIds(execution);
 	return execution.publications.filter((p) => p.required || required.some(id => matchesPublication(id, p)));
 }
 export type CompletionState = 'blocked' | 'verifying' | 'succeeded' | 'failed' | 'cancelled' | 'uncertain';
