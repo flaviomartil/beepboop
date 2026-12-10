@@ -19,7 +19,7 @@ permissions: {}
 jobs:
   triage:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     cancel-timeout-minutes: 1
     environment: { deployment: false, name: triage }
     permissions: { issues: write, pull-requests: write }
