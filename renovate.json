@@ -1,6 +1,10 @@
 {
 	"$schema": "https://docs.renovatebot.com/renovate-schema.json",
-	"extends": ["config:recommended", "customManagers:biomeVersions"],
+	"extends": [
+		"github>kjanat/kjanat//configs/renovate/nice",
+		"github>kjanat/kjanat//configs/renovate/automerge",
+		"customManagers:biomeVersions"
+	],
 	"addLabels": ["dependencies"],
 	"assignees": ["kjanat"],
 	"assignAutomerge": true,
