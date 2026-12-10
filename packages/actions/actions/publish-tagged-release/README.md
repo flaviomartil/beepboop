@@ -35,11 +35,18 @@ The title defaults to the tag; set `title` to override it.
 GitHub decides which stable release to mark Latest unless you set `latest`.
 Prereleases are never marked Latest.
 
+Set `draft: true` to create a draft release instead of publishing it. The
+draft uses the existing workflow tag, your notes and any assets, and stays
+unpublished until a maintainer reviews and publishes it. With `draft` omitted
+or `false`, the release is published immediately. `draft` does not start a
+Beepboop execution or create or move a tag.
+
 When you set `asset-directory`, the action sends the visible regular files
 directly in that directory. An empty directory, subdirectory or symlink is an
 error. Put only the intended release assets there. Omit it for a release with
 no assets.
 
 The action creates a release once. It does not edit or replace an existing
-release. Use [publish-release](../publish-release/action.yml) to publish a
+release. A retry does not publish, overwrite or replace an existing release.
+Use [publish-release](../publish-release/action.yml) to publish a
 release that belongs to a tracked Beepboop execution.

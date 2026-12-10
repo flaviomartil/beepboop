@@ -9,6 +9,9 @@ inputs:
     description: Directory of release assets already downloaded or built by the job
   title:
     description: Release title. Defaults to the tag name.
+  draft:
+    description: Create a draft release without publishing it
+    default: "false"
   prerelease:
     description: Mark this release as a prerelease
     default: "false"
@@ -36,6 +39,7 @@ runs:
         RELEASE_NOTES_FILE: ${{ inputs.notes-file }}
         RELEASE_ASSET_DIRECTORY: ${{ inputs.asset-directory }}
         RELEASE_TITLE: ${{ inputs.title }}
+        RELEASE_DRAFT: ${{ inputs.draft }}
         RELEASE_PRERELEASE: ${{ inputs.prerelease }}
         RELEASE_LATEST: ${{ inputs.latest }}
       run: bash "${GITHUB_ACTION_PATH}/publish.sh"

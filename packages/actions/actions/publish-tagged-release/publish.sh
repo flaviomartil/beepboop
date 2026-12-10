@@ -11,6 +11,12 @@ fail() {
 : "${GH_REPO:?Missing workflow repository}"
 tag=${GITHUB_REF_NAME}
 flags=(--verify-tag --title "${RELEASE_TITLE:-${tag}}")
+draft=${RELEASE_DRAFT:-false}
+case ${draft} in
+	true) flags+=(--draft) ;;
+	false) ;;
+	*) fail 'draft must be true or false.' ;;
+esac
 prerelease=${RELEASE_PRERELEASE:-false}
 latest=${RELEASE_LATEST:-auto}
 case ${prerelease} in
