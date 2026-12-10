@@ -135,6 +135,7 @@ export interface ExecutionCommonFields {
 	dependencies: ExecutionId[];
 	workflow?: WorkflowBinding & { ref: string };
 	runId?: number;
+	runCreatedAt?: number;
 	runAttempt?: number;
 	github?: GitHubRunState;
 	attempts: number;

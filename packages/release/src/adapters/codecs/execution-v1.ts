@@ -254,6 +254,7 @@ const executionFields = {
 	dependencies: mutableArray(executionIdentifier),
 	workflow: Schema.optional(mutableStruct({ ...storedBinding.fields, ...{ ref: Schema.String } })),
 	runId: Schema.optional(Schema.Finite),
+	runCreatedAt: Schema.optional(Schema.Finite),
 	runAttempt: Schema.optional(Schema.Finite),
 	github: Schema.optional(githubRunState),
 	attempts: Schema.Finite,

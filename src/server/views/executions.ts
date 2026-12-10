@@ -2,9 +2,15 @@ import type { Status, Tone } from '@/contract/views.ts';
 import { executionTone } from '@/contract/views.ts';
 import { managerSpec } from '@/domain/catalog.ts';
 import { mergeApprover } from '@/domain/execution-approvers.ts';
-import { activeStates, inFlightStates, statesWaitingForDispatch } from '@/domain/execution-state-groups.ts';
+import {
+	activeStates,
+	inFlightStates,
+	settledStates,
+	statesWaitingForDispatch,
+} from '@/domain/execution-state-groups.ts';
 import { matchesPublication, publishedVersion } from '@/domain/package-identity.ts';
 import { packageLabel } from '@/domain/package-label.ts';
+import { prepareOperation, releaseOperation } from '@/domain/release-operation.ts';
 import { startOriginLabels } from '@/domain/release-start.ts';
 import { versionPrMergeSentences } from '@/domain/setup-terms.ts';
 import { defaultTagPolicy, semVer, tagFor } from '@/domain/version.ts';
@@ -20,6 +26,48 @@ import type { ReleaseSummary } from '@/release/domain/summaries.ts';
 import { byAge, checksPolicy, executionStateLabel, publishesAutomatically } from '@/release/domain/summaries.ts';
 import { packageDisplayName } from '@/server/package-name.ts';
 import { releaseStatus, shownReason } from '@/server/views/tone.ts';
+
+export function isReleaseExecution(execution: Execution): boolean {
+	return execution.operation === prepareOperation || execution.operation === releaseOperation
+		|| Boolean(
+			execution.releaseSet || execution.release || execution.publications.length || execution.workflow?.refs
+				|| execution.workflow?.publications?.length,
+		)
+		|| (execution.refNamespace === 'tags' && execution.version !== undefined
+			&& execution.workflow?.publications === undefined);
+}
+
+function byWorkflowRun(a: Execution, b: Execution): number {
+	if (a.runCreatedAt !== undefined && b.runCreatedAt !== undefined && a.runCreatedAt !== b.runCreatedAt) {
+		return a.runCreatedAt - b.runCreatedAt;
+	}
+	const aId = a.trigger.kind === 'observed' ? a.trigger.runId : a.runId;
+	const bId = b.trigger.kind === 'observed' ? b.trigger.runId : b.runId;
+	return aId !== undefined && bId !== undefined && aId !== bId ? aId - bId : byAge(a, b);
+}
+
+export function workflowHistory(executions: readonly Execution[], needing: ReadonlySet<string>) {
+	const latest = new Map<string, Execution>();
+	const observed = new Map<Execution, string>();
+	for (const execution of executions) {
+		if (execution.workflow?.mode !== 'observe' || isReleaseExecution(execution)) continue;
+		const key = JSON.stringify([
+			execution.repositoryId,
+			execution.stream,
+			execution.operation,
+			execution.workflow.file,
+		]);
+		observed.set(execution, key);
+		const current = latest.get(key);
+		if (!current || byWorkflowRun(current, execution) < 0) latest.set(key, execution);
+	}
+	return new Set(executions.filter(execution => {
+		if (!settledStates.includes(execution.state) || isReleaseExecution(execution)) return false;
+		const key = observed.get(execution);
+		if (key === undefined) return !needing.has(execution.id);
+		return execution.state === 'succeeded' || latest.get(key) !== execution;
+	}));
+}
 
 export function waitingUntil(execution: Execution, now: number): string | undefined {
 	return execution.notBefore !== undefined && execution.notBefore > now

@@ -1,4 +1,4 @@
-import { Context, Effect, Layer } from 'effect';
+import { Context, DateTime, Effect, Layer } from 'effect';
 import { ReleaseSets } from '@/automation/release-sets.ts';
 import { runJobs } from '@/automation/run-jobs.ts';
 import { Automation } from '@/automation/service.ts';
@@ -196,6 +196,7 @@ export class RunObservation extends Context.Service<RunObservation, {
 						const execution = inState({
 							...created,
 							runId: run.id,
+							...(run.created_at ? { runCreatedAt: DateTime.toEpochMillis(run.created_at) } : {}),
 							runAttempt: run.run_attempt,
 							refNamespace: tagged ? 'tags' : 'heads',
 							dependencies,

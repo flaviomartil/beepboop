@@ -35,6 +35,7 @@ export interface Pull {
 }
 export interface Run {
 	id: number;
+	createdAt?: string;
 	path: string;
 	event: string;
 	headSha: string;
@@ -1100,6 +1101,7 @@ export class FakeGitHub {
 	private runJson(repository: Repository, run: Run) {
 		return {
 			id: run.id,
+			created_at: run.createdAt,
 			path: run.path,
 			event: run.event,
 			head_sha: run.headSha,

@@ -759,7 +759,12 @@ test('the executions page filters by repository and folds a settled release', as
 		page.document.body.innerHTML = html;
 		const all = (selector: string) => [...page.document.querySelectorAll(selector)];
 		const view = {
-			filters: all('.filters a').map(link => [link.textContent.trim(), link.getAttribute('aria-current')]),
+			filter: page.document.querySelector('form.repository-filter')?.getAttribute('action'),
+			options: all('.repository-filter select[name="repository"] option').map(option => [
+				option.textContent.trim(),
+				option.getAttribute('value'),
+				option.hasAttribute('selected'),
+			]),
 			releases: all('.release-pipeline').map(card => [
 				card.querySelector('.eyebrow')?.textContent.trim(),
 				card.querySelector('.section-heading .badge')?.textContent.trim(),
@@ -774,10 +779,11 @@ test('the executions page filters by repository and folds a settled release', as
 	};
 	const everything = await render();
 	expect(everything.broken).toEqual(['widget record', 'gadget record']);
-	expect(everything.filters).toEqual([
-		['All repositories', 'page'],
-		['octo/gadget', null],
-		['octo/widget', null],
+	expect(everything.filter).toBe('/executions');
+	expect(everything.options).toEqual([
+		['All repositories', '', true],
+		['octo/gadget', 'octo/gadget', false],
+		['octo/widget', 'octo/widget', false],
 	]);
 	expect(everything.releases).toEqual([
 		['octo/widget / main', 'cancelled', false],
@@ -786,7 +792,7 @@ test('the executions page filters by repository and folds a settled release', as
 	]);
 	expect(everything.text).toContain('Started on GitHub');
 	const widget = await render('octo/widget');
-	expect(widget.filters.filter(([, current]) => current === 'page')).toEqual([['octo/widget', 'page']]);
+	expect(widget.options.filter(([, , current]) => current)).toEqual([['octo/widget', 'octo/widget', true]]);
 	expect([everything.polled, widget.polled]).toEqual([null, 'octo/widget']);
 });
 
@@ -1251,7 +1257,7 @@ test('the execution card note follows the wait, the approval, the failure and th
 	]);
 });
 
-test('ordinary CI cards do not inherit stream publications or crowd the recent release list', async () => {
+test('completed ordinary CI stays in history without inheriting stream publications', async () => {
 	const { finished, repository } = await finishedRelease('pending');
 	const now = Date.now();
 	const { version: _version, release: _release, workflow, ...standalone } = inState(finished, 'succeeded');
@@ -1296,9 +1302,38 @@ test('ordinary CI cards do not inherit stream publications or crowd the recent r
 	const readable = Array.from({ length: 12 }, (_, order) => ({
 		...ci,
 		id: executionIdOf(`ci-${order}`),
+		trigger: parseExecutionTrigger(`observed:${124 + order}`),
 		createdAt: now + order,
 	}));
-	const data = { readable: [...readable, finished], unreadable: [] };
+	const earlierFailure = { ...inState(ci, 'failed'), id: executionIdOf('old-ci'), createdAt: now + 50 };
+	const currentFailure = {
+		...inState(ci, 'failed'),
+		id: executionIdOf('checks-failed'),
+		operation: operationOf('checks'),
+		trigger: parseExecutionTrigger('observed:150'),
+		runCreatedAt: now - 25,
+		createdAt: now + 13,
+	};
+	const olderSuccessObservedLater = {
+		...ci,
+		id: executionIdOf('older-checks'),
+		operation: currentFailure.operation,
+		trigger: parseExecutionTrigger('observed:149'),
+		runCreatedAt: now - 50,
+		createdAt: now + 15,
+	};
+	const active = {
+		...inState(ci, 'running'),
+		id: executionIdOf('active-ci'),
+		trigger: parseExecutionTrigger('observed:136'),
+		createdAt: now + 14,
+	};
+	const data = {
+		readable: [active, currentFailure, olderSuccessObservedLater, ...readable, earlierFailure, finished],
+		unreadable: [],
+	};
+	const completed = [{ repositoryId: ci.repositoryId, stream: ci.stream, version: '2.0.0', completedAt: now + 100 }];
+	expect(needingUser(data.readable, completed).has(currentFailure.id)).toBe(false);
 	const view = overview({
 		section: 'overview',
 		completed: [],
@@ -1329,14 +1364,22 @@ test('ordinary CI cards do not inherit stream publications or crowd the recent r
 	const container = await experimental_AstroContainer.create();
 	const html = await container.renderToString(decodeSync(componentModule, loaded).default, {
 		props: {
-			data: { section: 'executions', executions: data, completed: [], repositories: [], now },
+			data: { section: 'executions', executions: data, completed, repositories: [], now },
 		},
 		request: new Request(`${origin}/executions`),
 	});
 	const page = new Window();
 	page.document.body.innerHTML = html;
-	expect(page.document.getElementById('ci-0')?.textContent).toContain('ci execution');
-	expect(page.document.getElementById('ci-0')?.textContent).not.toContain('Still to publish');
+	const history = defined(page.document.querySelector('details.execution-history'));
+	expect(history.hasAttribute('open')).toBe(false);
+	expect(history.querySelectorAll('.execution-card')).toHaveLength(14);
+	expect(history.querySelector('#ci-0')?.textContent).toContain('ci execution');
+	expect(history.querySelector('#ci-0')?.textContent).not.toContain('Still to publish');
+	expect(history.querySelector('#old-ci')).not.toBeNull();
+	expect(history.querySelector('#older-checks')).not.toBeNull();
+	for (const id of [active.id, currentFailure.id, finished.id]) {
+		expect(page.document.getElementById(id)?.closest('details.execution-history')).toBeNull();
+	}
 	await page.happyDOM.close();
 });
 

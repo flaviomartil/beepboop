@@ -5,17 +5,14 @@ import { configurationSchemaUrl } from '@/domain/configuration/path.ts';
 import { configurationSchema } from '@/domain/configuration/schema.ts';
 import { isRecord } from '@/kernel/collections/records.ts';
 import type { ToolFailure } from '@/tooling/runtime.ts';
-import { attempt, format, readText, refuse } from '@/tooling/runtime.ts';
+import { attempt, readText, refuse } from '@/tooling/runtime.ts';
 
 export const schemaPath = new URL('../../../schemas/v1.json', import.meta.url).pathname;
 
 export const renderedConfigurationSchema: Effect.Effect<string, ToolFailure> = Effect.gen(function*() {
 	const { $schema, ...rest } = yield* attempt(() => jsonSchema(configurationSchema));
 	const document = { $schema, $id: configurationSchemaUrl, ...rest };
-	const source = `${JSON.stringify(withDeprecatedKeys(document), null, '\t')}\n`;
-	return yield* format(schemaPath, source).pipe(
-		Effect.catch(() => refuse('Cannot format the generated configuration schema')),
-	);
+	return `${JSON.stringify(withDeprecatedKeys(document), null, '\t')}\n`;
 });
 
 export function assertCurrent(path: string): Effect.Effect<void, ToolFailure> {
@@ -30,10 +27,9 @@ export function assertCurrent(path: string): Effect.Effect<void, ToolFailure> {
 export const targetsSchemaPath = new URL('../../../schemas/targets.v1.json', import.meta.url).pathname;
 export const renderedTargetsSchema: Effect.Effect<string, ToolFailure> = Effect.gen(function*() {
 	const { $schema, ...rest } = yield* attempt(() => jsonSchema(targetsSchema));
-	return yield* format(
-		targetsSchemaPath,
-		`${JSON.stringify({ $schema, $id: 'https://beepboop.kjanat.dev/schema/targets.v1.json', ...rest }, null, '\t')}\n`,
-	);
+	return `${
+		JSON.stringify({ $schema, $id: 'https://beepboop.kjanat.dev/schema/targets.v1.json', ...rest }, null, '\t')
+	}\n`;
 });
 export const assertTargetsCurrent: Effect.Effect<void, ToolFailure> = Effect.gen(function*() {
 	if ((yield* readText(targetsSchemaPath)) !== (yield* renderedTargetsSchema)) {

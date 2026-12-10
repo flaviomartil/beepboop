@@ -19,7 +19,11 @@ import {
 } from '@/release/domain/summaries.ts';
 import type { ViewOf } from '@/server/loaders.ts';
 import { sectionPages } from '@/server/sections.ts';
-import { pipeline, progress } from '@/server/views/executions.ts';
+import {
+	pipeline,
+	progress,
+	workflowHistory,
+} from '@/server/views/executions.ts';
 import {
 	executionLabel,
 	releaseSetLabels,
@@ -38,11 +42,15 @@ const position = new Map<string, number>(
 );
 const first = (members: readonly { id: string }[]) =>
 	Math.min(...members.map(execution => position.get(execution.id) ?? 0));
-const pipelines = releaseSummaries(
-	executions,
-	[],
-	needingUser(executions, Astro.props.data.completed),
-).sort((a, b) => first(a.executions) - first(b.executions));
+const needing = needingUser(executions, Astro.props.data.completed);
+const pipelines = releaseSummaries(executions, [], needing)
+	.sort((a, b) => first(a.executions) - first(b.executions));
+const historical = workflowHistory(executions, needing);
+const history = new Set(
+	pipelines.filter(release =>
+		release.executions.every(execution => historical.has(execution))
+	),
+);
 ---
 <span
 	data-executions-latest={latest}
@@ -50,22 +58,22 @@ const pipelines = releaseSummaries(
 	hidden
 ></span>
 {repositories.length > 1 && (
-	<nav class="filters" aria-label="Repository">
-		<a
-			class="filter-link"
-			href={sectionPages.executions.path}
-			aria-current={selected ? undefined : 'page'}
-		>
-			All repositories
-		</a>
-		{repositories.map(name => (
-			<a
-				class="filter-link"
-				href={`${sectionPages.executions.path}?repository=${encodeURIComponent(name)}`}
-				aria-current={name === selected ? 'page' : undefined}
-			>{name}</a>
-		))}
-	</nav>
+	<form
+		class="repository-filter"
+		method="get"
+		action={sectionPages.executions.path}
+	>
+		<label>
+			Repository
+			<select name="repository">
+				<option value="" selected={!selected}>All repositories</option>
+				{repositories.map(name => (
+					<option value={name} selected={name === selected}>{name}</option>
+				))}
+			</select>
+		</label>
+		<button type="submit">Apply</button>
+	</form>
 )}
 {releaseSetSummaries(executions).map(release => (
 	<article class="execution-card">
@@ -163,7 +171,7 @@ const pipelines = releaseSummaries(
 		<a href={sectionPages.releases.path}>Prepare a release →</a>
 	</article>
 )}
-{pipelines.map(release => {
+{pipelines.filter(release => !history.has(release)).map(release => {
 	const view = pipeline(release, now);
 	if (!view) return release.executions.map(execution => (
 	 <ExecutionCard execution={execution} now={now} />
@@ -265,3 +273,14 @@ const pipelines = releaseSummaries(
 	 </article>
  );
 })}
+{history.size > 0 && (
+	<details
+		class="execution-history"
+		data-fold={`workflow-history:${selected ?? ''}`}
+	>
+		<summary>Workflow history</summary>
+		{[...history].flatMap(release => [...release.executions].reverse()).map(
+			execution => <ExecutionCard execution={execution} now={now} />,
+		)}
+	</details>
+)}

@@ -87,6 +87,7 @@ async function observe(
 ): Promise<Execution[]> {
 	const run = {
 		id: 9000 + repository.runs.length,
+		createdAt: '2026-01-01T00:00:00Z',
 		path,
 		event,
 		headSha: world.github.head(repository),
@@ -237,6 +238,7 @@ test('a manual dispatch of a branch publisher verifies its publications', async 
 	]);
 	world.npm.publish('branch', '3.0.0');
 	const [execution] = await observe(repository, 'workflow_dispatch', 'main');
+	expect(execution?.runCreatedAt).toBe(Date.UTC(2026, 0, 1));
 	expect(execution?.publications.map(publication => [publication.id, publication.version, publication.outcome]))
 		.toEqual([['pkg:npm/branch', '3.0.0', 'succeeded']]);
 	const pushed = (await observe(repository, 'push', 'main')).find(candidate => candidate.id !== execution?.id);
